@@ -31,8 +31,20 @@ than by reputation: **49 translation units, zero errors and zero warnings on bot
 GCC 16.2.1 and Clang 23.1.7**, ~31 s wall clock.
 
 `cmake_minimum_required(VERSION 3.5 FATAL_ERROR)` in upstream sits exactly on
-CMake 4.x's lower bound and is accepted by CMake 4.5.2. This is a brittle edge:
-if CMake raises the floor again, the pin must be revisited.
+CMake 4.x's lower bound and is accepted by CMake 4.5.2 — but with a deprecation
+notice that names the next bump explicitly:
+
+```
+CMake Warning (deprecated) at _deps/quickfix-src/CMakeLists.txt:1:
+  Compatibility with CMake < 3.10 will be removed from a future version of CMake.
+```
+
+This is a **scheduled** future breakage of the pin, not a hypothetical one. When
+it lands, the options are to move the pin to a QuickFIX revision that raises its
+own floor, or to configure QuickFIX with `CMAKE_POLICY_VERSION_MINIMUM` set to
+the then-current minimum. Neither is applied now: the warning is upstream's and
+pre-emptively overriding a policy floor would silently change how QuickFIX is
+configured for no present benefit.
 
 ### 2. FaultHex's own code is C++23 throughout — no C++17 adapter layer
 
