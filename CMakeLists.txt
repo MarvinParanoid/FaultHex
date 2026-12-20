@@ -13,6 +13,17 @@ endif()
 option(FAULTHEX_BUILD_TESTING "Build FaultHex tests" ON)
 option(FAULTHEX_WERROR        "Treat warnings in FaultHex's own code as errors" ON)
 
+# Multiplier applied to every experiment deadline and CTest timeout. Sanitizer
+# builds run several times slower than release builds while QuickFIX's reconnect
+# interval and poll granularity stay fixed; fixed budgets there produce flaky
+# reds, and flaky reds create pressure to weaken the oracle. Declared here so
+# the clang-asan-ubsan preset that sets it is not an unused-variable warning.
+# Nothing consumes it yet -- the first timed experiment arrives in M0.4.
+set(FAULTHEX_TIMEOUT_SCALE "1" CACHE STRING "Multiplier for experiment deadlines and test timeouts")
+if(NOT FAULTHEX_TIMEOUT_SCALE MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "FAULTHEX_TIMEOUT_SCALE must be a positive integer, got '${FAULTHEX_TIMEOUT_SCALE}'")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -33,4 +44,4 @@ if(FAULTHEX_BUILD_TESTING)
   add_subdirectory(tests)
 endif()
 
-message(STATUS "FaultHex ${PROJECT_VERSION} | ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} | ${CMAKE_BUILD_TYPE} | werror=${FAULTHEX_WERROR}")
+message(STATUS "FaultHex ${PROJECT_VERSION} | ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} | ${CMAKE_BUILD_TYPE} | werror=${FAULTHEX_WERROR} | timeout_scale=${FAULTHEX_TIMEOUT_SCALE}")
