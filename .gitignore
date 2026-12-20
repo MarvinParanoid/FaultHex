@@ -1,0 +1,26 @@
+# Build trees
+/build/
+/out/
+cmake-build-*/
+
+# Experiment output (never commit run artifacts or mutable FileStore data)
+/artifacts/
+*.session
+*.seqnums
+*.header
+*.body
+*.current.log
+
+# Input specification: owner-maintained, lives alongside the checkout rather
+# than inside it. Referenced by docs/ but deliberately not a project artifact.
+/FIXLab-M0.md
+
+# Local-only developer overrides (must never carry absolute paths into the repo)
+CMakeUserPresets.json
+
+# Editor / tooling
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+*.swp

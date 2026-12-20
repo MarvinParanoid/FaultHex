@@ -1,0 +1,69 @@
+# Strict warning configuration for FIXLab's own targets.
+#
+# Deliberately applied PER TARGET via an INTERFACE library, never through
+# add_compile_options() / CMAKE_CXX_FLAGS. Third-party code (QuickFIX, Asio,
+# Catch2, nlohmann/json) must not be compiled under these flags, and their
+# headers are consumed as SYSTEM includes so their diagnostics cannot break
+# our -Werror build.
+
+add_library(fixlab_strict_flags INTERFACE)
+add_library(fixlab::strict_flags ALIAS fixlab_strict_flags)
+
+set(_fixlab_warnings
+  -Wall
+  -Wextra
+  -Wpedantic
+  -Wconversion
+  -Wsign-conversion
+  -Wshadow
+  -Wnon-virtual-dtor
+  -Woverloaded-virtual      # kept on: we deliberately avoid FIX::MessageCracker
+  -Wold-style-cast
+  -Wcast-align
+  -Wcast-qual
+  -Wunused
+  -Wdouble-promotion
+  -Wformat=2
+  -Wimplicit-fallthrough
+  -Wextra-semi
+)
+
+# Deliberately NOT enabled:
+#
+#   -Wnull-dereference  GCC emits it from the middle end after inlining, so the
+#                       -isystem suppression that protects us from third-party
+#                       header diagnostics does not apply. With -O2 it fires
+#                       inside asio/detail/impl/scheduler.ipp and it does not
+#                       fire at -O0, which would make the gate depend on build
+#                       type. A warning we cannot scope to our own code is not a
+#                       usable -Werror gate.
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  list(APPEND _fixlab_warnings -Wduplicated-cond -Wduplicated-branches -Wlogical-op -Wuseless-cast)
+endif()
+
+target_compile_options(fixlab_strict_flags INTERFACE
+  ${_fixlab_warnings}
+  $<$<BOOL:${FIXLAB_WERROR}>:-Werror>
+)
+
+target_compile_features(fixlab_strict_flags INTERFACE cxx_std_23)
+
+# Helper: every FIXLab-owned target goes through this.
+#
+# FIXLAB_QUICKFIX_HEADER_TARGETS is populated later, by FixlabDependencies.cmake;
+# the function body is evaluated at call time, so the ordering is fine. The
+# dependency is what keeps our object compilations from racing QuickFIX's
+# build-time header copy.
+function(fixlab_add_target_defaults target)
+  target_link_libraries(${target} PRIVATE fixlab::strict_flags)
+  if(FIXLAB_QUICKFIX_HEADER_TARGETS)
+    add_dependencies(${target} ${FIXLAB_QUICKFIX_HEADER_TARGETS})
+  endif()
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
+  )
+endfunction()

@@ -1,0 +1,166 @@
+# M0 deviations from `FIXLab-M0.md`
+
+`FIXLab-M0.md` is the original specification. It is owner-maintained, kept
+**unchanged**, and deliberately not tracked in this repository -- it is an input
+to the work, not an artifact of it. This file is the authoritative record of
+where the implementation departs from it, and why.
+Each entry is owner-approved. Entries marked *pending* are agreed in principle
+but not yet implemented, because the milestone that implements them has not run.
+
+Legend: **S** = simplification (removes planned work), **C** = correction
+(spec assumption was wrong), **L** = accepted limitation.
+
+| ID | Kind | Spec ref | Deviation | Status |
+|---|---|---|---|---|
+| C1 | S | §5.2 | No ephemeral-port retry loop for the broker acceptor | pending (M0.4) |
+| C2 | S | §3 | No C++17 adapter boundary; FIXLab is C++23 throughout | **done (M0.1)** |
+| C3 | C | §3 | `find_package(QuickFIX)` is impossible; pinned FetchContent only | **done (M0.1)** |
+| C4 | S | §3 | Standalone Asio 1.39.0 instead of Boost.Asio | **done (M0.1)** |
+| C5 | C | §5.1.6 | Framing is length-driven; DATA-field rejection belongs to the metadata scanner | pending (M0.2) |
+| C6 | C | §6 | `SendNextExpectedMsgSeqNum` must stay `N` | pending (M0.4) |
+| C7 | C | §6 | Broker `toApp` must never throw `DoNotSend` | pending (M0.4) |
+| C8 | L | §1.1, §2 | QuickFIX acceptor binds `INADDR_ANY`; loopback-only is not enforceable | **accepted** |
+| C9 | S | §6 | `FIX::MessageCracker` is not used; manual `MsgType` dispatch instead | pending (M0.4) |
+| C10 | C | §8 | Deadlines scale under sanitizers via `FIXLAB_TIMEOUT_SCALE` | partial (M0.1: preset defined) |
+| C11 | C | §9, §10 | Assertions are classified `evidence` or `invariant` | pending (M0.6) |
+| C12 | C | §10 | Added anti-vacuity assertion: no `35=3` / `35=j` observed | pending (M0.6) |
+| C13 | — | §0, §4 | Repository created at M0.1; licence is Apache-2.0 | **done (M0.1)** |
+
+Two further deviations were discovered while executing M0.1 and are recorded as
+C14 and C15.
+
+| ID | Kind | Spec ref | Deviation | Status |
+|---|---|---|---|---|
+| C14 | C | §3 | Dependencies fetched as archives pinned by commit SHA **and** SHA-256, not git clones | **done (M0.1)** |
+| C15 | C | §10 | `-Wnull-dereference` excluded from the strict warning set | **done (M0.1)** |
+
+---
+
+## C1 — No ephemeral-port retry loop
+
+§5.2 assumed QuickFIX has no reliable port-0 API and prescribed an
+OS-selected port with bounded retry on bind collision.
+
+Measured: `SocketAcceptPort=0` works. `SocketAcceptor::onInitialize()` records
+`m_sessionToPort[sessionID] = socket_hostport(acceptSocket)` — i.e. the result of
+`getsockname()` on the bound socket, not the configured value — and
+`SocketAcceptor::sessionToPort()` exposes it. Three consecutive runs reported
+ports 33227, 44705 and 44755.
+
+Consequence: startup becomes race-free rather than retry-based.
+
+1. Broker acceptor starts with `SocketAcceptPort=0`; read bound port **B**.
+2. Proxy binds `127.0.0.1:0`; read bound port **P**; upstream is `127.0.0.1:B`.
+3. Client settings are generated with `SocketConnectPort=P`.
+
+Incidental finding, not a defect in practice: `SocketAcceptor.cpp:74` casts the
+configured port through `(short)`, making ephemeral-range ports negative. The
+value round-trips correctly because every consumer converts via `uint16_t` and
+`htons`. It is nonetheless another reason to read the port from
+`sessionToPort()` rather than trust the configuration.
+
+## C5 — Framing is length-driven
+
+§5.1.6 conflates frame delimitation with support for `DATA` fields. Frame
+boundaries derive **only** from `BodyLength(9)`:
+
+```
+8=FIX.4.4<SOH> 9=<n><SOH>  +  exactly n body bytes  +  "10=ddd<SOH>" (7 bytes)
+```
+
+This is immune to embedded SOH and to `10=` appearing inside a payload. The
+restriction to plain tag-value belongs to the **metadata scanner**, which walks
+the body extracting 35/34/17/150/14/43 and must refuse the 16 `LENGTH` tags of
+the FIX 4.4 dictionary (90, 93, 95, 212, 348, 350, 352, 354, 356, 358, 360, 362,
+364, 445, 618, 621) with an explicit `unsupported_data_field` error.
+
+External behaviour is unchanged from the spec — unsupported input still closes
+the connection diagnosably — but a whole class of mis-framing bugs becomes
+impossible rather than merely detectable.
+
+Two validations the spec does not state explicitly are required:
+the three bytes following the body **must** be `10=` (this is the real check that
+`BodyLength` was honest), and tag 9's value must be unsigned decimal digits with
+no sign, padding or excess leading zeros.
+
+## C6 — `SendNextExpectedMsgSeqNum` must stay `N`
+
+Not mentioned in §6, but a single-flag kill switch for the primary experiment.
+`Session.cpp:254`:
+
+```cpp
+if (isTargetTooHigh(msgSeqNum) && !resetSeqNumFlag) {
+  if (m_sendNextExpectedMsgSeqNum) {
+    m_state.queue(msgSeqNum, logon);
+    m_state.resendRange(...);   // no ResendRequest is emitted
+  } else {
+    doTargetTooHigh(logon);     // ResendRequest originates here
+  }
+}
+```
+
+With the flag set, the gap is negotiated through Logon tag 789 and scenario B
+would complete without ever producing a ResendRequest — a silently green run
+that proves nothing. The default is `N`; M0 fixes it explicitly and asserts it.
+
+## C7 — Broker `toApp` must never throw `DoNotSend`
+
+§7.B.4 requires that a gap fill over the target sequence fails the scenario but
+does not name the mechanism. `Session.cpp:645`:
+
+```cpp
+bool Session::resend(Message &message) {
+  insertOrigSendingTime(header, sendingTime);   // 122 := original 52
+  header.setField(PossDupFlag(true));           // 43=Y
+  insertSendingTime(header);                    // fresh 52
+  try { m_application.toApp(message, m_sessionID); return true; }
+  catch (DoNotSend &) { return false; }         // becomes SequenceReset GapFill
+}
+```
+
+`43=Y`, `122`, and the preserved `34` are native QuickFIX behaviour, exactly as
+§7.B.4 expects. The only way to break it is an exception from our own `toApp`.
+
+Related confirmations from the same source: `generateResendRequest` sets
+`EndSeqNo=0` for FIX ≥ 4.2 (matching §7.B.4's open-ended expectation), and
+`nextResendRequest` replays application messages verbatim while collapsing admin
+messages into gap fills.
+
+## C8 — Acceptor binds `INADDR_ANY` (accepted limitation)
+
+§1.1 and §2 describe M0 as loopback-only. `socket_createAcceptor` in QuickFIX
+hard-codes `INADDR_ANY`, and QuickFIX/C++ exposes no bind-address setting for
+`SocketAcceptor` (only `SocketConnectHost`, which is initiator-side).
+
+FIXLab's own proxy listener binds `127.0.0.1` explicitly. The **broker acceptor
+does not and cannot**, so while every connection FIXLab initiates is loopback,
+the acceptor's listening socket is reachable from any interface for the lifetime
+of a run.
+
+Owner decision: accepted for M0, must be resolved before any corporate pilot.
+README states this plainly and makes no claim of network isolation. FIXLab must
+not be run outside a trusted or isolated environment.
+
+## C10 — Timeout scaling under sanitizers
+
+§8's fixed 5 s / 15 s / 30 s budgets do not survive ASan+UBSan, where the run
+slows by a large factor while `ReconnectInterval=1` and QuickFIX's ~1 s poll
+granularity stay fixed. Fixed budgets there generate flaky reds, and flaky reds
+create pressure to weaken the oracle — the exact failure mode §10 guards against.
+
+`FIXLAB_TIMEOUT_SCALE` multiplies every deadline and every CTest timeout;
+default 1, set to 4 in the `clang-asan-ubsan` preset. M0.1 defines the preset
+variable; it acquires meaning when the first timed experiment lands in M0.4.
+
+## C14 — Archive pins instead of git clones
+
+See ADR 0001 §4 for the measurements. Both the commit SHA (in the URL) and a
+SHA-256 of the archive are pinned, satisfying §3's requirement that nothing
+float. A clean configure drops from 447 s to 41 s.
+
+## C15 — `-Wnull-dereference` excluded
+
+See ADR 0001 §7. GCC raises it from the middle end after inlining, so `-isystem`
+does not suppress it; at `-O2` it fires inside Asio's `scheduler.ipp` and at
+`-O0` it does not fire at all. Kept out of the strict set rather than silently
+disabled at the call site.
