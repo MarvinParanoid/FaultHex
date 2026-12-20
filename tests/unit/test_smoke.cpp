@@ -110,14 +110,37 @@ TEST_CASE("stock dictionary validation actually rejects bad messages", "[smoke][
   // Guards against a silently disabled validator: if this ever stops throwing,
   // every later experiment's "QuickFIX validated it" claim becomes worthless.
   const FIX::DataDictionary dictionary(std::string{faulthex::build_info().fix44_dictionary});
+  const std::string wire = make_execution_report().toString();
 
-  FIX44::ExecutionReport report = make_execution_report();
-  report.removeField(FIX::FIELD::ExecID); // required field (17)
-  CHECK_THROWS_AS(dictionary.validate(report), FIX::RequiredTagMissing);
+  // Positive control. Without it the negative cases below could pass for an
+  // unrelated reason, which is exactly what happened in an earlier revision of
+  // this test: it validated an *unserialised* FIX44::ExecutionReport, which
+  // throws RequiredTagMissing for BodyLength(9) whether or not the field under
+  // test is present. Validation must run on a parsed message.
+  FIX::Message valid;
+  REQUIRE_NOTHROW(valid.setString(wire, true, &dictionary));
+  REQUIRE_NOTHROW(dictionary.validate(valid));
 
-  FIX::Message truncated;
-  CHECK_THROWS_AS(truncated.setString("8=FIX.4.4\x01" "9=5\x01" "35=8\x01", true, &dictionary),
-                  FIX::InvalidMessage);
+  SECTION("a missing required field is rejected, naming that field") {
+    FIX::Message without_exec_id;
+    without_exec_id.setString(wire, true, &dictionary);
+    without_exec_id.removeField(FIX::FIELD::ExecID); // required field (17)
+
+    // Assert on the offending tag, not merely on the exception type: type alone
+    // does not distinguish "ExecID is missing" from any other missing field.
+    try {
+      dictionary.validate(without_exec_id);
+      FAIL("validate() accepted an ExecutionReport with no ExecID(17)");
+    } catch (const FIX::RequiredTagMissing &e) {
+      CHECK(e.field == FIX::FIELD::ExecID);
+    }
+  }
+
+  SECTION("a BodyLength that disagrees with the payload is rejected at parse time") {
+    FIX::Message truncated;
+    CHECK_THROWS_AS(truncated.setString("8=FIX.4.4\x01" "9=5\x01" "35=8\x01", true, &dictionary),
+                    FIX::InvalidMessage);
+  }
 }
 
 TEST_CASE("QuickFIX session registry starts empty in a fresh process", "[smoke][quickfix]") {
