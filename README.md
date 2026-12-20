@@ -3,10 +3,11 @@
 Protocol-aware chaos engineering laboratory for FIX integrations and electronic
 trading systems.
 
-> **Status: M0.1 of an M0 engineering spike.** This is not a product, not a
+> **Status: M0.2 of an M0 engineering spike.** This is not a product, not a
 > release, and not a general-purpose tool for third-party counterparties. What
-> is implemented today is the build foundation and a smoke test. The experiments
-> described in the specification do not exist yet.
+> is implemented today is the build foundation and the streaming FIX 4.4 frame
+> decoder. The proxy, the FIX fixtures and the experiments described in the
+> specification do not exist yet.
 
 ## Security and environment constraints
 
@@ -128,6 +129,7 @@ what happened is never reported as a pass, and never as a business failure.
 cmake/      pinned dependency manifest, strict flags, test helpers
 docs/       ADRs and the record of deviations from the specification
 include/    public headers for FaultHex's own targets
+src/wire/   streaming FIX 4.4 frame decoder (the TCP relay joins it in M0.3)
 src/        library code and the CLI
 tests/      unit tests (integration tests arrive with the proxy, M0.3)
 ```

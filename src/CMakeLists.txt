@@ -1,11 +1,22 @@
+# Public headers for every FaultHex-owned target. Declared once so module
+# libraries do not each re-state the include path.
+add_library(faulthex_public_headers INTERFACE)
+add_library(faulthex::public_headers ALIAS faulthex_public_headers)
+target_include_directories(faulthex_public_headers INTERFACE "${PROJECT_SOURCE_DIR}/include")
+
+add_subdirectory(wire)
+
 # Build provenance. QuickFIX publishes no version macro, so the pinned commit
 # recorded by the dependency manifest is the authoritative identifier.
 add_library(faulthex_build_info STATIC build_info.cpp)
 add_library(faulthex::build_info ALIAS faulthex_build_info)
 faulthex_add_target_defaults(faulthex_build_info)
 
-target_include_directories(faulthex_build_info PUBLIC "${PROJECT_SOURCE_DIR}/include")
-target_link_libraries(faulthex_build_info PUBLIC faulthex::asio nlohmann_json::nlohmann_json)
+target_link_libraries(faulthex_build_info PUBLIC
+  faulthex::public_headers
+  faulthex::asio
+  nlohmann_json::nlohmann_json
+)
 target_compile_definitions(faulthex_build_info PRIVATE
   FAULTHEX_VERSION="${PROJECT_VERSION}"
   FAULTHEX_QUICKFIX_COMMIT="${FAULTHEX_QUICKFIX_COMMIT}"

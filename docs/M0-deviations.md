@@ -19,7 +19,7 @@ Legend: **S** = simplification (removes planned work), **C** = correction
 | C2 | S | §3 | No C++17 adapter boundary; FaultHex is C++23 throughout | **done (M0.1)** |
 | C3 | C | §3 | `find_package(QuickFIX)` is impossible; pinned FetchContent only | **done (M0.1)** |
 | C4 | S | §3 | Standalone Asio 1.39.0 instead of Boost.Asio | **done (M0.1)** |
-| C5 | C | §5.1.6 | Framing is length-driven; DATA-field rejection belongs to the metadata scanner | pending (M0.2) |
+| C5 | C | §5.1.6 | Framing is length-driven; DATA-field rejection belongs to the metadata scanner | **done (M0.2)** |
 | C6 | C | §6 | `SendNextExpectedMsgSeqNum` must stay `N` | pending (M0.4) |
 | C7 | C | §6 | Broker `toApp` must never throw `DoNotSend` | pending (M0.4) |
 | C8 | L | §1.1, §2 | QuickFIX acceptor binds `INADDR_ANY`; loopback-only is not enforceable | **accepted** |
@@ -85,6 +85,19 @@ Two validations the spec does not state explicitly are required:
 the three bytes following the body **must** be `10=` (this is the real check that
 `BodyLength` was honest), and tag 9's value must be unsigned decimal digits with
 no sign, padding or excess leading zeros.
+
+Implemented in M0.2. One streaming nuance surfaced while testing it and is
+worth recording, because the obvious test for it asserts the wrong thing: when
+`BodyLength` is **larger** than the real body, the framer must return
+"need more data" rather than an error, because it does not yet hold the bytes at
+the position it would have to inspect. Rejecting earlier would be a false
+positive on a stream that is merely incomplete. A `BodyLength` that is too
+*small* is rejected immediately, since the evidence is already in hand. Both
+directions are covered by tests.
+
+The implementation also enforces that MsgType(35) is the first body field, which
+FIX 4.4 requires and QuickFIX always emits. This was verified against real
+engine output rather than assumed.
 
 ## C6 — `SendNextExpectedMsgSeqNum` must stay `N`
 
