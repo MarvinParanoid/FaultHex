@@ -92,6 +92,18 @@ endif()
 # ---------------------------------------------------------------------------
 # Normalised targets consumed by the rest of the project
 # ---------------------------------------------------------------------------
+
+# QuickFIX and Asio are consumed through wrapper targets below, which mark their
+# include directories SYSTEM. nlohmann/json and Catch2 are linked directly, and
+# neither marks its own interface includes SYSTEM -- so without this their
+# headers would be compiled under FaultHex's -Werror warning set, and any future
+# version bump could break our build with a third-party diagnostic. The SYSTEM
+# target property (CMake >= 3.25) propagates to consumers.
+foreach(_fh_system_target nlohmann_json Catch2 Catch2WithMain)
+  if(TARGET ${_fh_system_target})
+    set_target_properties(${_fh_system_target} PROPERTIES SYSTEM TRUE)
+  endif()
+endforeach()
 # Upstream publishes its public headers by copying src/C++/*.h into
 # <src>/include/quickfix from a standalone `add_custom_target(... ALL)` named
 # QUICKFIX_HEADERS_COPY, which nothing depends on. Under a parallel build a
