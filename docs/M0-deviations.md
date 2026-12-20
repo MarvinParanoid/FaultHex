@@ -1,5 +1,8 @@
 # M0 deviations from `FIXLab-M0.md`
 
+The project was named FIXLab when this specification was written; it is now
+FaultHex (ADR 0002). The specification keeps its original filename.
+
 `FIXLab-M0.md` is the original specification. It is owner-maintained, kept
 **unchanged**, and deliberately not tracked in this repository -- it is an input
 to the work, not an artifact of it. This file is the authoritative record of
@@ -13,7 +16,7 @@ Legend: **S** = simplification (removes planned work), **C** = correction
 | ID | Kind | Spec ref | Deviation | Status |
 |---|---|---|---|---|
 | C1 | S | §5.2 | No ephemeral-port retry loop for the broker acceptor | pending (M0.4) |
-| C2 | S | §3 | No C++17 adapter boundary; FIXLab is C++23 throughout | **done (M0.1)** |
+| C2 | S | §3 | No C++17 adapter boundary; FaultHex is C++23 throughout | **done (M0.1)** |
 | C3 | C | §3 | `find_package(QuickFIX)` is impossible; pinned FetchContent only | **done (M0.1)** |
 | C4 | S | §3 | Standalone Asio 1.39.0 instead of Boost.Asio | **done (M0.1)** |
 | C5 | C | §5.1.6 | Framing is length-driven; DATA-field rejection belongs to the metadata scanner | pending (M0.2) |
@@ -21,7 +24,7 @@ Legend: **S** = simplification (removes planned work), **C** = correction
 | C7 | C | §6 | Broker `toApp` must never throw `DoNotSend` | pending (M0.4) |
 | C8 | L | §1.1, §2 | QuickFIX acceptor binds `INADDR_ANY`; loopback-only is not enforceable | **accepted** |
 | C9 | S | §6 | `FIX::MessageCracker` is not used; manual `MsgType` dispatch instead | pending (M0.4) |
-| C10 | C | §8 | Deadlines scale under sanitizers via `FIXLAB_TIMEOUT_SCALE` | partial (M0.1: preset defined) |
+| C10 | C | §8 | Deadlines scale under sanitizers via `FAULTHEX_TIMEOUT_SCALE` | partial (M0.1: preset defined) |
 | C11 | C | §9, §10 | Assertions are classified `evidence` or `invariant` | pending (M0.6) |
 | C12 | C | §10 | Added anti-vacuity assertion: no `35=3` / `35=j` observed | pending (M0.6) |
 | C13 | — | §0, §4 | Repository created at M0.1; licence is Apache-2.0 | **done (M0.1)** |
@@ -132,13 +135,13 @@ messages into gap fills.
 hard-codes `INADDR_ANY`, and QuickFIX/C++ exposes no bind-address setting for
 `SocketAcceptor` (only `SocketConnectHost`, which is initiator-side).
 
-FIXLab's own proxy listener binds `127.0.0.1` explicitly. The **broker acceptor
-does not and cannot**, so while every connection FIXLab initiates is loopback,
+FaultHex's own proxy listener binds `127.0.0.1` explicitly. The **broker acceptor
+does not and cannot**, so while every connection FaultHex initiates is loopback,
 the acceptor's listening socket is reachable from any interface for the lifetime
 of a run.
 
 Owner decision: accepted for M0, must be resolved before any corporate pilot.
-README states this plainly and makes no claim of network isolation. FIXLab must
+README states this plainly and makes no claim of network isolation. FaultHex must
 not be run outside a trusted or isolated environment.
 
 ## C10 — Timeout scaling under sanitizers
@@ -148,7 +151,7 @@ slows by a large factor while `ReconnectInterval=1` and QuickFIX's ~1 s poll
 granularity stay fixed. Fixed budgets there generate flaky reds, and flaky reds
 create pressure to weaken the oracle — the exact failure mode §10 guards against.
 
-`FIXLAB_TIMEOUT_SCALE` multiplies every deadline and every CTest timeout;
+`FAULTHEX_TIMEOUT_SCALE` multiplies every deadline and every CTest timeout;
 default 1, set to 4 in the `clang-asan-ubsan` preset. M0.1 defines the preset
 variable; it acquires meaning when the first timed experiment lands in M0.4.
 

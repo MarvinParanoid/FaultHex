@@ -1,13 +1,13 @@
 // M0.1 smoke test.
 //
 // Purpose: prove the pinned toolchain actually links and exercises every
-// third-party component FIXLab depends on. Each check is written so that it
+// third-party component FaultHex depends on. Each check is written so that it
 // fails if the dependency is absent OR silently degraded -- in particular the
 // FIX data dictionary checks assert both that a valid message is accepted and
 // that an invalid one is rejected, so a disabled validator cannot pass.
 
-#include "fixlab/build_info.hpp"
-#include "fixlab/exit_code.hpp"
+#include "faulthex/build_info.hpp"
+#include "faulthex/exit_code.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -55,25 +55,25 @@ FIX44::ExecutionReport make_execution_report() {
 } // namespace
 
 TEST_CASE("build provenance is embedded", "[smoke][build]") {
-  const fixlab::BuildInfo &info = fixlab::build_info();
+  const faulthex::BuildInfo &info = faulthex::build_info();
 
-  CHECK(info.fixlab_version == "0.0.1");
+  CHECK(info.faulthex_version == "0.0.1");
   CHECK(info.quickfix_commit == "2ce8a60667d95a55cdc57a210f165e19cb757126");
   CHECK(info.asio_commit == "190a8d8daf1cc62909b4e0c72ff491ba264ca98e");
   CHECK(info.json_commit == "55f93686c01528224f448c19128836e7df245f72");
   CHECK_FALSE(info.compiler.empty());
-  CHECK(fixlab::build_info_text().find("fixlab 0.0.1") == 0);
+  CHECK(faulthex::build_info_text().find("faulthex 0.0.1") == 0);
 }
 
 TEST_CASE("exit code contract", "[smoke][cli]") {
-  STATIC_CHECK(fixlab::to_int(fixlab::ExitCode::pass) == 0);
-  STATIC_CHECK(fixlab::to_int(fixlab::ExitCode::fail) == 1);
-  STATIC_CHECK(fixlab::to_int(fixlab::ExitCode::error) == 2);
-  STATIC_CHECK(fixlab::to_int(fixlab::ExitCode::usage) == 64);
+  STATIC_CHECK(faulthex::to_int(faulthex::ExitCode::pass) == 0);
+  STATIC_CHECK(faulthex::to_int(faulthex::ExitCode::fail) == 1);
+  STATIC_CHECK(faulthex::to_int(faulthex::ExitCode::error) == 2);
+  STATIC_CHECK(faulthex::to_int(faulthex::ExitCode::usage) == 64);
 }
 
 TEST_CASE("pinned FIX44 dictionary is present and loadable", "[smoke][quickfix]") {
-  const std::filesystem::path path{fixlab::build_info().fix44_dictionary};
+  const std::filesystem::path path{faulthex::build_info().fix44_dictionary};
   REQUIRE(std::filesystem::exists(path));
 
   const FIX::DataDictionary dictionary(path.string());
@@ -94,7 +94,7 @@ TEST_CASE("QuickFIX generated messages round-trip through the wire format", "[sm
   CHECK(wire.substr(wire.size() - 7, 3) == "10=");
   CHECK(wire.back() == kSoh);
 
-  const FIX::DataDictionary dictionary(std::string{fixlab::build_info().fix44_dictionary});
+  const FIX::DataDictionary dictionary(std::string{faulthex::build_info().fix44_dictionary});
   FIX::Message parsed;
   REQUIRE_NOTHROW(parsed.setString(wire, true, &dictionary));
   REQUIRE_NOTHROW(dictionary.validate(parsed));
@@ -109,7 +109,7 @@ TEST_CASE("QuickFIX generated messages round-trip through the wire format", "[sm
 TEST_CASE("stock dictionary validation actually rejects bad messages", "[smoke][quickfix]") {
   // Guards against a silently disabled validator: if this ever stops throwing,
   // every later experiment's "QuickFIX validated it" claim becomes worthless.
-  const FIX::DataDictionary dictionary(std::string{fixlab::build_info().fix44_dictionary});
+  const FIX::DataDictionary dictionary(std::string{faulthex::build_info().fix44_dictionary});
 
   FIX44::ExecutionReport report = make_execution_report();
   report.removeField(FIX::FIELD::ExecID); // required field (17)

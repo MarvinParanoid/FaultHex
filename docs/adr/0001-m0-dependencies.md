@@ -3,11 +3,16 @@
 - **Status:** accepted
 - **Date:** 2026-12-20
 - **Scope:** M0.1 only. Supersedes nothing.
+- **Note:** written while the project was named FIXLab. It was renamed to
+  FaultHex in ADR 0002; identifier and path references below have been updated
+  to their current spelling so this document stays accurate as a reference. The
+  decisions themselves are unchanged. `FIXLab-M0.md` keeps its original filename
+  because it is owner-maintained input, not a project artifact.
 
 ## Context
 
 `FIXLab-M0.md` §3 requires a reproducible build on GCC *and* Clang, pinned
-dependencies with no floating refs, C++23 for FIXLab's own targets, and an
+dependencies with no floating refs, C++23 for FaultHex's own targets, and an
 explicit decision on how QuickFIX/C++ is consumed. Several of the spec's
 assumptions were hedges written before any build had been attempted. This ADR
 records what was actually measured on the development host and what was decided
@@ -29,7 +34,7 @@ GCC 16.2.1 and Clang 23.1.7**, ~31 s wall clock.
 CMake 4.x's lower bound and is accepted by CMake 4.5.2. This is a brittle edge:
 if CMake raises the floor again, the pin must be revisited.
 
-### 2. FIXLab's own code is C++23 throughout — no C++17 adapter layer
+### 2. FaultHex's own code is C++23 throughout — no C++17 adapter layer
 
 §3 allowed for isolating QuickFIX behind a C++17 target "if C++23 is
 incompatible with the QuickFIX headers". It is not. A probe translation unit
@@ -94,20 +99,20 @@ too fresh for a reproducibility-focused spike.
 
 1. **Source-tree pollution.** Upstream sets its output directories from
    `CMAKE_SOURCE_DIR`, not `CMAKE_CURRENT_SOURCE_DIR`. Consumed via
-   `add_subdirectory`, it would write `libquickfix.a` into *FIXLab's* source
+   `add_subdirectory`, it would write `libquickfix.a` into *FaultHex's* source
    root. Neutralised by pre-seeding `QUICKFIX_LIB_OUTPUT_DIR` in the cache.
 2. **Non-SYSTEM include directory.** Upstream exports
    `target_include_directories(quickfix INTERFACE …)` without `SYSTEM`, which
    would feed third-party diagnostics into our `-Werror` build. Re-exported as
-   `SYSTEM` through the `fixlab::quickfix` wrapper target.
+   `SYSTEM` through the `faulthex::quickfix` wrapper target.
 3. **Header-publication race (real, intermittent).** Upstream publishes its
    public headers by copying `src/C++/*.h` into `<src>/include/quickfix` from a
    standalone `add_custom_target(QUICKFIX_HEADERS_COPY ALL …)` that *nothing
    depends on*. Under `-j16` this reproducibly failed with
    `Exceptions.h:26: fatal error: Utility.h: No such file or directory` — the
-   copy had reached `Exceptions.h` but not yet `Utility.h`. Every FIXLab target
+   copy had reached `Exceptions.h` but not yet `Utility.h`. Every FaultHex target
    now takes an explicit dependency on that custom target via
-   `fixlab_add_target_defaults()`, and the configure step hard-errors if the
+   `faulthex_add_target_defaults()`, and the configure step hard-errors if the
    target disappears in a future pin.
 
 Note that upstream also generates `Allocator.h` and the entire `include/` tree
@@ -124,9 +129,9 @@ build type, is not a usable `-Werror` gate. All other strict warnings are kept.
 
 ### 8. Strict flags are per-target; sanitizer flags are intentionally global
 
-§3 forbids global compiler flags that affect dependencies. FIXLab's warning set
-is therefore attached to an INTERFACE target (`fixlab::strict_flags`) and applied
-only to FIXLab-owned targets.
+§3 forbids global compiler flags that affect dependencies. FaultHex's warning set
+is therefore attached to an INTERFACE target (`faulthex::strict_flags`) and applied
+only to FaultHex-owned targets.
 
 Sanitizers are the deliberate exception: the `clang-asan-ubsan` preset sets them
 through `CMAKE_CXX_FLAGS` so that QuickFIX is instrumented too. Partial
@@ -136,7 +141,7 @@ semantic flag change, and it is confined to one preset.
 
 ### 9. Licensing
 
-FIXLab's own code is Apache-2.0 (owner decision). QuickFIX ships under the
+FaultHex's own code is Apache-2.0 (owner decision). QuickFIX ships under the
 QuickFIX Software License v1.0, a BSD-style licence whose clause 3 requires an
 acknowledgment; it is reproduced in `NOTICE`. The FIX 4.4 dictionary carries the
 same terms. No third-party source is vendored into this repository — everything
@@ -151,7 +156,7 @@ the repository itself.
 | `cmake --preset clang` + build + `ctest` | 14/14 pass; one warning, inside QuickFIX's own TU |
 | `cmake --preset clang-asan-ubsan` + build + `ctest` | 14/14 pass, **no suppressions required** |
 | Sanitizers genuinely active | `__asan_init` + 49 `__ubsan_handle_*` symbols present; a deliberate-leak probe under the same options exits non-zero with a LeakSanitizer report |
-| FIXLab-owned code warnings under `-Werror` | zero, all three presets |
+| FaultHex-owned code warnings under `-Werror` | zero, all three presets |
 
 ## Consequences
 
@@ -159,4 +164,4 @@ the repository itself.
 - The `URL_HASH` values must be regenerated whenever a pin changes; the procedure
   is in `README.md`.
 - `tests/data/lsan.supp` exists but is empty. Policy: it may only ever suppress
-  leaks in pinned third-party code, never in FIXLab's own.
+  leaks in pinned third-party code, never in FaultHex's own.

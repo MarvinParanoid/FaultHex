@@ -1,11 +1,8 @@
-# FIXLab
+# FaultHex
 
 Protocol-aware chaos engineering laboratory for FIX integrations and electronic
 trading systems.
 
-> **Working title.** "FIXLab" has not been cleared for trademark conflicts and
-> will be revisited once a brand is chosen.
->
 > **Status: M0.1 of an M0 engineering spike.** This is not a product, not a
 > release, and not a general-purpose tool for third-party counterparties. What
 > is implemented today is the build foundation and a smoke test. The experiments
@@ -13,14 +10,14 @@ trading systems.
 
 ## Security and environment constraints
 
-**Do not run FIXLab outside a trusted or isolated environment.**
+**Do not run FaultHex outside a trusted or isolated environment.**
 
 M0 is designed around loopback traffic, but loopback-only operation is *not
 enforceable* at this layer. QuickFIX/C++ binds its acceptor socket with
 `INADDR_ANY` and exposes no setting to restrict the bind address, so while every
-connection FIXLab itself initiates targets `127.0.0.1`, the broker acceptor's
+connection FaultHex itself initiates targets `127.0.0.1`, the broker acceptor's
 listening socket is reachable from any interface for the duration of a run.
-FIXLab's own proxy listener does bind `127.0.0.1` explicitly.
+FaultHex's own proxy listener does bind `127.0.0.1` explicitly.
 
 No claim of full network isolation is made. Resolving this is a prerequisite for
 any corporate pilot. See `docs/M0-deviations.md` (C8).
@@ -95,7 +92,7 @@ gate builds from a clean checkout with no overrides.
 
 ### Changing a pinned dependency
 
-Update both the commit and the hash in `cmake/FixlabDependencies.cmake`:
+Update both the commit and the hash in `cmake/FaultHexDependencies.cmake`:
 
 ```bash
 curl -sSL "https://codeload.github.com/<owner>/<repo>/tar.gz/<full-commit-sha>" \
@@ -105,8 +102,8 @@ curl -sSL "https://codeload.github.com/<owner>/<repo>/tar.gz/<full-commit-sha>" 
 ## Commands
 
 ```bash
-fixlab --version   # build provenance, including every dependency pin
-fixlab --help
+faulthex --version   # build provenance, including every dependency pin
+faulthex --help
 ```
 
 Experiment subcommands (`demo baseline | recovery | duplicate`) arrive in later
@@ -130,7 +127,7 @@ what happened is never reported as a pass, and never as a business failure.
 ```
 cmake/      pinned dependency manifest, strict flags, test helpers
 docs/       ADRs and the record of deviations from the specification
-include/    public headers for FIXLab's own targets
+include/    public headers for FaultHex's own targets
 src/        library code and the CLI
 tests/      unit tests (integration tests arrive with the proxy, M0.3)
 ```
@@ -144,7 +141,7 @@ tests/      unit tests (integration tests arrive with the proxy, M0.3)
 
 ## Licence
 
-FIXLab's own code is licensed under the Apache License 2.0; see `LICENSE`.
+FaultHex's own code is licensed under the Apache License 2.0; see `LICENSE`.
 Third-party components are fetched at build time and remain under their own
 licences; see `NOTICE` for attributions, including the acknowledgment required
 by the QuickFIX Software License.

@@ -1,6 +1,6 @@
 #pragma once
 
-namespace fixlab {
+namespace faulthex {
 
 /// Process exit codes. This mapping is part of the CLI contract (spec section 9)
 /// and is deliberately defined once, here, so no call site can invent its own.
@@ -18,4 +18,4 @@ enum class ExitCode : int {
 
 [[nodiscard]] constexpr int to_int(ExitCode code) noexcept { return static_cast<int>(code); }
 
-} // namespace fixlab
+} // namespace faulthex

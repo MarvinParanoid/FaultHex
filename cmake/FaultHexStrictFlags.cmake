@@ -1,4 +1,4 @@
-# Strict warning configuration for FIXLab's own targets.
+# Strict warning configuration for FaultHex's own targets.
 #
 # Deliberately applied PER TARGET via an INTERFACE library, never through
 # add_compile_options() / CMAKE_CXX_FLAGS. Third-party code (QuickFIX, Asio,
@@ -6,10 +6,10 @@
 # headers are consumed as SYSTEM includes so their diagnostics cannot break
 # our -Werror build.
 
-add_library(fixlab_strict_flags INTERFACE)
-add_library(fixlab::strict_flags ALIAS fixlab_strict_flags)
+add_library(faulthex_strict_flags INTERFACE)
+add_library(faulthex::strict_flags ALIAS faulthex_strict_flags)
 
-set(_fixlab_warnings
+set(_faulthex_warnings
   -Wall
   -Wextra
   -Wpedantic
@@ -39,26 +39,26 @@ set(_fixlab_warnings
 #                       usable -Werror gate.
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  list(APPEND _fixlab_warnings -Wduplicated-cond -Wduplicated-branches -Wlogical-op -Wuseless-cast)
+  list(APPEND _faulthex_warnings -Wduplicated-cond -Wduplicated-branches -Wlogical-op -Wuseless-cast)
 endif()
 
-target_compile_options(fixlab_strict_flags INTERFACE
-  ${_fixlab_warnings}
-  $<$<BOOL:${FIXLAB_WERROR}>:-Werror>
+target_compile_options(faulthex_strict_flags INTERFACE
+  ${_faulthex_warnings}
+  $<$<BOOL:${FAULTHEX_WERROR}>:-Werror>
 )
 
-target_compile_features(fixlab_strict_flags INTERFACE cxx_std_23)
+target_compile_features(faulthex_strict_flags INTERFACE cxx_std_23)
 
-# Helper: every FIXLab-owned target goes through this.
+# Helper: every FaultHex-owned target goes through this.
 #
-# FIXLAB_QUICKFIX_HEADER_TARGETS is populated later, by FixlabDependencies.cmake;
+# FAULTHEX_QUICKFIX_HEADER_TARGETS is populated later, by FaultHexDependencies.cmake;
 # the function body is evaluated at call time, so the ordering is fine. The
 # dependency is what keeps our object compilations from racing QuickFIX's
 # build-time header copy.
-function(fixlab_add_target_defaults target)
-  target_link_libraries(${target} PRIVATE fixlab::strict_flags)
-  if(FIXLAB_QUICKFIX_HEADER_TARGETS)
-    add_dependencies(${target} ${FIXLAB_QUICKFIX_HEADER_TARGETS})
+function(faulthex_add_target_defaults target)
+  target_link_libraries(${target} PRIVATE faulthex::strict_flags)
+  if(FAULTHEX_QUICKFIX_HEADER_TARGETS)
+    add_dependencies(${target} ${FAULTHEX_QUICKFIX_HEADER_TARGETS})
   endif()
   set_target_properties(${target} PROPERTIES
     CXX_STANDARD 23

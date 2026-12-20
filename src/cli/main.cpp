@@ -1,5 +1,5 @@
-#include "fixlab/build_info.hpp"
-#include "fixlab/exit_code.hpp"
+#include "faulthex/build_info.hpp"
+#include "faulthex/exit_code.hpp"
 
 #include <print>
 #include <span>
@@ -9,11 +9,11 @@
 namespace {
 
 constexpr std::string_view kUsage =
-    "fixlab - protocol-aware chaos engineering laboratory for FIX integrations\n"
+    "faulthex - protocol-aware chaos engineering laboratory for FIX integrations\n"
     "\n"
     "Usage:\n"
-    "  fixlab --version\n"
-    "  fixlab --help\n"
+    "  faulthex --version\n"
+    "  faulthex --help\n"
     "\n"
     "Exit codes:\n"
     "  0   PASS   required evidence collected, invariants hold\n"
@@ -33,20 +33,20 @@ int main(int argc, char **argv) {
 
   if (args.size() == 1) {
     if (args[0] == "--version") {
-      std::print("{}", fixlab::build_info_text());
-      return fixlab::to_int(fixlab::ExitCode::pass);
+      std::print("{}", faulthex::build_info_text());
+      return faulthex::to_int(faulthex::ExitCode::pass);
     }
     if (args[0] == "--help" || args[0] == "-h") {
       std::print("{}", kUsage);
-      return fixlab::to_int(fixlab::ExitCode::pass);
+      return faulthex::to_int(faulthex::ExitCode::pass);
     }
   }
 
   if (args.empty()) {
-    std::println(stderr, "fixlab: no command given");
+    std::println(stderr, "faulthex: no command given");
   } else {
-    std::println(stderr, "fixlab: unrecognised arguments");
+    std::println(stderr, "faulthex: unrecognised arguments");
   }
   std::print(stderr, "{}", kUsage);
-  return fixlab::to_int(fixlab::ExitCode::usage);
+  return faulthex::to_int(faulthex::ExitCode::usage);
 }

@@ -1,7 +1,7 @@
 # LeakSanitizer suppressions.
 #
 # POLICY: this file may only suppress leaks inside pinned third-party code.
-# Suppressing a leak in FIXLab's own code to turn a gate green is prohibited
+# Suppressing a leak in FaultHex's own code to turn a gate green is prohibited
 # (spec section 10). Every entry must name the upstream component and the reason.
 #
 # No entries are required as of M0.1. Entries added later must be justified here

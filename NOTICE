@@ -1,5 +1,5 @@
-FIXLab (working title)
-Copyright 2026 FIXLab contributors
+FaultHex
+Copyright 2026 FaultHex contributors
 
 This product includes software developed by quickfixengine.org
 (http://www.quickfixengine.org/).
@@ -8,7 +8,7 @@ This product includes software developed by quickfixengine.org
 Third-party dependencies
 ------------------------------------------------------------------------------
 
-FIXLab's own source code is licensed under the Apache License, Version 2.0
+FaultHex's own source code is licensed under the Apache License, Version 2.0
 (see LICENSE). The dependencies below are NOT vendored into this repository;
 they are fetched at CMake configure time at pinned commits. Their licenses
 govern their own source and any binaries built from them.
@@ -32,6 +32,6 @@ nlohmann/json -- https://github.com/nlohmann/json
   Pinned commit 55f93686c01528224f448c19128836e7df245f72 (tag v3.12.0)
   MIT License.
 
-FIX Protocol is a trademark of FIX Protocol Ltd. FIXLab is an independent
+FIX Protocol is a trademark of FIX Protocol Ltd. FaultHex is an independent
 project and is not affiliated with, endorsed by, or sponsored by FIX Protocol
 Ltd or quickfixengine.org.

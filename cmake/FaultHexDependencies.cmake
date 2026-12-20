@@ -1,4 +1,4 @@
-# Pinned third-party dependencies for FIXLab M0.
+# Pinned third-party dependencies for FaultHex M0.
 #
 # Pinning strategy
 # ----------------
@@ -22,17 +22,17 @@
 
 include(FetchContent)
 
-set(FIXLAB_QUICKFIX_COMMIT "2ce8a60667d95a55cdc57a210f165e19cb757126" CACHE STRING "QuickFIX/C++ pinned commit (tag v1.16.0)")
-set(FIXLAB_ASIO_COMMIT     "190a8d8daf1cc62909b4e0c72ff491ba264ca98e" CACHE STRING "Asio pinned commit (tag asio-1-39-0)")
-set(FIXLAB_CATCH2_COMMIT   "08092139210881f01a34e60c5f2fd6afa0ea4024" CACHE STRING "Catch2 pinned commit (tag v3.16.1)")
-set(FIXLAB_JSON_COMMIT     "55f93686c01528224f448c19128836e7df245f72" CACHE STRING "nlohmann/json pinned commit (tag v3.12.0)")
+set(FAULTHEX_QUICKFIX_COMMIT "2ce8a60667d95a55cdc57a210f165e19cb757126" CACHE STRING "QuickFIX/C++ pinned commit (tag v1.16.0)")
+set(FAULTHEX_ASIO_COMMIT     "190a8d8daf1cc62909b4e0c72ff491ba264ca98e" CACHE STRING "Asio pinned commit (tag asio-1-39-0)")
+set(FAULTHEX_CATCH2_COMMIT   "08092139210881f01a34e60c5f2fd6afa0ea4024" CACHE STRING "Catch2 pinned commit (tag v3.16.1)")
+set(FAULTHEX_JSON_COMMIT     "55f93686c01528224f448c19128836e7df245f72" CACHE STRING "nlohmann/json pinned commit (tag v3.12.0)")
 
-set(FIXLAB_QUICKFIX_SHA256 "b912d0d387920049144c58916c3e0ab7ca51290fd1bf96e20ed0b707005a5777")
-set(FIXLAB_ASIO_SHA256     "4360b3334e8aace1f07b0bec09704ccd44f854a09caaebcadc3ecc8dfb674447")
-set(FIXLAB_CATCH2_SHA256   "c66daf9f31712f673ebdffb074c90b5d7e61ea50adc6a1d2db95e798af027940")
-set(FIXLAB_JSON_SHA256     "67f4cdd9ca930c9c1e130af4a437c7fc98fab77a2846fc2d2a14b4943831f8ef")
+set(FAULTHEX_QUICKFIX_SHA256 "b912d0d387920049144c58916c3e0ab7ca51290fd1bf96e20ed0b707005a5777")
+set(FAULTHEX_ASIO_SHA256     "4360b3334e8aace1f07b0bec09704ccd44f854a09caaebcadc3ecc8dfb674447")
+set(FAULTHEX_CATCH2_SHA256   "c66daf9f31712f673ebdffb074c90b5d7e61ea50adc6a1d2db95e798af027940")
+set(FAULTHEX_JSON_SHA256     "67f4cdd9ca930c9c1e130af4a437c7fc98fab77a2846fc2d2a14b4943831f8ef")
 
-mark_as_advanced(FIXLAB_QUICKFIX_COMMIT FIXLAB_ASIO_COMMIT FIXLAB_CATCH2_COMMIT FIXLAB_JSON_COMMIT)
+mark_as_advanced(FAULTHEX_QUICKFIX_COMMIT FAULTHEX_ASIO_COMMIT FAULTHEX_CATCH2_COMMIT FAULTHEX_JSON_COMMIT)
 
 # ---------------------------------------------------------------------------
 # QuickFIX/C++
@@ -55,33 +55,33 @@ set(HAVE_ODBC            OFF CACHE BOOL "" FORCE)
 set(HAVE_PYTHON3         OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(quickfix
-  URL      "https://codeload.github.com/quickfix/quickfix/tar.gz/${FIXLAB_QUICKFIX_COMMIT}"
-  URL_HASH "SHA256=${FIXLAB_QUICKFIX_SHA256}"
+  URL      "https://codeload.github.com/quickfix/quickfix/tar.gz/${FAULTHEX_QUICKFIX_COMMIT}"
+  URL_HASH "SHA256=${FAULTHEX_QUICKFIX_SHA256}"
 )
 
 # Asio ships no CMake build system at all, so it is only extracted; the
 # interface target is declared by us below.
 FetchContent_Declare(asio
-  URL      "https://codeload.github.com/chriskohlhoff/asio/tar.gz/${FIXLAB_ASIO_COMMIT}"
-  URL_HASH "SHA256=${FIXLAB_ASIO_SHA256}"
+  URL      "https://codeload.github.com/chriskohlhoff/asio/tar.gz/${FAULTHEX_ASIO_COMMIT}"
+  URL_HASH "SHA256=${FAULTHEX_ASIO_SHA256}"
 )
 
 FetchContent_Declare(catch2
-  URL      "https://codeload.github.com/catchorg/Catch2/tar.gz/${FIXLAB_CATCH2_COMMIT}"
-  URL_HASH "SHA256=${FIXLAB_CATCH2_SHA256}"
+  URL      "https://codeload.github.com/catchorg/Catch2/tar.gz/${FAULTHEX_CATCH2_COMMIT}"
+  URL_HASH "SHA256=${FAULTHEX_CATCH2_SHA256}"
 )
 
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 set(JSON_Install    OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(nlohmann_json
-  URL      "https://codeload.github.com/nlohmann/json/tar.gz/${FIXLAB_JSON_COMMIT}"
-  URL_HASH "SHA256=${FIXLAB_JSON_SHA256}"
+  URL      "https://codeload.github.com/nlohmann/json/tar.gz/${FAULTHEX_JSON_COMMIT}"
+  URL_HASH "SHA256=${FAULTHEX_JSON_SHA256}"
 )
 
 # FetchContent_MakeAvailable() only calls add_subdirectory() when the populated
 # tree has a top-level CMakeLists.txt. Asio has none, so it is merely extracted.
 FetchContent_MakeAvailable(quickfix nlohmann_json asio)
-if(FIXLAB_BUILD_TESTING)
+if(FAULTHEX_BUILD_TESTING)
   FetchContent_MakeAvailable(catch2)
   # Catch.cmake (catch_discover_tests) lives in Catch2's extras/, which is not
   # placed on the module path automatically when Catch2 arrives via FetchContent.
@@ -97,43 +97,43 @@ endif()
 # QUICKFIX_HEADERS_COPY, which nothing depends on. Under a parallel build a
 # consumer can therefore compile against a half-populated include tree and fail
 # intermittently (observed: Exceptions.h found, Utility.h not yet copied).
-# Every FIXLab target is made to wait for the copy; see fixlab_add_target_defaults().
-set(FIXLAB_QUICKFIX_HEADER_TARGETS "")
+# Every FaultHex target is made to wait for the copy; see faulthex_add_target_defaults().
+set(FAULTHEX_QUICKFIX_HEADER_TARGETS "")
 foreach(_qf_target QUICKFIX_HEADERS_COPY QUICKFIX_ALLOCATOR_HEADERS_COPY)
   if(TARGET ${_qf_target})
-    list(APPEND FIXLAB_QUICKFIX_HEADER_TARGETS ${_qf_target})
+    list(APPEND FAULTHEX_QUICKFIX_HEADER_TARGETS ${_qf_target})
   endif()
 endforeach()
-if(NOT FIXLAB_QUICKFIX_HEADER_TARGETS)
+if(NOT FAULTHEX_QUICKFIX_HEADER_TARGETS)
   message(FATAL_ERROR
     "Pinned QuickFIX no longer defines QUICKFIX_HEADERS_COPY. The header-publication "
     "race this guards against must be re-assessed before changing the pin.")
 endif()
-add_dependencies(quickfix ${FIXLAB_QUICKFIX_HEADER_TARGETS})
+add_dependencies(quickfix ${FAULTHEX_QUICKFIX_HEADER_TARGETS})
 
-add_library(fixlab_quickfix INTERFACE)
-add_library(fixlab::quickfix ALIAS fixlab_quickfix)
-target_link_libraries(fixlab_quickfix INTERFACE quickfix)
-target_include_directories(fixlab_quickfix SYSTEM INTERFACE "${quickfix_SOURCE_DIR}/include")
+add_library(faulthex_quickfix INTERFACE)
+add_library(faulthex::quickfix ALIAS faulthex_quickfix)
+target_link_libraries(faulthex_quickfix INTERFACE quickfix)
+target_include_directories(faulthex_quickfix SYSTEM INTERFACE "${quickfix_SOURCE_DIR}/include")
 
-add_library(fixlab_asio INTERFACE)
-add_library(fixlab::asio ALIAS fixlab_asio)
-target_include_directories(fixlab_asio SYSTEM INTERFACE "${asio_SOURCE_DIR}/asio/include")
-target_compile_definitions(fixlab_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
+add_library(faulthex_asio INTERFACE)
+add_library(faulthex::asio ALIAS faulthex_asio)
+target_include_directories(faulthex_asio SYSTEM INTERFACE "${asio_SOURCE_DIR}/asio/include")
+target_compile_definitions(faulthex_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
 find_package(Threads REQUIRED)
-target_link_libraries(fixlab_asio INTERFACE Threads::Threads)
+target_link_libraries(faulthex_asio INTERFACE Threads::Threads)
 
 # The FIX 4.4 dictionary is required at runtime. It is NOT vendored into this
 # repository; it is staged from the pinned upstream tree into the build tree.
-set(FIXLAB_FIX44_SOURCE "${quickfix_SOURCE_DIR}/spec/FIX44.xml")
-if(NOT EXISTS "${FIXLAB_FIX44_SOURCE}")
-  message(FATAL_ERROR "FIX44.xml not found in pinned QuickFIX tree: ${FIXLAB_FIX44_SOURCE}")
+set(FAULTHEX_FIX44_SOURCE "${quickfix_SOURCE_DIR}/spec/FIX44.xml")
+if(NOT EXISTS "${FAULTHEX_FIX44_SOURCE}")
+  message(FATAL_ERROR "FIX44.xml not found in pinned QuickFIX tree: ${FAULTHEX_FIX44_SOURCE}")
 endif()
-set(FIXLAB_FIX44_XML "${CMAKE_BINARY_DIR}/share/fixlab/FIX44.xml")
-configure_file("${FIXLAB_FIX44_SOURCE}" "${FIXLAB_FIX44_XML}" COPYONLY)
+set(FAULTHEX_FIX44_XML "${CMAKE_BINARY_DIR}/share/faulthex/FIX44.xml")
+configure_file("${FAULTHEX_FIX44_SOURCE}" "${FAULTHEX_FIX44_XML}" COPYONLY)
 
-message(STATUS "FIXLab deps: quickfix=${FIXLAB_QUICKFIX_COMMIT}")
-message(STATUS "FIXLab deps: asio=${FIXLAB_ASIO_COMMIT}")
-message(STATUS "FIXLab deps: json=${FIXLAB_JSON_COMMIT}")
-message(STATUS "FIXLab deps: catch2=${FIXLAB_CATCH2_COMMIT} (tests=${FIXLAB_BUILD_TESTING})")
-message(STATUS "FIXLab deps: FIX44 dictionary staged at ${FIXLAB_FIX44_XML}")
+message(STATUS "FaultHex deps: quickfix=${FAULTHEX_QUICKFIX_COMMIT}")
+message(STATUS "FaultHex deps: asio=${FAULTHEX_ASIO_COMMIT}")
+message(STATUS "FaultHex deps: json=${FAULTHEX_JSON_COMMIT}")
+message(STATUS "FaultHex deps: catch2=${FAULTHEX_CATCH2_COMMIT} (tests=${FAULTHEX_BUILD_TESTING})")
+message(STATUS "FaultHex deps: FIX44 dictionary staged at ${FAULTHEX_FIX44_XML}")
