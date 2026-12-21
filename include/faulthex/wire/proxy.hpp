@@ -156,6 +156,15 @@ public:
 /// acceptor and every connection, waits for it to finish, only then releases
 /// the work guard, and only then joins. io_context::stop() is called last, when
 /// the loop has already returned.
+///
+/// What that ordering is and is not: every wait the relay can reach by its own
+/// doing is bounded -- a flush that stalls is cut off by `flush_timeout`, every
+/// outstanding operation completes with `operation_aborted` when the sockets
+/// close, and `io_context::run()` therefore returns. The final join is not
+/// bounded. An observer or predicate that never returns wedges the io thread,
+/// and stop() will wait on it for ever after reporting that it has. The
+/// callback contract below forbids that; this says what happens if it is
+/// broken, rather than claiming a bound that does not exist.
 class Proxy {
 public:
   /// `upstream_port` is reached on 127.0.0.1. No arbitrary host is accepted:

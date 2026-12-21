@@ -811,7 +811,15 @@ void Proxy::stop() noexcept {
   if (impl.thread.joinable()) {
     if (!impl.io_shutdown_done.load(std::memory_order_acquire)) {
       // The work guard keeps the loop alive, so this post is guaranteed to run.
-      // The bounded wait still guards against an io thread that has died.
+      //
+      // The five seconds buy a diagnosis, not a bound. If the io thread is
+      // genuinely wedged -- which the header forbids, because an observer
+      // must not block -- this reports the fact and then joins that same
+      // thread below, with no deadline. stop() is bounded in every state the
+      // relay can reach by itself; it is not bounded against a callback that
+      // never returns. Making it so needs shared ownership of Impl, as the
+      // journal's finish() needed, so an abandoned thread cannot outlive the
+      // state it is still writing to. Recorded as C24, not claimed here.
       std::promise<void> done;
       std::future<void> ready = done.get_future();
       asio::post(impl.io, [&impl, &done] {

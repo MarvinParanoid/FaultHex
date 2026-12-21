@@ -127,6 +127,28 @@ public:
   /// If the writer does not finish in time the artifact files are left alone
   /// -- the writer may still be inside one -- and the stall is returned as
   /// the failure. Nothing is reported as complete that is not.
+  ///
+  /// What happens to the process when the writer is genuinely blocked, stated
+  /// because a bound on one function is not a bound on a program:
+  ///
+  ///   * `finish()` returns after `finish_timeout`, having latched the stall.
+  ///     The writer is detached, not joined. It holds its own reference to the
+  ///     shared state, so it cannot write into a destroyed journal.
+  ///   * `~Journal` therefore does not wait for it either.
+  ///   * The caller gets a failed journal, which is a failed evidence check,
+  ///     which is an ERROR. A blocked sink never yields a verdict.
+  ///   * The process then exits normally: a detached thread parked in
+  ///     `write(2)` does not hold up `exit()`. Measured on a FIFO nobody
+  ///     drains -- exit 0 at ~311 ms against a 300 ms timeout, over sixty
+  ///     runs, including runs where the sink starts accepting again while the
+  ///     process is tearing down, and under ASan+UBSan+LSan with no report.
+  ///
+  /// What is NOT claimed: that the detached writer is safe to let run to
+  /// completion. If it wakes during static destruction it touches an
+  /// `ofstream` while the iostreams machinery is being torn down. Sixty runs
+  /// did not provoke it; sixty runs are not a proof. The window is narrow,
+  /// it only opens on a journal that has already failed, and closing it needs
+  /// a writer that can be cancelled rather than only abandoned.
   [[nodiscard]] std::expected<void, std::string> finish() noexcept;
 
 private:

@@ -1,0 +1,185 @@
+# M1.0 backlog — carried from the M0.7 control review
+
+Everything the M0.7 review found that could produce a wrong verdict, a
+terminate or a record that disagrees with what happened was fixed in M0.7,
+each in its own commit with a regression test. What is listed here is what was
+deliberately **not** fixed, with the reason it was deferred, a priority, and
+the condition under which it can be called closed.
+
+This is a backlog, not a plan. Nothing here is started. Sequencing belongs to
+M1 scoping.
+
+Priorities: **P1** must be closed before an external pilot · **P2** should be
+closed in M1 · **P3** worth doing when the surrounding code is open anyway.
+
+---
+
+## B-01 · P1 · `Proxy::stop()` is not bounded against a wedged io thread
+
+*Source:* C24, first entry. *Where:* `src/wire/proxy.cpp`, `Proxy::stop()`.
+
+The posted-handler acknowledgement is bounded to five seconds and the failure
+is reported. The join below it has no deadline, so an io thread that never
+returns hangs `stop()` for ever after `stop()` has announced that it is hung.
+Every wait the relay reaches by its own doing *is* bounded; this is the one
+that is not, and the header now says so instead of claiming otherwise.
+
+Deferred because no in-tree path reaches it: every shipped observer is
+`noexcept` and non-blocking, and the header forbids a blocking callback. It
+becomes reachable the moment a third party writes an observer, which is
+exactly what M1's external-SUT and scenario work invites.
+
+*Fix shape:* the same one `Journal::finish()` needed -- `Impl` behind a
+`shared_ptr` so an abandoned io thread cannot outlive the state it is still
+touching, plus a `shared_ptr<std::promise>` for the acknowledgement, which
+today is a stack object kept alive only by the unbounded join. **The two must
+change together**: bounding the join while the promise is still on the stack
+turns a hang into a write to a destroyed object.
+
+*Closed when:* a test with an observer that blocks for ever shows `stop()`
+returning within its deadline, reporting the stall, with no use-after-free
+under ASan and no hang on process exit — and the header's claim matches.
+
+## B-02 · P1 · A re-entrant `stop()` from an observer leaves frames unaccounted
+
+*Source:* C24. *Where:* `src/wire/proxy.cpp`, `handle_frame`.
+
+`handle_frame` re-checks `closed_` only when a callback threw. An observer
+that calls `Proxy::stop()` -- documented as unsupported, detected and reported
+-- closes the pair inline and returns normally, so the frames decoded from the
+rest of that read are reported as `enqueued` and end in nothing: not
+forwarded, not failed, not abandoned. That is precisely the hole
+`on_frame_abandoned` exists to close, and the C21 accounting invariant with it.
+
+Deferred because it is reachable only through usage the header already
+refuses. P1 anyway: the fix is one line, and "every enqueued frame has exactly
+one ending" is a property the evidence model is built on. A property that
+holds only while nobody misuses the API is not a property.
+
+*Fix shape:* `if (closed_ || closing_) { return false; }` after each `notify()`
+in `handle_frame`.
+
+*Closed when:* a test with a stop-calling observer shows every enqueued frame
+reaching exactly one ending, and the existing evidence auditor finds no
+unterminated frame in the resulting journal.
+
+## B-03 · P2 · A transient accept error stops the listener permanently
+
+*Source:* C24. *Where:* `src/wire/proxy.cpp`, `Impl::do_accept`.
+
+`EMFILE`, `ENFILE` or `ECONNABORTED` reports the error and does not re-arm, so
+the proxy stays bound and deaf. The experiment then fails by timeout -- an
+ERROR, never a pass -- but the diagnosis already in hand is not the one
+reported, and the process is left in an odd state: listening, and answering
+nothing.
+
+Deferred because re-arming naively spins: `EMFILE` persists, and an immediate
+re-accept would burn a core reporting the same error.
+
+*Fix shape:* classify the error. Fatal ones stop and say so; transient ones
+re-arm behind a bounded backoff, with a cap after which the listener stops
+*and the close reason says why*.
+
+*Closed when:* a test exhausts the fd limit, shows the proxy recovering once
+descriptors are returned, and shows a bounded number of error reports rather
+than a storm.
+
+## B-04 · P2 · `Evidence::wait_until` holds its mutex across a full scan
+
+*Source:* C24. *Where:* `src/experiment/evidence.hpp`.
+
+Every notification re-runs a predicate linear in the number of records, with
+the mutex held, while the relay's io thread waits on that same mutex to store
+its next event. Cost is quadratic in the length of a run. At the sixty events
+a scenario produces it is unmeasurable; at the fifty-thousand-record bound it
+would not be. It is the shape of bug the journal was fixed for in M0.6, one
+layer up.
+
+Deferred because M0 scenarios are three orders of magnitude below where it
+matters. It matters as soon as scenarios get longer, which is M1's whole
+direction.
+
+*Fix shape:* give predicates an incremental view -- a count or a cursor over
+new records since the last wake -- rather than re-scanning, or maintain the
+derived counts the predicates actually ask for.
+
+*Closed when:* a run with 50 000 events shows the relay's store latency flat
+rather than growing, measured, not asserted.
+
+## B-05 · P2 · Teardown is outside `--timeout`
+
+*Source:* C24, "Related, and fixed" — the help text was corrected in M0.7; the
+behaviour was not.
+
+`--timeout` bounds the scenario. QuickFIX's initiator then waits up to ten
+seconds for a logout, so `--timeout 5` can legitimately take about fifteen
+seconds of wall clock. The help text now says this. Saying it is not the same
+as meaning it: a deadline a user sets should bound the thing they are waiting
+for.
+
+*Fix shape:* bound teardown separately and explicitly, and report an overrun
+as part of the result rather than as silence. Interacts with QF-01 — the
+acceptor stop is where the crash lives.
+
+*Closed when:* a run with a deliberately stalled logout returns within a
+stated teardown bound, with the overrun recorded as evidence.
+
+## B-06 · P3 · `stats()` reports pending bytes for a closed connection
+
+*Source:* C24. The in-flight write's aborted completion decrements the counter
+without republishing, so the last published figure claims bytes are still
+queued on a closed pair. The next connection republishes zeros, so it persists
+only if no further connection arrives. Telemetry, not evidence; no check reads
+it. *Fix:* publish after the aborted completion. *Closed when:* a test asserts
+`pending_bytes == 0` after a close with a write in flight.
+
+## B-07 · P3 · `on_frame_write_failed` can arrive after `on_connection_close`
+
+*Source:* C24. `discard_and_close` deliberately leaves the in-flight write
+alone so its completion reports what really went out; `finish_close` emits the
+close before that completion is dequeued. The event is never lost. A consumer
+treating `connection_close` as the last event for a connection would miss it;
+nothing in `trace` or `experiment` does. *Fix:* either defer the close event
+until the in-flight write resolves, or state the ordering in the observer
+contract. *Closed when:* the chosen guarantee is written in the header and
+pinned by a test.
+
+## B-08 · P3 · `stop()` reports through the observer from the calling thread
+
+*Source:* C24. On the five-second timeout path `notify_error` runs on the
+caller's thread, breaking "every callback runs on the io thread" exactly when
+the io thread is unresponsive. The alternative is not reporting the misuse at
+all. *Resolve with B-01*, which changes that path anyway. *Closed when:* the
+contract and the code agree.
+
+## B-09 · P3 · `record()` consumes an event id even when the event never lands
+
+*Source:* C24. Reachable only once the journal has latched a failure, so the
+run is already an ERROR; it makes a failed run's artifacts internally
+inconsistent rather than merely incomplete. *Fix:* reserve the id and release
+it on a failed enqueue, or record the gap explicitly. *Closed when:* a forced
+journal failure leaves `events.jsonl` with no gaps, or with gaps the manifest
+accounts for.
+
+## B-10 · P3 · An empty regular file at `--out` exits 2 rather than 64
+
+*Source:* C24. The emptiness test is true for a zero-byte file, so it is
+refused later by the run directory as an error rather than earlier as a usage
+mistake. *Fix:* check the path is a directory or absent before checking
+emptiness. *Closed when:* the case is a CLI test asserting 64.
+
+---
+
+## Not in this backlog
+
+**QF-01** — QuickFIX's own thread safety, including the use-after-free that
+crashed a run. It is upstream work, not FaultHex work, and it has its own file:
+`docs/upstream/QF-01-quickfix-thread-safety.md`. It is a **blocking** item for
+an external corporate pilot.
+
+**The detached journal writer.** `Journal::finish()` is bounded, the process
+exits, and that is measured — the contract in `journal.hpp` states both what is
+proven and what is not. What is not proven is that a detached writer waking
+during static destruction is safe. Sixty runs did not provoke it; sixty runs
+are not a proof. It becomes worth closing when a writer that can be *cancelled*
+rather than only abandoned is on the table, which is the same change as B-01.

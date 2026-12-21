@@ -495,6 +495,11 @@ be its first test.
 
 ## C24 — What the M0.7 control review found and did not fix
 
+> **Carried forward.** Every item below is tracked in `docs/M1-backlog.md`
+> with a priority and a closure criterion (B-01 … B-10). B-01 and B-02 are
+> marked as blocking an external pilot.
+
+
 The independent review of M0.7 produced more findings than the milestone
 fixed. Everything that could produce a wrong verdict, a terminate, or a
 record that disagrees with what happened was fixed, each in its own commit
@@ -572,6 +577,11 @@ wall clock. The help text said "the whole run" and now says what it means.
 
 
 ## C25 — QuickFIX's acceptor shutdown is not thread-safe, and can crash a run
+
+> **Tracked as QF-01** in `docs/upstream/QF-01-quickfix-thread-safety.md`,
+> with the reproducer plan and an estimate of the upstream fix. QF-01 is a
+> blocking item before any external corporate pilot.
+
 
 ThreadSanitizer reports 119 data races in the integration binary. Every one
 of them has both conflicting accesses inside QuickFIX/C++ v1.16.0; none

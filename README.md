@@ -330,7 +330,9 @@ made.** Resolving this is a prerequisite for any pilot. (`docs/M0-deviations.md`
 
 `docs/M0-deviations.md` is the full record: every departure from the
 specification this was built against, and every review finding that was
-accepted rather than fixed, with the reason.
+accepted rather than fixed, with the reason. `docs/M1-backlog.md` carries
+those findings forward with priorities and closure criteria, and
+`docs/upstream/QF-01-quickfix-thread-safety.md` is the upstream defect.
 
 ## Building and testing in detail
 
@@ -421,6 +423,10 @@ tests/          unit tests, plus integration tests over real loopback TCP
   application report are not the same thing
 - `docs/adr/0001-m0-dependencies.md` — toolchain and dependency decisions
 - `docs/adr/0002-project-name.md` — the rename from the working title
+- `docs/M1-backlog.md` — what the M0.7 review found and did not fix, with
+  priorities and the condition under which each can be called closed
+- `docs/upstream/QF-01-quickfix-thread-safety.md` — the QuickFIX races, the
+  one that crashed a run, and what fixing it upstream would take
 
 ## Licence
 
