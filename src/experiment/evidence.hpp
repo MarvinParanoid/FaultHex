@@ -94,6 +94,28 @@ private:
 /// The "frame" sub-object of a frame event, or an empty object.
 [[nodiscard]] const nlohmann::json &frame_of(const Evidence::Record &record);
 
+/// Frame events of one kind, in one direction, optionally of one MsgType.
+///
+/// These queries live beside the readers above rather than in the runner so
+/// that the checks built on them can be exercised against a written-down
+/// sequence of events, with no scenario and no sockets.
+[[nodiscard]] std::vector<const Evidence::Record *> frames(
+    const std::vector<Evidence::Record> &records, std::string_view event_type,
+    std::string_view direction, std::string_view msg_type = {});
+
+/// Frame events of one kind, b2c, that describe one execution.
+[[nodiscard]] std::vector<const Evidence::Record *> executions(
+    const std::vector<Evidence::Record> &records, std::string_view event_type,
+    std::string_view exec_id);
+
+[[nodiscard]] std::size_t count_type(
+    const std::vector<Evidence::Record> &records, std::string_view type);
+
+[[nodiscard]] std::vector<std::uint64_t> ids(const std::vector<const Evidence::Record *> &records);
+
+[[nodiscard]] std::vector<std::uint64_t> ids_of_type(
+    const std::vector<Evidence::Record> &records, std::string_view type);
+
 /// The records of events that were observed before `marker`, by event id.
 ///
 /// Cutting by id rather than by position in the vector is load-bearing. An

@@ -1,5 +1,6 @@
 #include "faulthex/experiment/scenario.hpp"
 
+#include "checks.hpp"
 #include "evidence.hpp"
 
 #include "faulthex/build_info.hpp"
@@ -64,60 +65,6 @@ chaos::FaultSpec trade_spec() {
 // Queries over recorded events
 // ---------------------------------------------------------------------------
 
-/// Frame events of one kind, in one direction, optionally of one MsgType.
-std::vector<const Evidence::Record *> frames(
-    const Records &records,
-    std::string_view event_type,
-    std::string_view direction,
-    std::string_view msg_type = {}) {
-  std::vector<const Evidence::Record *> out;
-  for (const auto &record : records) {
-    if (!is_type(record, event_type) || text(record.context, "direction") != direction) {
-      continue;
-    }
-    if (!msg_type.empty() && text(frame_of(record), "msg_type") != msg_type) {
-      continue;
-    }
-    out.push_back(&record);
-  }
-  return out;
-}
-
-/// Trade reports for one execution, in arrival order.
-std::vector<const Evidence::Record *> executions(const Records &records, std::string_view event_type) {
-  std::vector<const Evidence::Record *> out;
-  for (const auto *record : frames(records, event_type, "b2c", "8")) {
-    if (text(frame_of(*record), "exec_id") == kExecId) {
-      out.push_back(record);
-    }
-  }
-  return out;
-}
-
-std::size_t count_type(const Records &records, std::string_view type) {
-  return static_cast<std::size_t>(
-      std::ranges::count_if(records, [&](const auto &r) { return is_type(r, type); }));
-}
-
-std::vector<std::uint64_t> ids(const std::vector<const Evidence::Record *> &records) {
-  std::vector<std::uint64_t> out;
-  out.reserve(records.size());
-  for (const auto *record : records) {
-    out.push_back(record->id);
-  }
-  return out;
-}
-
-std::vector<std::uint64_t> ids_of_type(const Records &records, std::string_view type) {
-  std::vector<std::uint64_t> out;
-  for (const auto &record : records) {
-    if (is_type(record, type)) {
-      out.push_back(record.id);
-    }
-  }
-  return out;
-}
-
 // ---------------------------------------------------------------------------
 // Checklist
 // ---------------------------------------------------------------------------
@@ -136,6 +83,17 @@ public:
       std::vector<std::uint64_t> citations = {}) {
     add(CheckKind::invariant, std::move(id), std::move(statement), satisfied, std::move(observed),
         std::move(citations));
+  }
+
+  /// A judgement made in checks.cpp, filed under the id the runner owns.
+  void evidence(std::string id, std::string statement, Finding found) {
+    add(CheckKind::evidence, std::move(id), std::move(statement), found.held,
+        std::move(found.observed), std::move(found.evidence));
+  }
+
+  void invariant(std::string id, std::string statement, Finding found) {
+    add(CheckKind::invariant, std::move(id), std::move(statement), found.held,
+        std::move(found.observed), std::move(found.evidence));
   }
 
   [[nodiscard]] std::vector<Check> take() { return std::move(checks_); }
@@ -370,7 +328,7 @@ Progress drive_recovery(Topology &topology, Clock::time_point deadline) {
   }
   if (!evidence.wait_until(
           [](const Records &r) {
-            return std::ranges::any_of(executions(r, "frame_observed"), [](const auto *record) {
+            return std::ranges::any_of(executions(r, "frame_observed", kExecId), [](const auto *record) {
               return flag(frame_of(*record), "poss_dup");
             });
           },
@@ -435,23 +393,10 @@ void check_nothing_was_rejected(Checklist &checks, const Records &records) {
 /// transport, because "the ledgers disagree" means nothing if the wire was
 /// dropping messages.
 void check_transport_intact(Checklist &checks, const Records &records) {
-  const auto observed = count_type(records, "frame_observed");
-  const auto forwarded = count_type(records, "frame_forwarded");
-  const auto abandoned = count_type(records, "frame_abandoned");
-  const auto failed_writes = count_type(records, "frame_write_failed");
-  const auto injected = count_type(records, "fault_injected");
-  const auto closes = count_type(records, "connection_close");
-  const auto errors = count_type(records, "proxy_error");
-
   checks.evidence(
       "transport.intact",
       "every frame the relay decoded was written downstream, on a connection that stayed up",
-      observed == forwarded && abandoned == 0 && failed_writes == 0 && injected == 0 && closes == 0
-          && errors == 0,
-      std::format(
-          "observed={} forwarded={} abandoned={} write_failed={} injected={} closed={} errors={}",
-          observed, forwarded, abandoned, failed_writes, injected, closes, errors),
-      ids_of_type(records, "connection_open"));
+      evaluate_transport_intact(records));
 }
 
 void check_client_counted_once(
@@ -464,18 +409,44 @@ void check_client_counted_once(
           "applied={} executed_qty={} leaves_qty={} received_reports={} unique_exec_ids={}",
           client.applied_execution_count, client.executed_qty, client.leaves_qty,
           client.received_trade_report_count, client.unique_exec_ids.size()),
-      ids(executions(records, "frame_forwarded")));
+      ids(executions(records, "frame_forwarded", kExecId)));
 }
 
 void check_ledgers_agree(
-    Checklist &checks, const model::BrokerSnapshot &broker, const model::ClientSnapshot &client) {
+    Checklist &checks, const model::BrokerSnapshot &broker, const model::ClientSnapshot &client,
+    const Records &records) {
+  auto agreement = compare_ledgers(broker, client);
+  // The events that put the execution in front of the client application.
+  // Every statement below is about what the two sides made of them.
+  auto citations = ids(executions(records, "frame_forwarded", kExecId));
+  for (auto *finding : {&agreement.quantities, &agreement.order_identity, &agreement.order_status,
+                        &agreement.execution_ids, &agreement.client_claim,
+                        &agreement.client_accounting}) {
+    finding->evidence = citations;
+  }
+
   checks.invariant(
-      "ledgers.agree",
-      "broker truth and client truth, derived separately, describe the same position",
-      broker.executed_qty == client.executed_qty && broker.leaves_qty == client.leaves_qty,
-      std::format(
-          "broker executed={} leaves={} | client executed={} leaves={}", broker.executed_qty,
-          broker.leaves_qty, client.executed_qty, client.leaves_qty));
+      "ledgers.agree", "broker truth and client truth, derived separately, describe the same "
+      "position", std::move(agreement.quantities));
+  checks.invariant(
+      "ledgers.order_identity_agrees",
+      "both sides are talking about the same order, by the same two identifiers",
+      std::move(agreement.order_identity));
+  checks.invariant(
+      "ledgers.order_status_agrees", "both sides believe the order is in the same state",
+      std::move(agreement.order_status));
+  checks.invariant(
+      "ledgers.execution_ids_agree",
+      "the client applied the executions the broker recorded, and no others",
+      std::move(agreement.execution_ids));
+  checks.invariant(
+      "client.reported_cum_qty_agrees",
+      "the running total the broker claimed matches the one the client accumulated itself",
+      std::move(agreement.client_claim));
+  checks.invariant(
+      "client.accounting_is_self_consistent",
+      "the client applied one execution per execution identity",
+      std::move(agreement.client_accounting));
 }
 
 void check_broker_executed_once(
@@ -498,7 +469,7 @@ void build_baseline_checks(
       "wire.order_delivered", "the order crossed the relay to the broker", orders.size() == 1,
       std::format("NewOrderSingle frames forwarded c2b: {}", orders.size()), ids(orders));
 
-  const auto reports = executions(records, "frame_forwarded");
+  const auto reports = executions(records, "frame_forwarded", kExecId);
   checks.evidence(
       "wire.execution_delivered", "the execution report crossed the relay to the client",
       reports.size() == 1, std::format("ExecutionReport({}) frames forwarded b2c: {}", kExecId,
@@ -514,7 +485,7 @@ void build_baseline_checks(
   check_transport_intact(checks, records);
   check_broker_executed_once(checks, broker, records);
   check_client_counted_once(checks, client, records);
-  check_ledgers_agree(checks, broker, client);
+  check_ledgers_agree(checks, broker, client, records);
 }
 
 void build_recovery_checks(
@@ -597,7 +568,7 @@ void build_recovery_checks(
           broker_counters.app_messages_out, broker_counters.app_messages_resent));
 
   // 6. And it looked like a retransmission on the wire.
-  const auto replays = executions(records, "frame_observed");
+  const auto replays = executions(records, "frame_observed", kExecId);
   const auto replay = std::ranges::find_if(replays, [](const auto *record) {
     return flag(frame_of(*record), "poss_dup");
   });
@@ -621,13 +592,13 @@ void build_recovery_checks(
 
   check_broker_executed_once(checks, broker, records);
   check_client_counted_once(checks, client, records);
-  check_ledgers_agree(checks, broker, client);
+  check_ledgers_agree(checks, broker, client, records);
 }
 
 void build_duplicate_checks(
     Checklist &checks, const Records &records, const model::BrokerSnapshot &broker,
     const model::ClientSnapshot &client, const fixtures::EngineCounters &broker_counters) {
-  const auto reports = executions(records, "frame_observed");
+  const auto reports = executions(records, "frame_observed", kExecId);
   checks.evidence(
       "wire.execution_reported_twice", "the same execution crossed the relay twice",
       reports.size() == 2, std::format("ExecutionReport({}) frames observed b2c: {}", kExecId,
@@ -674,7 +645,7 @@ void build_duplicate_checks(
   check_transport_intact(checks, records);
   check_broker_executed_once(checks, broker, records);
   check_client_counted_once(checks, client, records);
-  check_ledgers_agree(checks, broker, client);
+  check_ledgers_agree(checks, broker, client, records);
 }
 
 // ---------------------------------------------------------------------------

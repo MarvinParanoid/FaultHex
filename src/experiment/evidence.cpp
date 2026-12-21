@@ -1,5 +1,6 @@
 #include "evidence.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace faulthex::experiment {
@@ -119,6 +120,60 @@ std::vector<const Evidence::Record *> rejections(const std::vector<Evidence::Rec
     }
   }
   return found;
+}
+
+
+std::vector<const Evidence::Record *> frames(
+    const std::vector<Evidence::Record> &records, std::string_view event_type,
+    std::string_view direction, std::string_view msg_type) {
+  std::vector<const Evidence::Record *> out;
+  for (const auto &record : records) {
+    if (!is_type(record, event_type) || text(record.context, "direction") != direction) {
+      continue;
+    }
+    if (!msg_type.empty() && text(frame_of(record), "msg_type") != msg_type) {
+      continue;
+    }
+    out.push_back(&record);
+  }
+  return out;
+}
+
+std::vector<const Evidence::Record *> executions(
+    const std::vector<Evidence::Record> &records, std::string_view event_type,
+    std::string_view exec_id) {
+  std::vector<const Evidence::Record *> out;
+  for (const auto *record : frames(records, event_type, "b2c", "8")) {
+    if (text(frame_of(*record), "exec_id") == exec_id) {
+      out.push_back(record);
+    }
+  }
+  return out;
+}
+
+std::size_t count_type(const std::vector<Evidence::Record> &records, std::string_view type) {
+  return static_cast<std::size_t>(
+      std::ranges::count_if(records, [&](const auto &r) { return is_type(r, type); }));
+}
+
+std::vector<std::uint64_t> ids(const std::vector<const Evidence::Record *> &records) {
+  std::vector<std::uint64_t> out;
+  out.reserve(records.size());
+  for (const auto *record : records) {
+    out.push_back(record->id);
+  }
+  return out;
+}
+
+std::vector<std::uint64_t> ids_of_type(
+    const std::vector<Evidence::Record> &records, std::string_view type) {
+  std::vector<std::uint64_t> out;
+  for (const auto &record : records) {
+    if (is_type(record, type)) {
+      out.push_back(record.id);
+    }
+  }
+  return out;
 }
 
 } // namespace faulthex::experiment

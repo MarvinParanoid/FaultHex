@@ -4,6 +4,7 @@
 # Nothing depends on it except the CLI.
 add_library(faulthex_experiment STATIC
   runner.cpp
+  checks.cpp
   evidence.cpp
 )
 add_library(faulthex::experiment ALIAS faulthex_experiment)
