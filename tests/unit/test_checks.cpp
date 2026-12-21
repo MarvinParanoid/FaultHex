@@ -85,6 +85,27 @@ nlohmann::json resend_request(std::uint64_t begin, std::uint64_t end) {
           {"begin_seq_no", begin}, {"end_seq_no", end}};
 }
 
+/// The same run, with the reconnection taking two attempts: the initiator
+/// opens a connection, drops it before sending anything, and the session
+/// comes up on the next one. Measured in one run out of twenty-five.
+Journal recovery_with_a_stillborn_attempt() {
+  Journal j;
+  j.open(1);
+  j.frame(1, "c2b", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.add("frame_observed",
+        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  j.add("fault_injected",
+        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  j.close(1, "fault_injected");
+  j.open(2);
+  j.close(2, "peer_eof"); // opened and dropped, no frames between
+  j.open(3);
+  j.frame(3, "c2b", {{"msg_type", "A"}, {"seq_num", 3}, {"poss_dup", false}});
+  j.frame(3, "c2b", resend_request(3, 0));
+  j.frame(3, "b2c", report(3, true));
+  return j;
+}
+
 /// The sequence a passing recovery run produces, in the order it produces it.
 Journal healthy_recovery() {
   Journal j;
@@ -497,4 +518,74 @@ TEST_CASE("an intact transport is one with no disruption at all", "[checks][fh-r
 
   // And the recovery sequence, which has a fault and a close in it, is not.
   CHECK_FALSE(evaluate_transport_intact(healthy_recovery().records()).held);
+}
+
+// ---------------------------------------------------------------------------
+// M0.8 -- what the architecture actually guarantees
+// ---------------------------------------------------------------------------
+
+TEST_CASE("coming back on the second attempt is still coming back",
+          "[checks][fh-r06][fh-r07]") {
+  // Found by repeating the real scenario, not by reading the code: the first
+  // version of this chain took the first connection opened after the loss and
+  // demanded the rest of the recovery on it. A QuickFIX initiator does not
+  // promise that. A perfectly good run was reported as one that could not be
+  // read -- an ERROR, so never a wrong verdict, but a wrong answer all the
+  // same, in about one run in twenty-five.
+  const auto found = evaluate_recovery(
+      recovery_with_a_stillborn_attempt().records(), kExecId, kCumQty);
+  CHECK(found.suppressed_the_original.held);
+  CHECK(found.session_reconnected.held);
+  CHECK(found.resend_requested.held);
+  CHECK(found.native_replay_is_well_formed.held);
+  CHECK(found.replay_was_delivered.held);
+
+  // And the abandoned attempt is not a disruption the experiment failed to
+  // account for: it closed cleanly and carried nothing.
+  CHECK(evaluate_only_expected_disruption(
+            recovery_with_a_stillborn_attempt().records()).held);
+}
+
+TEST_CASE("a clean close is tolerated; a close that failed is not",
+          "[checks][fh-r07]") {
+  // The negative control for the tolerance above. `peer_eof` is allowed
+  // because it is what an abandoned reconnection looks like; nothing else is.
+  for (const char *reason : {"io_error", "framing_error", "resource_limit",
+                             "callback_error", "upstream_connect_failed", "replaced"}) {
+    CAPTURE(reason);
+    auto j = recovery_with_a_stillborn_attempt();
+    j.close(3, reason);
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+
+  // Two faults are two faults, however cleanly everything closed.
+  auto twice = recovery_with_a_stillborn_attempt();
+  twice.close(3, "fault_injected");
+  CHECK_FALSE(evaluate_only_expected_disruption(twice.records()).held);
+}
+
+TEST_CASE("a gap asked about on a connection that never reopened does not count",
+          "[checks][fh-r06]") {
+  // The tolerance above loosens *which* connection carries the recovery. It
+  // does not loosen that the request must come after that connection opened,
+  // nor that the replay must come after the request on the same one.
+  auto j = recovery_with_a_stillborn_attempt();
+  // A request on the connection the fault killed, sent after the close: the
+  // relay cannot have seen it there, but a check that only looked at ranges
+  // would take it.
+  j.frame(1, "c2b", resend_request(3, 0));
+  const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+  CHECK(found.resend_requested.held); // the real one on connection 3 still qualifies
+
+  Journal only_the_dead_one;
+  only_the_dead_one.open(1);
+  only_the_dead_one.add("frame_observed",
+                        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  only_the_dead_one.add("fault_injected",
+                        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  only_the_dead_one.close(1, "fault_injected");
+  only_the_dead_one.open(2);
+  only_the_dead_one.frame(1, "c2b", resend_request(3, 0));
+  CHECK_FALSE(evaluate_recovery(only_the_dead_one.records(), kExecId, kCumQty)
+                  .resend_requested.held);
 }

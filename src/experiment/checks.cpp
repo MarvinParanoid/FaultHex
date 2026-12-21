@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <optional>
 
 namespace faulthex::experiment {
@@ -153,26 +154,37 @@ RecoveryEvidence evaluate_recovery(
   const auto *const lost_close = lost_closes.empty() ? nullptr : lost_closes.front();
   const bool closed_by_the_fault = lost_close != nullptr && lost_close->id > fault_event
       && text(lost_close->context, "reason") == "fault_injected";
-  std::uint64_t new_connection = 0;
-  std::uint64_t reopened_at = 0;
+  // Which connection carried the recovery is not decided here. An initiator
+  // can open a connection and drop it before sending anything -- a stillborn
+  // attempt shows up as an open and a `peer_eof` close with no frames between
+  // them -- and the session then comes up on the next one. Taking the first
+  // reopen and demanding the rest of the chain on it would be a strictness
+  // the architecture does not promise: in a run out of twenty-five that is
+  // exactly what happens, and an experiment that worked perfectly would be
+  // reported as one that could not be read. So every connection opened after
+  // the close is a candidate, and the ResendRequest below picks one.
+  std::map<std::uint64_t, std::uint64_t> reopened; // connection -> when it opened
+  std::string reopened_as;
   for (const auto &record : records) {
     if (!is_type(record, "connection_open") || !closed_by_the_fault || record.id <= lost_close->id) {
       continue;
     }
-    if (number(record.context, "connection") != lost_connection) {
-      new_connection = number(record.context, "connection");
-      reopened_at = record.id;
-      break;
+    const auto connection = number(record.context, "connection");
+    if (connection != lost_connection && reopened.emplace(connection, record.id).second) {
+      if (!reopened_as.empty()) {
+        reopened_as += ",";
+      }
+      reopened_as += std::to_string(connection);
     }
   }
   out.session_reconnected = {
-      .held = closed_by_the_fault && new_connection != 0,
+      .held = closed_by_the_fault && !reopened.empty(),
       .observed = std::format(
           "connection {} closed: {}; reconnected as {}", lost_connection,
           lost_close == nullptr ? "never" : text(lost_close->context, "reason"),
-          new_connection == 0 ? "never" : std::to_string(new_connection)),
+          reopened_as.empty() ? "never" : reopened_as),
       .evidence = ids_of_type(records, "connection_open")};
-  if (new_connection == 0) {
+  if (reopened.empty()) {
     const std::string unanchored = "no reconnection to reason from";
     out.resend_requested.observed = unanchored;
     out.native_replay_is_well_formed.observed = unanchored;
@@ -186,6 +198,7 @@ RecoveryEvidence evaluate_recovery(
   // version took whichever came first and read its range.
   const auto requests = frames(records, "frame_observed", "c2b", "2");
   const Evidence::Record *qualifying = nullptr;
+  std::uint64_t new_connection = 0;
   std::string ranges;
   for (const auto *record : requests) {
     // Both tags have to be there. `number` reads an absent field as 0, and a
@@ -200,19 +213,21 @@ RecoveryEvidence evaluate_recovery(
     ranges += std::format(
         "conn {} [{},{}]", connection, begin ? std::to_string(*begin) : "absent",
         end ? std::to_string(*end) : "absent");
-    if (qualifying != nullptr || record->id <= reopened_at || connection != new_connection) {
+    const auto opened = reopened.find(connection);
+    if (qualifying != nullptr || opened == reopened.end() || record->id <= opened->second) {
       continue;
     }
     // EndSeqNo 0 is FIX's open-ended range, which does cover the gap.
     if (begin && end && *begin <= lost_seq && (*end == 0 || *end >= lost_seq)) {
       qualifying = record;
+      new_connection = connection;
     }
   }
   out.resend_requested = {
       .held = qualifying != nullptr,
       .observed = std::format(
-          "ResendRequests: {} ({}); gap at seq {} on connection {}", requests.size(),
-          ranges.empty() ? "none" : ranges, lost_seq, new_connection),
+          "ResendRequests: {} ({}); gap at seq {}, connections opened after the loss: {}",
+          requests.size(), ranges.empty() ? "none" : ranges, lost_seq, reopened_as),
       .evidence = ids(requests)};
   if (qualifying == nullptr) {
     const std::string unanchored = "no request covering the gap to reason from";
@@ -305,7 +320,19 @@ Finding evaluate_only_expected_disruption(const std::vector<Evidence::Record> &r
       reasons.push_back(text(record.context, "reason"));
     }
   }
-  const bool only_the_fault = reasons.size() == 1 && reasons.front() == "fault_injected";
+  // Exactly one close caused by the fault. Any number of clean ones beside
+  // it: an initiator that opens a connection and drops it before sending
+  // anything leaves a `peer_eof` behind, and that is how reconnecting
+  // sometimes looks rather than something going wrong. What must not appear
+  // is a close for any other reason -- io_error, framing_error,
+  // resource_limit, callback_error, upstream_connect_failed, replaced -- each
+  // of which is the rig failing rather than the system under test. Nothing is
+  // lost by allowing `peer_eof`: a clean close that dropped a frame would
+  // still break the accounting identity below.
+  const auto faults = std::ranges::count(reasons, "fault_injected");
+  const bool only_the_fault = faults == 1 && std::ranges::all_of(reasons, [](const auto &r) {
+    return r == "fault_injected" || r == "peer_eof";
+  });
   // Every decoded frame was either written downstream or is the one that was
   // deliberately suppressed. Nothing else went missing.
   const bool all_accounted_for = observed == forwarded + injected;

@@ -85,6 +85,12 @@ struct LedgerAgreement {
 /// that does not exist yet; the broker cannot answer a request it has not
 /// received. Those are facts about TCP and about FIX, not about scheduling,
 /// and they are the only orderings this function relies on.
+///
+/// In particular, *which* connection carries the recovery is not assumed. A
+/// QuickFIX initiator may open a connection and drop it before sending
+/// anything, so coming back can take more than one attempt; the connection
+/// that matters is the one the ResendRequest arrives on, and it is found
+/// rather than guessed.
 struct RecoveryEvidence {
   /// The frame the fault took, and the connection it took it from. Zero when
   /// no suppression was found, which is also when every link below is empty.
