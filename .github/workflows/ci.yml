@@ -128,15 +128,38 @@ jobs:
           fi
 
       - name: Test (CTest)
-        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+        run: |
+          set -o pipefail
+          if ! ctest --preset ${{ matrix.preset }} --output-on-failure \
+                 2>&1 | tee "$RUNNER_TEMP/ctest.log"; then
+            msg=$( { grep -E -A30 'The following tests FAILED|tests passed,' \
+                       "$RUNNER_TEMP/ctest.log" \
+                     || tail -n 40 "$RUNNER_TEMP/ctest.log"; } \
+                  | head -n 40 | head -c 3000 \
+                  | sed "s|$GITHUB_WORKSPACE/||g; s/%/%25/g; s/\r//g" \
+                  | awk '{printf "%s%%0A", $0}')
+            echo "::error title=ctest failed on ${{ matrix.cxx }}::$msg"
+            exit 1
+          fi
 
       # The second gate. CTest gives every case its own process, which hides
       # anything that leaks between them; this is how the cases share an io
       # thread and a scheduler.
       - name: Test (whole binary)
         run: |
-          ./build/${{ matrix.preset }}/tests/unit/faulthex_unit_tests
-          ./build/${{ matrix.preset }}/tests/integration/faulthex_integration_tests
+          set -o pipefail
+          for suite in unit integration; do
+            if ! "./build/${{ matrix.preset }}/tests/$suite/faulthex_${suite}_tests" \
+                   2>&1 | tee "$RUNNER_TEMP/$suite.log"; then
+              msg=$( { grep -E -B2 -A12 'FAILED|error:|assertion' "$RUNNER_TEMP/$suite.log" \
+                       || tail -n 40 "$RUNNER_TEMP/$suite.log"; } \
+                    | head -n 40 | head -c 3000 \
+                    | sed "s|$GITHUB_WORKSPACE/||g; s/%/%25/g; s/\r//g" \
+                    | awk '{printf "%s%%0A", $0}')
+              echo "::error title=$suite binary failed on ${{ matrix.cxx }}::$msg"
+              exit 1
+            fi
+          done
 
       - name: Demo runs produce the documented exit codes
         run: |
@@ -159,6 +182,7 @@ jobs:
           path: |
             build/${{ matrix.preset }}/Testing/
             build/${{ matrix.preset }}/tests/cli-runs/
+            ${{ runner.temp }}/*.log
           retention-days: 7
           if-no-files-found: ignore
 
