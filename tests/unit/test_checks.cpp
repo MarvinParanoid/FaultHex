@@ -25,7 +25,9 @@
 #include <vector>
 
 using faulthex::experiment::compare_ledgers;
+using faulthex::experiment::evaluate_only_expected_disruption;
 using faulthex::experiment::evaluate_recovery;
+using faulthex::experiment::evaluate_transport_intact;
 using faulthex::experiment::Evidence;
 using faulthex::model::BrokerSnapshot;
 using faulthex::model::ClientSnapshot;
@@ -430,4 +432,69 @@ TEST_CASE("the replay must be an answer to the request, not merely present",
     CHECK(found.native_replay_is_well_formed.held);
     CHECK_FALSE(found.replay_was_delivered.held); // observed is not forwarded
   }
+}
+
+// ---------------------------------------------------------------------------
+// FH-R07 -- nothing else went wrong
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a recovery run with one injected fault and nothing else is clean",
+          "[checks][fh-r07]") {
+  CHECK(evaluate_only_expected_disruption(healthy_recovery().records()).held);
+}
+
+TEST_CASE("a disruption the experiment did not ask for is not overlooked",
+          "[checks][fh-r07]") {
+  SECTION("the relay reported an error") {
+    auto j = healthy_recovery();
+    j.add("proxy_error", {{"connection", 2}, {"detail", "something"}});
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+
+  SECTION("a frame was abandoned on teardown") {
+    auto j = healthy_recovery();
+    j.add("frame_abandoned",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(4, false)}});
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+
+  SECTION("a write failed part-way") {
+    auto j = healthy_recovery();
+    j.add("frame_write_failed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(4, false)}});
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+
+  SECTION("a second connection died of something unrelated") {
+    auto j = healthy_recovery();
+    j.close(2, "io_error");
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+
+  SECTION("a decoded frame simply went missing") {
+    auto j = healthy_recovery();
+    j.add("frame_observed",
+          {{"connection", 2}, {"direction", "b2c"}, {"frame", report(4, false)}});
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+
+  SECTION("a second fault fired") {
+    auto j = healthy_recovery();
+    j.add("frame_observed",
+          {{"connection", 2}, {"direction", "b2c"}, {"frame", report(4, false)}});
+    j.add("fault_injected",
+          {{"connection", 2}, {"direction", "b2c"}, {"frame", report(4, false)}});
+    CHECK_FALSE(evaluate_only_expected_disruption(j.records()).held);
+  }
+}
+
+TEST_CASE("an intact transport is one with no disruption at all", "[checks][fh-r07]") {
+  Journal clean;
+  clean.open(1);
+  clean.frame(1, "c2b", {{"msg_type", "D"}, {"seq_num", 2}, {"poss_dup", false}});
+  clean.frame(1, "b2c", report(3, false));
+  CHECK(evaluate_transport_intact(clean.records()).held);
+
+  // And the recovery sequence, which has a fault and a close in it, is not.
+  CHECK_FALSE(evaluate_transport_intact(healthy_recovery().records()).held);
 }

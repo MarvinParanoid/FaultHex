@@ -275,4 +275,36 @@ Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records) 
       .evidence = ids_of_type(records, "connection_open")};
 }
 
+Finding evaluate_only_expected_disruption(const std::vector<Evidence::Record> &records) {
+  const auto observed = count_type(records, "frame_observed");
+  const auto forwarded = count_type(records, "frame_forwarded");
+  const auto abandoned = count_type(records, "frame_abandoned");
+  const auto failed_writes = count_type(records, "frame_write_failed");
+  const auto injected = count_type(records, "fault_injected");
+  const auto errors = count_type(records, "proxy_error");
+
+  // One close, and it is the one the experiment asked for. Any other reason
+  // is the test rig failing, which is an ERROR about the run and never a
+  // verdict about the system under test.
+  std::vector<std::string> reasons;
+  for (const auto &record : records) {
+    if (is_type(record, "connection_close")) {
+      reasons.push_back(text(record.context, "reason"));
+    }
+  }
+  const bool only_the_fault = reasons.size() == 1 && reasons.front() == "fault_injected";
+  // Every decoded frame was either written downstream or is the one that was
+  // deliberately suppressed. Nothing else went missing.
+  const bool all_accounted_for = observed == forwarded + injected;
+
+  return {
+      .held = injected == 1 && only_the_fault && all_accounted_for && abandoned == 0
+          && failed_writes == 0 && errors == 0,
+      .observed = std::format(
+          "observed={} forwarded={} suppressed={} abandoned={} write_failed={} errors={} "
+          "closes=[{}]",
+          observed, forwarded, injected, abandoned, failed_writes, errors, list(reasons)),
+      .evidence = ids_of_type(records, "connection_close")};
+}
+
 } // namespace faulthex::experiment

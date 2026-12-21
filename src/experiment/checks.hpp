@@ -100,4 +100,17 @@ struct RecoveryEvidence {
 /// stayed up. For the scenarios that expect nothing to go wrong.
 [[nodiscard]] Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records);
 
+/// The recovery scenario's version: one disruption, the injected one, and
+/// nothing else.
+///
+/// Recovery cannot use `transport_intact` -- it tears a connection down on
+/// purpose -- and until now it checked no transport property at all. An extra
+/// relay error, an abandoned frame or a second close for an unrelated reason
+/// would have passed unmentioned, and the run would still have been read as a
+/// clean recovery. The accounting identity `observed == forwarded +
+/// suppressed` is the load-bearing part: it says no decoded frame went
+/// missing, whatever else happened.
+[[nodiscard]] Finding evaluate_only_expected_disruption(
+    const std::vector<Evidence::Record> &records);
+
 } // namespace faulthex::experiment

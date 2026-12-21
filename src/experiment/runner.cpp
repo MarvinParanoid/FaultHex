@@ -538,6 +538,12 @@ void build_recovery_checks(
           replayed != resent.end() ? std::to_string(replayed->seq_num) : "none", chain.lost_seq));
 
   checks.evidence(
+      "transport.only_expected_disruption",
+      "the injected fault was the only thing that went wrong on the wire: every other decoded "
+      "frame was written downstream",
+      evaluate_only_expected_disruption(records));
+
+  checks.evidence(
       "application.report_received",
       "the client's FIX engine handed the replayed report to the application",
       client.received_trade_report_count == 1,
