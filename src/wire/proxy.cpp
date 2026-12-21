@@ -543,6 +543,18 @@ private:
     if (closed_) {
       return;
     }
+    if (closing_) {
+      // Already ending, for a reason that was decided first. A fault, an EOF
+      // or a decode error can sit in the flush window for up to flush_timeout,
+      // and anything that arrives in that window -- a read error, a stop() --
+      // would otherwise relabel the close. The journal would then say a pair
+      // ended in `shutdown` when it ended because a fault was injected. The
+      // flush-timeout handler already follows this rule; this is the same
+      // rule, applied where the reason could be overwritten.
+      detail_ += std::format(" (then {}: {})", to_string(reason), detail);
+      discard_and_close();
+      return;
+    }
     closing_ = true;
     reason_ = reason;
     detail_ = std::move(detail);

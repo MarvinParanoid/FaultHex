@@ -1257,3 +1257,71 @@ TEST_CASE("a proxy runs once, and refuses the starts that would be lies",
 
   upstream.close();
 }
+
+// A close keeps the reason it was given first.
+//
+// close_after_flush decides why a pair is ending -- EOF, a decode error, an
+// injected fault -- and then leaves it flushing for up to flush_timeout.
+// Anything arriving in that window used to rewrite the reason: a stop(), or a
+// read error on the still-open read. The journal would then record a pair that
+// ended because a fault was injected as having ended in `shutdown`, which is
+// the relay misreporting its own experiment. The flush-timeout handler already
+// kept the original reason and said so; this pins the same rule on the other
+// ways into a connection that is already closing.
+TEST_CASE("a close already under way keeps the reason it was given first",
+          "[proxy][integration][evidence]") {
+  ProxyConfig config;
+  config.pause_read_above_bytes = 8 * 1024 * 1024;
+  config.max_pending_bytes = 16 * 1024 * 1024;
+  config.flush_timeout = 60s; // long, so the pair is still flushing at stop()
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  Proxy proxy{config, upstream.port(), fault.as_predicate(), observer};
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+  // A client that never reads, with a small window: the queue toward it grows
+  // and a write stays in flight, which is what holds the flush window open.
+  client.socket().set_option(asio::socket_base::receive_buffer_size(4096));
+  auto broker = upstream.accept();
+
+  // Heartbeats first, to build a queue toward the stalled client and keep a
+  // write in flight; then the frame the fault is armed for. One thread, one
+  // stream, so the order on the wire is the order written.
+  std::string batch;
+  for (std::uint64_t i = 1; i <= 4000; ++i) {
+    batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
+                         "58=" + std::string(400, 'x')});
+  }
+  batch += trade_frame(4001);
+  std::thread feeder([&] {
+    std::error_code ignored;
+    asio::write(broker->socket(), asio::buffer(batch), ignored);
+  });
+
+  // The fault is what ends this pair, and it is what the record has to say
+  // ended it.
+  REQUIRE(observer.wait_injected(1));
+  REQUIRE(proxy.stats(Direction::BrokerToClient).pending_bytes > 0);
+
+  // Now tear the proxy down while that flush is still in flight.
+  proxy.stop();
+
+  observer.with_lock([&] {
+    REQUIRE(observer.closed.size() == 1);
+    INFO("detail: " << observer.closed.back().detail);
+    CHECK(observer.closed.back().reason == CloseReason::fault_injected);
+    // The shutdown is recorded too -- as what finished the teardown, not as
+    // what caused it.
+    CHECK(observer.closed.back().detail.find("shutdown") != std::string::npos);
+    return 0;
+  });
+
+  client.close();
+  feeder.join();
+  upstream.close();
+}

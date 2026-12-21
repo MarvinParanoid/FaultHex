@@ -874,6 +874,18 @@ Outcome run(const Options &options) noexcept try {
   for (const auto &[name, document] :
        {std::pair{"manifest.json", manifest(options, topology)}, std::pair{"summary.json", summary}}) {
     if (const auto written = topology.journal().write_json(name, document); !written) {
+      // The checklist has to agree with the verdict. Without this the terminal
+      // prints a clean sheet of [ok] lines and then an ERROR, and a reader
+      // scanning the checks sees nothing wrong. There is no satisfied twin of
+      // this check on the happy path: a check claiming its own file was
+      // written, inside that file, proves nothing.
+      Check unrecorded;
+      unrecorded.id = "result.recorded";
+      unrecorded.kind = CheckKind::evidence;
+      unrecorded.statement = "the run's verdict and manifest were written to its artifacts";
+      unrecorded.satisfied = false;
+      unrecorded.observed = written.error();
+      outcome.checks.push_back(std::move(unrecorded));
       outcome.status = Status::error;
       outcome.summary = std::format("the result could not be recorded: {}", written.error());
       return outcome;

@@ -121,15 +121,26 @@ TEST_CASE("a result that cannot be written is an error, not a quiet pass", "[art
   REQUIRE_FALSE(give_up.load());
   REQUIRE(sealed.load());
 
-  // The scenario itself has to have gone perfectly. Otherwise this would be
-  // a test of some unrelated failure dressed up as the one being claimed.
+  // The scenario itself has to have gone perfectly, apart from the one thing
+  // this test breaks. Otherwise it would be a test of some unrelated failure
+  // dressed up as the one being claimed.
   REQUIRE_FALSE(outcome.checks.empty());
+  bool recorded_check_present = false;
   for (const auto &check : outcome.checks) {
     INFO("check " << check.id << ": " << check.observed);
+    if (check.id == "result.recorded") {
+      recorded_check_present = true;
+      CHECK(check.kind == faulthex::experiment::CheckKind::evidence);
+      CHECK_FALSE(check.satisfied);
+      continue;
+    }
     CHECK(check.satisfied);
   }
+  // The checklist and the verdict must say the same thing. A reader scanning
+  // a sheet of [ok] lines under an ERROR has been told two different stories.
+  CHECK(recorded_check_present);
 
-  // Every check held, and the verdict is still ERROR.
+  // Every check about the run itself held, and the verdict is still ERROR.
   CHECK(outcome.status == faulthex::experiment::Status::error);
   CHECK(outcome.summary.find("could not be recorded") != std::string::npos);
 
