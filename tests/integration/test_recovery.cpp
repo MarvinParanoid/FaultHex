@@ -331,3 +331,68 @@ TEST_CASE("the experiment terminates cleanly when recovery cannot happen",
   CHECK(fx.proxy().running());
 }
 
+
+// The client engine's counters mean what the header says they mean.
+//
+// `app_messages_requested` is documented as what the fixture asked the engine
+// to send, so the gap between it and `app_messages_out` is what the engine did
+// on its own; `app_messages_resent` is documented as the outbound messages
+// carrying PossDupFlag=Y, which this fixture never sets. For the client, both
+// were wrong: `requested` was incremented in toApp alongside `out`, making the
+// gap structurally zero, and PossDupFlag was never inspected, so `resent` was
+// permanently zero. A check of the shape "the client engine did not
+// retransmit" would have passed on a client that retransmitted everything.
+//
+// The proof is symmetric to the experiment above: suppress the client's order
+// on the way to the broker, and the gap the broker finds is one the client
+// has to fill from its own store.
+TEST_CASE("a client-side native resend is counted as the engine's own work",
+          "[experiment][recovery]") {
+  FaultSpec order_spec;
+  order_spec.id = "drop-first-new-order";
+  order_spec.direction = Direction::ClientToBroker;
+  order_spec.msg_type = "D";
+  order_spec.require_not_poss_dup = true;
+  order_spec.max_hits = 1;
+
+  auto fault = std::make_unique<OneShotFault>(order_spec);
+  fault->arm();
+  Experiment fx{"client-resend", faulthex::model::ClientMode::Healthy, fault->as_predicate()};
+
+  REQUIRE(fx.wait_logon());
+  REQUIRE(fx.client().send_order(fixture_order()).has_value());
+
+  // The relay swallowed the order and tore the pair down.
+  REQUIRE(fx.observer().wait_injected(1, kEventTimeout));
+  REQUIRE(fx.observer().injected().front().meta.msg_type == "D");
+  CHECK_FALSE(fx.observer().injected().front().meta.poss_dup);
+
+  // Exactly one order was asked for. Everything beyond that is the engine's.
+  CHECK(fx.client().counters().app_messages_requested == 1);
+
+  // The broker never saw the order, so after the reconnect it asks for the
+  // gap and the client replays from its own store, with PossDupFlag set by
+  // QuickFIX. The broker receiving the order is the event to wait on: it can
+  // only happen by that replay, and waiting on it needs no sleep and no lock
+  // the engine already holds.
+  REQUIRE(fx.broker().wait_order(kRecoveryTimeout));
+
+  const auto counters = fx.client().counters();
+  INFO("requested=" << counters.app_messages_requested << " out=" << counters.app_messages_out
+                    << " resent=" << counters.app_messages_resent);
+  // The gap is the engine's own doing, and it is visible.
+  CHECK(counters.app_messages_requested == 1);
+  CHECK(counters.app_messages_out > counters.app_messages_requested);
+  CHECK(counters.app_messages_resent >= 1);
+
+  // The replay really was a retransmission on the wire, not a second order the
+  // fixture sent: it carries PossDupFlag, which the fixture never sets.
+  const auto replayed = fx.observer().frames(Direction::ClientToBroker, "D");
+  REQUIRE(replayed.size() >= 1);
+  CHECK(std::ranges::any_of(replayed, [](const auto &s) { return s.meta.poss_dup; }));
+
+  // The broker's application saw the order once, not twice: the suppressed
+  // original never reached it, and the replay did.
+  CHECK(fx.broker().counters().app_messages_in == 1);
+  CHECK(fx.broker().received_order().has_value());
+}

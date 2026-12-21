@@ -327,6 +327,9 @@ std::expected<void, std::string> ClientEngine::send_order(const model::NewOrder 
   // the application never sent is an error, and that check needs this to have
   // happened first.
   ledger_.record_sent_order(order);
+  // Counted here, where the fixture asks, not in toApp, where the engine
+  // delivers. The gap between the two is what the engine did on its own.
+  with_lock([this] { return counters_.app_messages_requested += 1; });
   auto message = to_fix(order);
   if (!FIX::Session::sendToTarget(message, *session)) {
     return std::unexpected(std::format("sendToTarget refused order {}", order.cl_ord_id));
@@ -387,10 +390,25 @@ void ClientEngine::onLogout(const FIX::SessionID &) {
 
 void ClientEngine::toAdmin(FIX::Message &, const FIX::SessionID &) {}
 
-void ClientEngine::toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
+void ClientEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
+  // Same reasoning as BrokerEngine::toApp: this fixture never sets
+  // PossDupFlag, so a message arriving here with 43=Y was retransmitted by
+  // QuickFIX from its own store.
+  //
+  // This counted every message as both sent and requested, which made
+  // `app_messages_requested == app_messages_out` an identity rather than an
+  // observation, and left `app_messages_resent` permanently zero. A future
+  // check of the shape "the client engine did not retransmit" would have
+  // passed on a client that retransmitted every message it had.
+  const auto &header = message.getHeader();
+  const bool poss_dup =
+      header.isSetField(FIX::FIELD::PossDupFlag) && header.getField(FIX::FIELD::PossDupFlag) == "Y";
+
   const std::lock_guard lock(mutex_);
   counters_.app_messages_out += 1;
-  counters_.app_messages_requested += 1;
+  if (poss_dup) {
+    counters_.app_messages_resent += 1;
+  }
   condition_.notify_all();
 }
 
