@@ -1,6 +1,7 @@
 #include "faulthex/model/ledger.hpp"
 
 #include <format>
+#include <string>
 #include <utility>
 
 namespace faulthex::model {
@@ -220,6 +221,14 @@ void ClientLedger::record_sent_order(const NewOrder &order) {
 
 std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionReport &report) {
   const std::lock_guard lock(mutex_);
+
+  // The stages below are ordered deliberately, and the order is the contract:
+  // identity, delivery, execution identity, message, arithmetic, commit.
+  // Nothing in the business state moves until the last stage, so no report
+  // this ledger goes on to refuse -- and no report it recognises as a repeat
+  // -- can leave a trace of itself behind.
+
+  // 1. Is this about our order at all?
   if (!state_.order_sent) {
     return fail(
         LedgerErrorKind::unknown_order,
@@ -232,6 +241,17 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
                     state_.cl_ord_id));
   }
 
+  // 2. Delivery. This counts what the engine handed up, not what was
+  // believed: it moves before any judgement about the report, so a repeat
+  // counts and so does a report refused further down. It is the one counter
+  // that is about the wire rather than about the position, and the business
+  // totals below never read it.
+  if (report.exec_type == ExecType::Trade) {
+    state_.received_trade_report_count += 1;
+  }
+
+  // 3. Execution identity. `seen_` holds the reports this ledger accepted,
+  // and only those -- see the commit stage.
   const auto known = seen_.find(report.exec_id);
   if (known != seen_.end() && !same_execution(known->second, report)) {
     // Same execution identity, different business content. That is not a
@@ -243,42 +263,43 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
   }
   const bool already_seen = known != seen_.end();
 
-  if (report.exec_type == ExecType::Trade) {
-    if (!report.last_qty) {
-      return fail(
-          LedgerErrorKind::unsupported_report,
-          std::format("trade {} carries no LastQty", report.exec_id));
-    }
-    if (*report.last_qty <= 0) {
-      return fail(
-          LedgerErrorKind::quantity_out_of_bounds,
-          std::format("trade {} LastQty {} is not positive", report.exec_id, *report.last_qty));
-    }
-    // Counts deliveries, not applications, and so counts duplicates too.
-    state_.received_trade_report_count += 1;
-  }
-
-  if (!already_seen) {
-    seen_.emplace(report.exec_id, report);
-  }
-
-  state_.order_id = report.order_id;
-  // Recorded for cross-checking what the counterparty claims; never used to
-  // assign our own total.
-  state_.last_reported_cum_qty = report.cum_qty;
-
-  if (report.exec_type == ExecType::New) {
-    state_.order_status = report.ord_status;
-    // A repeated acknowledgement moves no quantity either way. The injected
-    // defect is specifically about executions, so both modes agree here.
-    return already_seen ? ApplyOutcome::duplicate_ignored : ApplyOutcome::order_acknowledged;
-  }
-
-  if (already_seen && mode_ == ClientMode::Healthy) {
+  // 4. A repeat of something already accepted. The acknowledgement is a
+  // report like any other, and a late one carries the state the order was in
+  // when it was first sent: applying it again would roll a partially filled
+  // order back to New and reset the counterparty's claimed total to zero.
+  // The injected defect is specifically about executions, so both modes
+  // agree about acknowledgements.
+  if (already_seen && (report.exec_type == ExecType::New || mode_ == ClientMode::Healthy)) {
     return ApplyOutcome::duplicate_ignored;
   }
-  // Buggy mode falls through and applies a known execution a second time.
+  // Buggy mode falls through here, and only here: it applies a known
+  // execution a second time. Everything else about it is the healthy path.
 
+  if (report.exec_type == ExecType::New) {
+    // 5a/6a. An acknowledgement moves no quantity. Its only effect is to
+    // record the broker's order id, the status it claims, and the total it
+    // claims -- all of which are first-hand and none of which are derived.
+    seen_.emplace(report.exec_id, report);
+    state_.order_id = report.order_id;
+    state_.last_reported_cum_qty = report.cum_qty;
+    state_.order_status = report.ord_status;
+    return ApplyOutcome::order_acknowledged;
+  }
+
+  // 5. The message itself.
+  if (!report.last_qty) {
+    return fail(
+        LedgerErrorKind::unsupported_report,
+        std::format("trade {} carries no LastQty", report.exec_id));
+  }
+  if (*report.last_qty <= 0) {
+    return fail(
+        LedgerErrorKind::quantity_out_of_bounds,
+        std::format("trade {} LastQty {} is not positive", report.exec_id, *report.last_qty));
+  }
+
+  // 6. The arithmetic, on candidates. Nothing below is written to the
+  // snapshot until every one of these has passed.
   const auto executed = checked_add(state_.executed_qty, *report.last_qty);
   if (!executed) {
     return std::unexpected(executed.error());
@@ -298,12 +319,26 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
     return std::unexpected(leaves.error());
   }
 
+  // 7. Commit. The two allocating steps come first and change nothing the
+  // snapshot can see if either throws: `reserve` grows capacity only, and an
+  // `emplace` that throws inserts nothing. The assignments after them cannot
+  // throw. So a std::bad_alloc here leaves every field of the snapshot as it
+  // was -- which is a claim about this function, not a guarantee the type
+  // makes about itself.
+  if (!already_seen) {
+    std::string accepted = report.exec_id;
+    state_.unique_exec_ids.reserve(state_.unique_exec_ids.size() + 1);
+    seen_.emplace(report.exec_id, report);
+    state_.unique_exec_ids.push_back(std::move(accepted));
+  }
+  state_.order_id = report.order_id;
+  // Recorded for cross-checking what the counterparty claims; never used to
+  // assign our own total. It is the claim attached to the last report this
+  // ledger accepted, so a refused or ignored report does not move it.
+  state_.last_reported_cum_qty = report.cum_qty;
   state_.executed_qty = *executed;
   state_.leaves_qty = *leaves;
   state_.applied_execution_count += 1;
-  if (!already_seen) {
-    state_.unique_exec_ids.push_back(report.exec_id);
-  }
   state_.order_status = report.ord_status;
   return ApplyOutcome::trade_applied;
 }

@@ -8,6 +8,7 @@
 #include "faulthex/model/ledger.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <format>
 #include <limits>
@@ -51,6 +52,28 @@ struct Paired {
   ClientLedger client;
   ExecutionReport acknowledgement;
 };
+
+/// A trade report the broker never issued, so that the client can be fed
+/// content the broker would have refused to produce.
+ExecutionReport synthetic_trade(std::string exec_id, Quantity last_qty, Quantity cum_qty) {
+  return ExecutionReport{
+      .order_id = "BROKER-001",
+      .cl_ord_id = "CLIENT-ORDER-001",
+      .exec_id = std::move(exec_id),
+      .exec_type = ExecType::Trade,
+      .ord_status = OrdStatus::PartiallyFilled,
+      .order_qty = 100,
+      .last_qty = last_qty,
+      .last_px = Price::from_scaled(1000),
+      .cum_qty = cum_qty,
+      .leaves_qty = 100 - cum_qty,
+      .avg_px = Price::from_scaled(1000),
+      .symbol = "TEST",
+      .side = Side::Buy,
+      .poss_dup = false,
+  };
+}
+
 
 } // namespace
 
@@ -491,6 +514,175 @@ TEST_CASE("the broker never issues two reports under one ExecID", "[model][broke
       REQUIRE(report.has_value());
       CHECK(report->exec_id == id);
     }
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// M0.8 -- FH-R01: a stale acknowledgement must not roll the client back
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a repeated acknowledgement moves nothing at all", "[model][client][fh-r01]") {
+  auto mode = GENERATE(ClientMode::Healthy, ClientMode::Buggy);
+  CAPTURE(to_string(mode));
+  Paired fx{mode};
+
+  SECTION("before any execution") {
+    const auto before = fx.client.snapshot();
+    REQUIRE(fx.client.apply(fx.acknowledgement) == ApplyOutcome::duplicate_ignored);
+    CHECK(fx.client.snapshot() == before);
+  }
+
+  SECTION("after an execution, which is where it used to be destructive") {
+    REQUIRE(fx.client.apply(fx.fill()) == ApplyOutcome::trade_applied);
+    const auto before = fx.client.snapshot();
+    // The discriminating assertions: the acknowledgement carries OrdStatus
+    // New and CumQty 0, so a ledger that applies it unconditionally reports a
+    // partially filled order as newly accepted with nothing claimed against
+    // it, while the broker still says PartiallyFilled and 40.
+    REQUIRE(before.order_status == OrdStatus::PartiallyFilled);
+    REQUIRE(before.last_reported_cum_qty == 40);
+    REQUIRE(fx.acknowledgement.ord_status == OrdStatus::New);
+    REQUIRE(fx.acknowledgement.cum_qty == 0);
+
+    REQUIRE(fx.client.apply(fx.acknowledgement) == ApplyOutcome::duplicate_ignored);
+    const auto after = fx.client.snapshot();
+    CHECK(after.order_status == OrdStatus::PartiallyFilled);
+    CHECK(after.last_reported_cum_qty == 40);
+    CHECK(after.executed_qty == 40);
+    CHECK(after.leaves_qty == 60);
+    CHECK(after == before);
+  }
+
+  SECTION("as a session retransmission") {
+    REQUIRE(fx.client.apply(fx.fill()) == ApplyOutcome::trade_applied);
+    const auto before = fx.client.snapshot();
+    auto replay = fx.acknowledgement;
+    replay.poss_dup = true;
+    REQUIRE(fx.client.apply(replay) == ApplyOutcome::duplicate_ignored);
+    CHECK(fx.client.snapshot() == before);
+  }
+
+  SECTION("after a duplicate execution report") {
+    const auto trade = fx.fill();
+    REQUIRE(fx.client.apply(trade) == ApplyOutcome::trade_applied);
+    (void)fx.client.apply(trade); // ignored by Healthy, applied again by Buggy
+    const auto before = fx.client.snapshot();
+    REQUIRE(fx.client.apply(fx.acknowledgement) == ApplyOutcome::duplicate_ignored);
+    CHECK(fx.client.snapshot() == before);
+  }
+
+  SECTION("a dozen times over") {
+    REQUIRE(fx.client.apply(fx.fill()) == ApplyOutcome::trade_applied);
+    const auto before = fx.client.snapshot();
+    for (int i = 0; i < 12; ++i) {
+      CHECK(fx.client.apply(fx.acknowledgement) == ApplyOutcome::duplicate_ignored);
+    }
+    CHECK(fx.client.snapshot() == before);
+  }
+}
+
+TEST_CASE("an acknowledgement that contradicts the one already seen is an error",
+          "[model][client][fh-r01]") {
+  Paired fx;
+  REQUIRE(fx.client.apply(fx.fill()) == ApplyOutcome::trade_applied);
+  const auto before = fx.client.snapshot();
+
+  auto contradictory = fx.acknowledgement;
+  contradictory.order_qty = 500; // same ExecID, different business content
+
+  const auto outcome = fx.client.apply(contradictory);
+  REQUIRE_FALSE(outcome.has_value());
+  CHECK(outcome.error().kind == LedgerErrorKind::conflicting_execution);
+  CHECK(fx.client.snapshot() == before);
+}
+
+// ---------------------------------------------------------------------------
+// M0.8 -- FH-R02: a refused execution leaves no trace
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a refused execution is not remembered as one that happened",
+          "[model][client][fh-r02]") {
+  Paired fx;
+  REQUIRE(fx.client.apply(fx.fill()) == ApplyOutcome::trade_applied);
+  const auto before = fx.client.snapshot();
+
+  // Each of these is refused for a different reason, and each is offered
+  // twice. The second offer is the discriminating one: a ledger that files
+  // the report under "seen" before validating it reports the repeat as a
+  // duplicate it has already dealt with, which is a quiet success.
+  auto refused = GENERATE(
+      synthetic_trade("TRADE-OVERFILL", 70, 110),   // over the ordered total
+      synthetic_trade("TRADE-OVERFLOW", std::numeric_limits<Quantity>::max(), 40),
+      synthetic_trade("TRADE-ZERO", 0, 40),         // not a positive quantity
+      synthetic_trade("TRADE-NEGATIVE", -5, 35));
+  CAPTURE(refused.exec_id);
+
+  const auto first = fx.client.apply(refused);
+  REQUIRE_FALSE(first.has_value());
+  const auto second = fx.client.apply(refused);
+  REQUIRE_FALSE(second.has_value());
+  CHECK(second.error().kind == first.error().kind);
+
+  auto after = fx.client.snapshot();
+  // Deliveries are counted; nothing about the position is.
+  CHECK(after.received_trade_report_count == before.received_trade_report_count + 2);
+  after.received_trade_report_count = before.received_trade_report_count;
+  CHECK(after == before);
+}
+
+TEST_CASE("a trade with no LastQty is refused the same way twice", "[model][client][fh-r02]") {
+  Paired fx;
+  auto malformed = fx.fill();
+  malformed.last_qty.reset();
+
+  const auto first = fx.client.apply(malformed);
+  const auto second = fx.client.apply(malformed);
+  REQUIRE_FALSE(first.has_value());
+  REQUIRE_FALSE(second.has_value());
+  CHECK(first.error().kind == LedgerErrorKind::unsupported_report);
+  CHECK(second.error().kind == LedgerErrorKind::unsupported_report);
+  CHECK(fx.client.snapshot().applied_execution_count == 0);
+  CHECK(fx.client.snapshot().executed_qty == 0);
+}
+
+TEST_CASE("a refusal does not block the executions that follow it", "[model][client][fh-r02]") {
+  Paired fx;
+
+  SECTION("a different execution still applies") {
+    REQUIRE_FALSE(fx.client.apply(synthetic_trade("TRADE-OVERFILL", 200, 200)).has_value());
+    REQUIRE(fx.client.apply(fx.fill()) == ApplyOutcome::trade_applied);
+    CHECK(fx.client.snapshot().executed_qty == 40);
+    CHECK(fx.client.snapshot().unique_exec_ids == std::vector<std::string>{"TRADE-001"});
+  }
+
+  SECTION("a correction under the same ExecID applies, and is not a conflict") {
+    // The identity was never spent: `seen_` holds accepted reports only. A
+    // counterparty that corrects itself under the same ExecID is making its
+    // first acceptable statement about that execution. The alternative --
+    // remembering refused identities -- would let one malformed message
+    // permanently bar the correct execution behind it, which is a FAIL this
+    // harness would have manufactured itself.
+    REQUIRE_FALSE(fx.client.apply(synthetic_trade("TRADE-001", 200, 200)).has_value());
+    const auto corrected = synthetic_trade("TRADE-001", 40, 40);
+    REQUIRE(fx.client.apply(corrected) == ApplyOutcome::trade_applied);
+    CHECK(fx.client.snapshot().executed_qty == 40);
+    CHECK(fx.client.snapshot().applied_execution_count == 1);
+    // And it is now the accepted content, so the original repeat is a duplicate.
+    CHECK(fx.client.apply(corrected) == ApplyOutcome::duplicate_ignored);
+  }
+
+  SECTION("a conflict does not stop the report it conflicted with replaying") {
+    const auto trade = fx.fill();
+    REQUIRE(fx.client.apply(trade) == ApplyOutcome::trade_applied);
+    auto conflicting = trade;
+    conflicting.last_qty = 50;
+    REQUIRE_FALSE(fx.client.apply(conflicting).has_value());
+
+    auto replay = trade;
+    replay.poss_dup = true;
+    CHECK(fx.client.apply(replay) == ApplyOutcome::duplicate_ignored);
+    CHECK(fx.client.snapshot().executed_qty == 40);
   }
 }
 
