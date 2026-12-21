@@ -132,10 +132,19 @@ jobs:
           set -o pipefail
           if ! ctest --preset ${{ matrix.preset }} --output-on-failure \
                  2>&1 | tee "$RUNNER_TEMP/ctest.log"; then
-            msg=$( { grep -E -A30 'The following tests FAILED|tests passed,' \
-                       "$RUNNER_TEMP/ctest.log" \
-                     || tail -n 40 "$RUNNER_TEMP/ctest.log"; } \
-                  | head -n 40 | head -c 3000 \
+            log="$RUNNER_TEMP/ctest.log"
+            # A list of names says which tests failed, not why. Lead with any
+            # sanitizer report, then the output of the first failing test.
+            {
+              grep -E -A20 'ERROR: (Address|Leak|Thread)Sanitizer|runtime error:' "$log" \
+                | head -n 25 || true
+              n=$(grep -n -m1 'Failed' "$log" | cut -d: -f1 || true)
+              if [ -n "$n" ]; then
+                sed -n "$(( n > 45 ? n - 45 : 1 )),$(( n + 2 ))p" "$log"
+              fi
+              grep -E -A25 'The following tests FAILED' "$log" || true
+            } > "$RUNNER_TEMP/ctest-why.log"
+            msg=$( head -n 70 "$RUNNER_TEMP/ctest-why.log" | head -c 3500 \
                   | sed "s|$GITHUB_WORKSPACE/||g; s/%/%25/g; s/\r//g" \
                   | awk '{printf "%s%%0A", $0}')
             echo "::error title=ctest failed on ${{ matrix.cxx }}::$msg"
