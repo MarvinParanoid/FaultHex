@@ -81,4 +81,33 @@ const nlohmann::json &frame_of(const Evidence::Record &record) {
   return *found;
 }
 
+std::vector<Evidence::Record> before(
+    const std::vector<Evidence::Record> &records, std::uint64_t marker) {
+  std::vector<Evidence::Record> earlier;
+  earlier.reserve(records.size());
+  for (const auto &record : records) {
+    if (record.id < marker) {
+      earlier.push_back(record);
+    }
+  }
+  return earlier;
+}
+
+std::vector<const Evidence::Record *> rejections(const std::vector<Evidence::Record> &records) {
+  std::vector<const Evidence::Record *> found;
+  for (const auto &record : records) {
+    // Only an observed frame counts. A rejection named in some other event's
+    // context -- a close reason, say -- is not a message that crossed the
+    // wire, and treating it as one would invent evidence.
+    if (!is_type(record, "frame_observed")) {
+      continue;
+    }
+    const auto msg_type = text(frame_of(record), "msg_type");
+    if (msg_type == "3" || msg_type == "j") {
+      found.push_back(&record);
+    }
+  }
+  return found;
+}
+
 } // namespace faulthex::experiment

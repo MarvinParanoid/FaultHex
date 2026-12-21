@@ -403,21 +403,13 @@ Progress drive_duplicate(Topology &topology, Clock::time_point deadline) {
 /// nothing arrived at all. Anti-vacuity: the run must have been about the
 /// messages it claims to be about.
 void check_nothing_was_rejected(Checklist &checks, const Records &records) {
-  std::vector<const Evidence::Record *> rejections;
-  for (const auto &record : records) {
-    if (!is_type(record, "frame_observed")) {
-      continue;
-    }
-    const auto msg_type = text(frame_of(record), "msg_type");
-    if (msg_type == "3" || msg_type == "j") {
-      rejections.push_back(&record);
-    }
-  }
+  // The oracle itself lives in evidence.cpp, where it can be tested against a
+  // rejection without a scenario that can produce one.
+  const auto refused = rejections(records);
   checks.evidence(
       "protocol.nothing_was_rejected",
       "no Reject(35=3) or BusinessMessageReject(35=j) crossed the wire",
-      rejections.empty(), std::format("rejections observed: {}", rejections.size()),
-      ids(rejections));
+      refused.empty(), std::format("rejections observed: {}", refused.size()), ids(refused));
 }
 
 /// True when the relay carried everything it decoded, on one connection that
@@ -811,13 +803,12 @@ Outcome run(const Options &options) noexcept try {
   // relay's connection, and that close is the runner's own doing -- counting
   // it as something the scenario observed would make every healthy run look
   // like a disconnection.
-  topology.evidence().note("scenario_complete", {{"scenario", to_string(options.scenario)}});
+  const auto end_of_scenario =
+      topology.evidence().note("scenario_complete", {{"scenario", to_string(options.scenario)}});
   topology.shut_down();
 
   const auto records = topology.evidence().records();
-  const auto end_of_scenario = std::ranges::find_if(
-      records, [](const auto &record) { return is_type(record, "scenario_complete"); });
-  const Records during{records.begin(), end_of_scenario};
+  const Records during = before(records, end_of_scenario);
 
   Checklist checks;
   checks.evidence(

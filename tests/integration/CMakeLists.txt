@@ -9,6 +9,7 @@ add_executable(faulthex_integration_tests
   test_recovery.cpp
   test_duplicate.cpp
   test_journal_observer.cpp
+  test_artifacts.cpp
 )
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -23,6 +24,7 @@ target_link_libraries(faulthex_integration_tests PRIVATE
   faulthex::fixtures
   faulthex::chaos
   faulthex::trace
+  faulthex::experiment
   faulthex::asio
   Catch2::Catch2WithMain
 )

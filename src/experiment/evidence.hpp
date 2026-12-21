@@ -86,4 +86,31 @@ private:
 /// The "frame" sub-object of a frame event, or an empty object.
 [[nodiscard]] const nlohmann::json &frame_of(const Evidence::Record &record);
 
+/// The records of events that were observed before `marker`, by event id.
+///
+/// Cutting by id rather than by position in the vector is load-bearing. An
+/// event id is allocated under the journal's lock, so ids order observations
+/// exactly; the order records arrive in memory does not, because a thread can
+/// be handed its id and then be preempted before it stores the record. A cut
+/// by position therefore drops events that happened before the marker -- and
+/// the events most likely to be dropped are the ones the relay emits under
+/// load: a failed write, a proxy error, a rejection. Dropping one of those
+/// turns an ERROR into a PASS.
+[[nodiscard]] std::vector<Evidence::Record> before(
+    const std::vector<Evidence::Record> &records, std::uint64_t marker);
+
+/// The observed frames that mean a FIX engine refused something: Reject(35=3)
+/// and BusinessMessageReject(35=j). This is the oracle behind the
+/// `protocol.nothing_was_rejected` check (deviation C12).
+///
+/// It lives here, apart from the runner, so its sensitivity can be tested
+/// against a rejection directly. No M0 scenario can provoke one end to end,
+/// so there is no whole-run positive control to lean on; what can be pinned
+/// is that the oracle does see a rejection when one is in the record, and
+/// does not see one anywhere else. The other half of that claim -- that a
+/// real Reject on the wire is recorded with msg_type "3" -- is pinned by the
+/// relay's own integration test.
+[[nodiscard]] std::vector<const Evidence::Record *> rejections(
+    const std::vector<Evidence::Record> &records);
+
 } // namespace faulthex::experiment
