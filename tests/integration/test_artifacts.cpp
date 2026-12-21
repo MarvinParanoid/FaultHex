@@ -19,6 +19,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -160,4 +162,46 @@ TEST_CASE("a result that cannot be written is an error, not a quiet pass", "[art
   // run is unauditable for its verdict, not destroyed.
   CHECK(fs::exists(out / "events.jsonl"));
   CHECK(lines_in(out / "events.jsonl") >= 10);
+}
+
+// A manifest is written to be handed to someone else.
+//
+// It carried the absolute path of the FIX dictionary in the build tree, which
+// is provenance for nobody and the author's home directory for everybody.
+// Which dictionary was used is already pinned by the QuickFIX commit the
+// manifest records beside it.
+TEST_CASE("the manifest names the dictionary without naming the build tree",
+          "[artifacts][m0.7]") {
+  const Scratch scratch;
+  const fs::path out = scratch.root() / "run";
+
+  faulthex::experiment::Options options;
+  options.scenario = faulthex::experiment::Scenario::baseline;
+  options.out = out;
+  options.timeout = 60s;
+  const auto outcome = faulthex::experiment::run(options);
+  REQUIRE(outcome.status == faulthex::experiment::Status::pass);
+
+  std::ifstream file(out / "manifest.json");
+  REQUIRE(file);
+  const auto manifest = nlohmann::json::parse(file);
+
+  const auto dictionary = manifest.at("dictionary").get<std::string>();
+  INFO("dictionary: " << dictionary);
+  CHECK(dictionary == "FIX44.xml");
+  CHECK(dictionary.find('/') == std::string::npos);
+
+  // The provenance that matters is still there.
+  CHECK(manifest.at("pins").at("quickfix").get<std::string>().size() == 40);
+
+  // --out is the one path that belongs here: the caller chose it and already
+  // knows it. Everything else in the manifest is free of absolute paths.
+  for (const auto &[key, value] : manifest.items()) {
+    if (key == "artifacts" || !value.is_string()) {
+      continue;
+    }
+    INFO("field " << key << " = " << value.get<std::string>());
+    CHECK(value.get<std::string>().find("/home/") == std::string::npos);
+    CHECK_FALSE(value.get<std::string>().starts_with("/"));
+  }
 }

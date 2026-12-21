@@ -725,6 +725,9 @@ nlohmann::json manifest(const Options &options, const Topology &topology) {
       {"scenario", to_string(options.scenario)},
       {"client_mode", model::to_string(options.client_mode)},
       {"timeout_ms", options.timeout.count()},
+      // The directory the caller named, as they named it. Where the run's own
+      // output went is not something the artifacts can usefully hide, and the
+      // caller already knows it.
       {"artifacts", options.out.string()},
       {"ports", {{"broker", topology.broker_port()}, {"proxy", topology.proxy_port()}}},
       {"pins",
@@ -732,7 +735,11 @@ nlohmann::json manifest(const Options &options, const Topology &topology) {
         {"asio", build.asio_commit},
         {"json", build.json_commit}}},
       {"build", {{"compiler", build.compiler}, {"type", build.build_type}}},
-      {"dictionary", build.fix44_dictionary}};
+      // The file name, not the path it was staged at. A manifest is written to
+      // be handed to someone else as evidence; the build tree it came from is
+      // not provenance, it is the author's home directory. Which dictionary
+      // was used is already pinned by the QuickFIX commit above.
+      {"dictionary", std::filesystem::path{build.fix44_dictionary}.filename().string()}};
 }
 
 /// One sentence that matches the status exactly. Never softer than the
