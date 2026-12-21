@@ -1,0 +1,12 @@
+quickfix.commit=2ce8a60667d95a55cdc57a210f165e19cb757126
+quickfix.tag=v1.16.0
+quickfix.url=https://codeload.github.com/quickfix/quickfix/tar.gz/2ce8a60667d95a55cdc57a210f165e19cb757126
+quickfix.git=https://github.com/quickfix/quickfix.git
+quickfix.sha256=b912d0d387920049144c58916c3e0ab7ca51290fd1bf96e20ed0b707005a5777
+faulthex.git=https://github.com/MarvinParanoid/FaultHex.git
+faulthex.tag=v0.1.0-alpha.1
+faulthex.commit=fc3e5eee3092154926d6a1c5e94c7e4f470438ba
+tree.A.sha256=8a871c7818b083be62b616eca8478071a4320874615778a02b3c8badefdafcca
+tree.B.sha256=4454e7b6162374e134208704e6c4bbf0fbe3f85cafb8bd64cb0a80171dbd491c
+tree.C.sha256=e27b01489a4623b262d668e1d760b818ff7eb8d9e0e2f6f23ab46210350706cc
+patches.series.sha256=9435dde043e688a0a3aa354430e9de52e9fff98eb36feb08f86fde06ebf697f3

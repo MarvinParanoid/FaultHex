@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: preflight <preflight@localhost>
+Date: Mon, 21 Dec 2026 15:19:22 +0100
+Subject: [PATCH 2/6] QF-03: SocketAcceptAddress binds acceptor listeners to an
+ explicit dotted-quad IPv4 address; an invalid, empty, conflicting or
+ unsupported value is a ConfigError
+
+---
+ src/C++/Acceptor.cpp                  | 22 ++++++++++++++++++++++
+ src/C++/Acceptor.h                    |  2 ++
+ src/C++/SSLSocketAcceptor.cpp         |  1 +
+ src/C++/SessionSettings.h             |  1 +
+ src/C++/SocketAcceptor.cpp            |  5 ++++-
+ src/C++/SocketServer.cpp              | 11 ++++++++---
+ src/C++/SocketServer.h                |  9 +++++++--
+ src/C++/ThreadedSSLSocketAcceptor.cpp |  1 +
+ src/C++/ThreadedSocketAcceptor.cpp    |  5 ++++-
+ src/C++/Utility.cpp                   | 22 +++++++++++++++++-----
+ src/C++/Utility.h                     |  3 ++-
+ 11 files changed, 69 insertions(+), 13 deletions(-)
+
+diff --git a/src/C++/Acceptor.cpp b/src/C++/Acceptor.cpp
+index c5abd35..32f4a41 100644
+--- a/src/C++/Acceptor.cpp
++++ b/src/C++/Acceptor.cpp
+@@ -200,6 +200,28 @@ bool Acceptor::poll() EXCEPT(ConfigError, RuntimeError) {
+   return onPoll();
+ }
+ 
++void Acceptor::validateAcceptAddresses(const SessionSettings &sessionSettings, bool supported) EXCEPT(ConfigError) {
++  std::map<int, std::string> portToAddress;
++  for (const SessionID &sessionID : sessionSettings.getSessions()) {
++    const Dictionary &settings = sessionSettings.get(sessionID);
++    const bool hasAddress = settings.has(SOCKET_ACCEPT_ADDRESS);
++    const std::string address = hasAddress ? settings.getString(SOCKET_ACCEPT_ADDRESS) : "";
++    if (hasAddress && !supported) {
++      throw ConfigError(std::string(SOCKET_ACCEPT_ADDRESS) + " is not supported by this acceptor");
++    }
++    if (hasAddress && !socket_isIPv4Address(address.c_str())) {
++      throw ConfigError(std::string(SOCKET_ACCEPT_ADDRESS) + " is not a dotted-quad IPv4 address: '" + address + "'");
++    }
++    const int port = settings.getInt(SOCKET_ACCEPT_PORT);
++    const auto inserted = portToAddress.emplace(port, address);
++    if (!inserted.second && inserted.first->second != address) {
++      throw ConfigError(
++          "Sessions on " + std::string(SOCKET_ACCEPT_PORT) + " " + std::to_string(port) + " use different "
++          + SOCKET_ACCEPT_ADDRESS + " values");
++    }
++  }
++}
++
+ void Acceptor::stop(bool force) {
+   if (isStopped()) {
+     return;
+diff --git a/src/C++/Acceptor.h b/src/C++/Acceptor.h
+index dee7ac6..28084ca 100644
+--- a/src/C++/Acceptor.h
++++ b/src/C++/Acceptor.h
+@@ -113,6 +113,8 @@ private:
+ protected:
+   SessionSettings m_settings;
+ 
++  static void validateAcceptAddresses(const SessionSettings &, bool supported) EXCEPT(ConfigError);
++
+ private:
+   LogFactory *m_pLogFactory;
+   Log *m_pLog;
+diff --git a/src/C++/SSLSocketAcceptor.cpp b/src/C++/SSLSocketAcceptor.cpp
+index d998d6d..09aa09c 100644
+--- a/src/C++/SSLSocketAcceptor.cpp
++++ b/src/C++/SSLSocketAcceptor.cpp
+@@ -168,6 +168,7 @@ SSLSocketAcceptor::~SSLSocketAcceptor() {
+ }
+ 
+ void SSLSocketAcceptor::onConfigure(const SessionSettings &sessionSettings) EXCEPT(ConfigError) {
++  validateAcceptAddresses(sessionSettings, false);
+   std::set<SessionID> sessions = sessionSettings.getSessions();
+   for (const SessionID &sessionID : sessions) {
+     const Dictionary &settings = sessionSettings.get(sessionID);
+diff --git a/src/C++/SessionSettings.h b/src/C++/SessionSettings.h
+index aa105ca..4c5fc08 100644
+--- a/src/C++/SessionSettings.h
++++ b/src/C++/SessionSettings.h
+@@ -62,6 +62,7 @@ const char MAX_LATENCY[] = "MaxLatency";
+ const char HEARTBTINT[] = "HeartBtInt";
+ const char SOCKET_ACCEPT_PORT[] = "SocketAcceptPort";
+ const char SOCKET_REUSE_ADDRESS[] = "SocketReuseAddress";
++const char SOCKET_ACCEPT_ADDRESS[] = "SocketAcceptAddress";
+ const char SOCKET_CONNECT_HOST[] = "SocketConnectHost";
+ const char SOCKET_CONNECT_PORT[] = "SocketConnectPort";
+ const char SOCKET_CONNECT_SOURCE_HOST[] = "SocketConnectSourceHost";
+diff --git a/src/C++/SocketAcceptor.cpp b/src/C++/SocketAcceptor.cpp
+index e36a1c7..5991368 100644
+--- a/src/C++/SocketAcceptor.cpp
++++ b/src/C++/SocketAcceptor.cpp
+@@ -51,6 +51,7 @@ SocketAcceptor::~SocketAcceptor() {
+ }
+ 
+ void SocketAcceptor::onConfigure(const SessionSettings &sessionSettings) EXCEPT(ConfigError) {
++  validateAcceptAddresses(sessionSettings, true);
+   for (const SessionID &sessionID : sessionSettings.getSessions()) {
+     const Dictionary &settings = sessionSettings.get(sessionID);
+     settings.getInt(SOCKET_ACCEPT_PORT);
+@@ -75,13 +76,15 @@ void SocketAcceptor::onInitialize(const SessionSettings &sessionSettings) EXCEPT
+ 
+       const bool reuseAddress = settings.has(SOCKET_REUSE_ADDRESS) ? settings.getBool(SOCKET_REUSE_ADDRESS) : true;
+ 
++      const std::string acceptAddress = settings.has(SOCKET_ACCEPT_ADDRESS) ? settings.getString(SOCKET_ACCEPT_ADDRESS) : "";
++
+       const bool noDelay = settings.has(SOCKET_NODELAY) ? settings.getBool(SOCKET_NODELAY) : false;
+ 
+       const int sendBufSize = settings.has(SOCKET_SEND_BUFFER_SIZE) ? settings.getInt(SOCKET_SEND_BUFFER_SIZE) : 0;
+ 
+       const int rcvBufSize = settings.has(SOCKET_RECEIVE_BUFFER_SIZE) ? settings.getInt(SOCKET_RECEIVE_BUFFER_SIZE) : 0;
+ 
+-      socket_handle acceptSocket = m_pServer->add(port, reuseAddress, noDelay, sendBufSize, rcvBufSize);
++      socket_handle acceptSocket = m_pServer->add(port, reuseAddress, noDelay, sendBufSize, rcvBufSize, acceptAddress);
+       m_portToSessions[socket_hostport(acceptSocket)].insert(sessionID);
+       m_sessionToPort[sessionID] = socket_hostport(acceptSocket);
+     }
+diff --git a/src/C++/SocketServer.cpp b/src/C++/SocketServer.cpp
+index 165849f..4a70c50 100644
+--- a/src/C++/SocketServer.cpp
++++ b/src/C++/SocketServer.cpp
+@@ -77,13 +77,18 @@ private:
+ SocketServer::SocketServer(int timeout)
+     : m_monitor(timeout) {}
+ 
+-socket_handle SocketServer::add(int port, bool reuse, bool noDelay, int sendBufSize, int rcvBufSize)
+-    EXCEPT(SocketException &) {
++socket_handle SocketServer::add(
++    int port,
++    bool reuse,
++    bool noDelay,
++    int sendBufSize,
++    int rcvBufSize,
++    const std::string &address) EXCEPT(SocketException &) {
+   if (m_portToInfo.find(port) != m_portToInfo.end()) {
+     return m_portToInfo[port].m_socket;
+   }
+ 
+-  socket_handle socket = socket_createAcceptor(port, reuse);
++  socket_handle socket = socket_createAcceptor(port, reuse, address.c_str());
+   if (socket == INVALID_SOCKET_HANDLE) {
+     throw SocketException();
+   }
+diff --git a/src/C++/SocketServer.h b/src/C++/SocketServer.h
+index 98b843e..de3c2f7 100644
+--- a/src/C++/SocketServer.h
++++ b/src/C++/SocketServer.h
+@@ -63,8 +63,13 @@ public:
+ 
+   SocketServer(int timeout = 0);
+ 
+-  socket_handle add(int port, bool reuse = false, bool noDelay = false, int sendBufSize = 0, int rcvBufSize = 0)
+-      EXCEPT(SocketException &);
++  socket_handle add(
++      int port,
++      bool reuse = false,
++      bool noDelay = false,
++      int sendBufSize = 0,
++      int rcvBufSize = 0,
++      const std::string &address = "") EXCEPT(SocketException &);
+   socket_handle accept(socket_handle socket);
+   void close();
+   bool block(Strategy &strategy, bool poll = 0, double timeout = 0.0);
+diff --git a/src/C++/ThreadedSSLSocketAcceptor.cpp b/src/C++/ThreadedSSLSocketAcceptor.cpp
+index a0aeecd..b9d287a 100644
+--- a/src/C++/ThreadedSSLSocketAcceptor.cpp
++++ b/src/C++/ThreadedSSLSocketAcceptor.cpp
+@@ -166,6 +166,7 @@ ThreadedSSLSocketAcceptor::~ThreadedSSLSocketAcceptor() {
+ }
+ 
+ void ThreadedSSLSocketAcceptor::onConfigure(const SessionSettings &s) EXCEPT(ConfigError) {
++  validateAcceptAddresses(s, false);
+   std::set<SessionID> sessions = s.getSessions();
+   std::set<SessionID>::iterator i;
+   for (i = sessions.begin(); i != sessions.end(); ++i) {
+diff --git a/src/C++/ThreadedSocketAcceptor.cpp b/src/C++/ThreadedSocketAcceptor.cpp
+index 9ecc4e2..c494007 100644
+--- a/src/C++/ThreadedSocketAcceptor.cpp
++++ b/src/C++/ThreadedSocketAcceptor.cpp
+@@ -48,6 +48,7 @@ ThreadedSocketAcceptor::ThreadedSocketAcceptor(
+ ThreadedSocketAcceptor::~ThreadedSocketAcceptor() { socket_term(); }
+ 
+ void ThreadedSocketAcceptor::onConfigure(const SessionSettings &sessionSettings) EXCEPT(ConfigError) {
++  validateAcceptAddresses(sessionSettings, true);
+   for (const SessionID &sessionID : sessionSettings.getSessions()) {
+     const Dictionary &settings = sessionSettings.get(sessionID);
+     settings.getInt(SOCKET_ACCEPT_PORT);
+@@ -77,13 +78,15 @@ void ThreadedSocketAcceptor::onInitialize(const SessionSettings &sessionSettings
+ 
+     const bool reuseAddress = settings.has(SOCKET_REUSE_ADDRESS) ? settings.getBool(SOCKET_REUSE_ADDRESS) : true;
+ 
++    const std::string acceptAddress = settings.has(SOCKET_ACCEPT_ADDRESS) ? settings.getString(SOCKET_ACCEPT_ADDRESS) : "";
++
+     const bool noDelay = settings.has(SOCKET_NODELAY) ? settings.getBool(SOCKET_NODELAY) : false;
+ 
+     const int sendBufSize = settings.has(SOCKET_SEND_BUFFER_SIZE) ? settings.getInt(SOCKET_SEND_BUFFER_SIZE) : 0;
+ 
+     const int rcvBufSize = settings.has(SOCKET_RECEIVE_BUFFER_SIZE) ? settings.getInt(SOCKET_RECEIVE_BUFFER_SIZE) : 0;
+ 
+-    socket_handle socket = socket_createAcceptor(port, reuseAddress);
++    socket_handle socket = socket_createAcceptor(port, reuseAddress, acceptAddress.c_str());
+     if (socket == INVALID_SOCKET_HANDLE) {
+       SocketException e;
+       socket_close(socket);
+diff --git a/src/C++/Utility.cpp b/src/C++/Utility.cpp
+index d40338d..fcbd720 100644
+--- a/src/C++/Utility.cpp
++++ b/src/C++/Utility.cpp
+@@ -25,6 +25,10 @@
+ 
+ #include "Utility.h"
+ 
++#ifdef _MSC_VER
++#include <ws2tcpip.h>
++#endif
++
+ #ifdef USING_STREAMS
+ #include <stropts.h>
+ #include <sys/conf.h>
+@@ -199,19 +203,27 @@ int socket_bind(socket_handle socket, const char *hostname, int port) {
+   return bind(socket, reinterpret_cast<sockaddr *>(&address), socklen);
+ }
+ 
+-socket_handle socket_createAcceptor(int port, bool reuse) {
+-  socket_handle socket = ::socket(PF_INET, SOCK_STREAM, 0);
+-  if (socket == INVALID_SOCKET_HANDLE) {
+-    return INVALID_SOCKET_HANDLE;
+-  }
++bool socket_isIPv4Address(const char *address) {
++  in_addr parsed;
++  return address && inet_pton(AF_INET, address, &parsed) == 1;
++}
+ 
++socket_handle socket_createAcceptor(int port, bool reuse, const char *bindAddress) {
+   sockaddr_in address;
+   socklen_t socklen;
+ 
+   address.sin_family = PF_INET;
+   address.sin_port = htons(port);
+   address.sin_addr.s_addr = INADDR_ANY;
++  if (bindAddress && *bindAddress && inet_pton(AF_INET, bindAddress, &address.sin_addr) != 1) {
++    return INVALID_SOCKET_HANDLE;
++  }
+   socklen = sizeof(address);
++
++  socket_handle socket = ::socket(PF_INET, SOCK_STREAM, 0);
++  if (socket == INVALID_SOCKET_HANDLE) {
++    return INVALID_SOCKET_HANDLE;
++  }
+   if (reuse) {
+     socket_setsockopt(socket, SO_REUSEADDR);
+   }
+diff --git a/src/C++/Utility.h b/src/C++/Utility.h
+index 254d88b..e85e198 100644
+--- a/src/C++/Utility.h
++++ b/src/C++/Utility.h
+@@ -148,7 +148,8 @@ void socket_init();
+ void socket_term();
+ std::string socket_error();
+ int socket_bind(socket_handle socket, const char *hostname, int port);
+-socket_handle socket_createAcceptor(int port, bool reuse = false);
++bool socket_isIPv4Address(const char *address);
++socket_handle socket_createAcceptor(int port, bool reuse = false, const char *address = 0);
+ socket_handle socket_createConnector();
+ int socket_connect(socket_handle s, const char *address, int port);
+ socket_handle socket_accept(socket_handle s);

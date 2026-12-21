@@ -1,0 +1,35 @@
+socket repro_qf01a 3000
+threaded repro_qf07 500 0
+threaded repro_qf07 20 300
+socket repro_qf03
+threaded repro_qf03
+socket config_validation
+threaded config_validation
+socket r1_repeat 20
+threaded r1_repeat 20
+socket r2_stop_active 0
+threaded r2_stop_active 0
+socket r2_stop_active 1
+threaded r2_stop_active 1
+socket r3_stop_early 200
+threaded r3_stop_early 200
+socket r5_rebind
+threaded r5_rebind
+socket r6_loopback
+threaded r6_loopback
+socket r7_second_bind
+threaded r7_second_bind
+socket r8_resend
+threaded r8_resend
+socket r9_filestore
+threaded r9_filestore
+socket partial_init
+threaded partial_init
+socket partial_init_exception
+threaded partial_init_exception
+socket client_disconnect
+threaded client_disconnect
+socket resource_stability 20
+threaded resource_stability 20
+socket vptr_probe
+socket double_close 5

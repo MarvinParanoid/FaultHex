@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: preflight <preflight@localhost>
+Date: Mon, 21 Dec 2026 15:23:04 +0100
+Subject: [PATCH 6/6] QF-03: socket_createpair (WIN32) binds its temporary
+ listener to 127.0.0.1 instead of INADDR_ANY
+
+---
+ src/C++/Utility.cpp | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/C++/Utility.cpp b/src/C++/Utility.cpp
+index ed17985..569b5ef 100644
+--- a/src/C++/Utility.cpp
++++ b/src/C++/Utility.cpp
+@@ -497,11 +497,10 @@ const char *socket_peername(socket_handle socket) {
+ 
+ std::pair<socket_handle, socket_handle> socket_createpair() {
+ #ifdef _MSC_VER
+-  socket_handle acceptor = socket_createAcceptor(0, true);
+-  const char *host = socket_hostname(acceptor);
++  socket_handle acceptor = socket_createAcceptor(0, true, "127.0.0.1");
+   short port = socket_hostport(acceptor);
+   socket_handle client = socket_createConnector();
+-  socket_connect(client, "localhost", port);
++  socket_connect(client, "127.0.0.1", port);
+   socket_handle server = socket_accept(acceptor);
+   socket_close(acceptor);
+   return std::make_pair(client, server);

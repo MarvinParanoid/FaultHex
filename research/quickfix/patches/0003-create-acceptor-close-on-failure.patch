@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: preflight <preflight@localhost>
+Date: Mon, 21 Dec 2026 15:19:34 +0100
+Subject: [PATCH 3/6] QF-04, QF-06: socket_createAcceptor closes its socket on
+ bind/listen failure and keeps the error code (cf. upstream PR #800);
+ SO_EXCLUSIVEADDRUSE on Windows when SocketReuseAddress=N
+
+---
+ src/C++/Utility.cpp | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/C++/Utility.cpp b/src/C++/Utility.cpp
+index fcbd720..ed17985 100644
+--- a/src/C++/Utility.cpp
++++ b/src/C++/Utility.cpp
+@@ -208,6 +208,18 @@ bool socket_isIPv4Address(const char *address) {
+   return address && inet_pton(AF_INET, address, &parsed) == 1;
+ }
+ 
++static void socket_close_keep_error(socket_handle socket) {
++#ifdef _MSC_VER
++  const int error = WSAGetLastError();
++  socket_close(socket);
++  WSASetLastError(error);
++#else
++  const int error = errno;
++  socket_close(socket);
++  errno = error;
++#endif
++}
++
+ socket_handle socket_createAcceptor(int port, bool reuse, const char *bindAddress) {
+   sockaddr_in address;
+   socklen_t socklen;
+@@ -227,14 +239,22 @@ socket_handle socket_createAcceptor(int port, bool reuse, const char *bindAddres
+   if (reuse) {
+     socket_setsockopt(socket, SO_REUSEADDR);
+   }
++#ifdef _WIN32
++  // Windows documents that a later SO_REUSEADDR socket can bind a port whose owner did not set SO_EXCLUSIVEADDRUSE.
++  else {
++    socket_setsockopt(socket, SO_EXCLUSIVEADDRUSE);
++  }
++#endif
+ 
+   int result = bind(socket, reinterpret_cast<sockaddr *>(&address), socklen);
+ 
+   if (result == BIND_SOCKET_ERROR) {
++    socket_close_keep_error(socket);
+     return INVALID_SOCKET_HANDLE;
+   }
+   result = listen(socket, SOMAXCONN);
+   if (result == LISTEN_SOCKET_ERROR) {
++    socket_close_keep_error(socket);
+     return INVALID_SOCKET_HANDLE;
+   }
+   return socket;
