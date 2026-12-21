@@ -50,7 +50,7 @@ jobs:
             cxx: clang++-19
           - name: clang-asan-ubsan
             preset: clang-asan-ubsan
-            packages: clang-19 g++-14
+            packages: clang-19 g++-14 libclang-rt-19-dev
             cc: clang-19
             cxx: clang++-19
 
@@ -81,9 +81,19 @@ jobs:
       # command line, which is the one place that outranks the preset.
       - name: Configure
         run: |
-          cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON \
-            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          set -o pipefail
+          if ! cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON \
+                 -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+                 -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+                 2>&1 | tee "$RUNNER_TEMP/configure.log"; then
+            msg=$( { grep -E -A6 'CMake Error|FATAL|error:' "$RUNNER_TEMP/configure.log" \
+                     || tail -n 30 "$RUNNER_TEMP/configure.log"; } \
+                  | head -n 30 | head -c 3000 \
+                  | sed "s|$GITHUB_WORKSPACE/||g; s/%/%25/g; s/\r//g" \
+                  | awk '{printf "%s%%0A", $0}')
+            echo "::error title=configure failed on ${{ matrix.cxx }}::$msg"
+            exit 1
+          fi
 
       # The first CI runs all built with a compiler no job had asked for, and
       # looked like code failures. A job that cannot say which compiler it used
