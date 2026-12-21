@@ -9,7 +9,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -33,9 +35,10 @@ struct Paired {
   explicit Paired(ClientMode mode = ClientMode::Healthy)
       : client(mode) {
     client.record_sent_order(fixture_order());
-    const auto ack = broker.accept(fixture_order());
-    REQUIRE(ack.has_value());
-    REQUIRE(client.apply(*ack).has_value());
+    auto accepted = broker.accept(fixture_order());
+    REQUIRE(accepted.has_value());
+    acknowledgement = *accepted;
+    REQUIRE(client.apply(acknowledgement).has_value());
   }
 
   ExecutionReport fill() {
@@ -46,6 +49,7 @@ struct Paired {
 
   BrokerLedger broker;
   ClientLedger client;
+  ExecutionReport acknowledgement;
 };
 
 } // namespace
@@ -437,3 +441,56 @@ TEST_CASE("concurrent appliers produce one execution, not a race", "[model][clie
   CHECK(state.applied_execution_count == 1);
   CHECK(state.received_trade_report_count == 8);
 }
+
+// ---------------------------------------------------------------------------
+// M0.8 -- FH-R03: one ExecID, one report
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the broker never issues two reports under one ExecID", "[model][broker][fh-r03]") {
+  Paired fx;
+
+  SECTION("the acknowledgement's ExecID cannot be spent again as a trade") {
+    const auto before = fx.broker.snapshot();
+    const auto collision = fx.broker.record_trade("ACK-001", 40, Price::from_scaled(1000));
+    REQUIRE_FALSE(collision.has_value());
+    CHECK(collision.error().kind == LedgerErrorKind::conflicting_execution);
+    // The books did not move, and ACK-001 still means the acknowledgement.
+    CHECK(fx.broker.snapshot() == before);
+    const auto repeated = fx.broker.reissue("ACK-001");
+    REQUIRE(repeated.has_value());
+    CHECK(repeated->exec_type == ExecType::New);
+    CHECK(*repeated == fx.acknowledgement);
+  }
+
+  SECTION("an execution's ExecID cannot be spent again either") {
+    const auto trade = fx.fill();
+    const auto before = fx.broker.snapshot();
+    const auto collision = fx.broker.record_trade("TRADE-001", 10, Price::from_scaled(1000));
+    REQUIRE_FALSE(collision.has_value());
+    CHECK(collision.error().kind == LedgerErrorKind::conflicting_execution);
+    CHECK(fx.broker.snapshot() == before);
+    CHECK(*fx.broker.reissue("TRADE-001") == trade);
+  }
+
+  SECTION("a refused collision does not spoil the executions after it") {
+    REQUIRE_FALSE(fx.broker.record_trade("ACK-001", 40, Price::from_scaled(1000)).has_value());
+    const auto trade = fx.broker.record_trade("TRADE-001", 40, Price::from_scaled(1000));
+    REQUIRE(trade.has_value());
+    const auto state = fx.broker.snapshot();
+    CHECK(state.executed_qty == 40);
+    CHECK(state.applied_execution_count == 1);
+    CHECK(state.unique_exec_ids == std::vector<std::string>{"TRADE-001"});
+  }
+
+  SECTION("every ExecID the broker hands out is distinct") {
+    REQUIRE(fx.broker.record_trade("TRADE-001", 30, Price::from_scaled(1000)).has_value());
+    REQUIRE(fx.broker.record_trade("TRADE-002", 30, Price::from_scaled(1000)).has_value());
+    std::vector<std::string> issued{"ACK-001", "TRADE-001", "TRADE-002"};
+    for (const auto &id : issued) {
+      const auto report = fx.broker.reissue(id);
+      REQUIRE(report.has_value());
+      CHECK(report->exec_id == id);
+    }
+  }
+}
+

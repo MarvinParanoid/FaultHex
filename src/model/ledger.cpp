@@ -1,8 +1,6 @@
 #include "faulthex/model/ledger.hpp"
 
-#include <algorithm>
 #include <format>
-#include <limits>
 #include <utility>
 
 namespace faulthex::model {
@@ -83,16 +81,6 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
             order.order_qty, order.price.to_string()));
   }
 
-  state_.order_accepted = true;
-  state_.cl_ord_id = fixture_.cl_ord_id;
-  state_.order_id = fixture_.order_id;
-  state_.symbol = fixture_.symbol;
-  state_.original_qty = fixture_.order_qty;
-  state_.executed_qty = 0;
-  state_.leaves_qty = fixture_.order_qty;
-  state_.order_status = OrdStatus::New;
-  state_.last_reported_cum_qty = 0;
-
   const ExecutionReport acknowledgement{
       .order_id = fixture_.order_id,
       .cl_ord_id = fixture_.cl_ord_id,
@@ -109,7 +97,24 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
       .side = fixture_.side,
       .poss_dup = false,
   };
-  issued_.emplace(acknowledgement.exec_id, acknowledgement);
+  // `issued_` is the register of execution identities this broker has spent,
+  // and it is the only one: the report goes on the books before the books
+  // move, so a refused identity leaves no state behind it.
+  if (!issued_.emplace(acknowledgement.exec_id, acknowledgement).second) {
+    return fail(
+        LedgerErrorKind::conflicting_execution,
+        std::format("{} has already been issued", acknowledgement.exec_id));
+  }
+
+  state_.order_accepted = true;
+  state_.cl_ord_id = fixture_.cl_ord_id;
+  state_.order_id = fixture_.order_id;
+  state_.symbol = fixture_.symbol;
+  state_.original_qty = fixture_.order_qty;
+  state_.executed_qty = 0;
+  state_.leaves_qty = fixture_.order_qty;
+  state_.order_status = OrdStatus::New;
+  state_.last_reported_cum_qty = 0;
   return acknowledgement;
 }
 
@@ -123,8 +128,12 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
     return fail(
         LedgerErrorKind::quantity_out_of_bounds, std::format("last_qty {} is not positive", last_qty));
   }
-  if (std::ranges::find(state_.unique_exec_ids, exec_id) != state_.unique_exec_ids.end()) {
-    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already recorded", exec_id));
+  // Against `issued_`, not against the trade list. An ExecID identifies a
+  // report, and the acknowledgement is a report: checking only the executions
+  // let `ACK-001` be spent twice, leaving `reissue` to hand back the
+  // acknowledgement for an execution that the snapshot said had happened.
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
   }
 
   const auto executed = checked_add(state_.executed_qty, last_qty);
@@ -137,13 +146,7 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
         std::format("executing {} would exceed the ordered {}", *executed, state_.original_qty));
   }
 
-  state_.executed_qty = *executed;
-  state_.leaves_qty = state_.original_qty - *executed;
-  state_.applied_execution_count += 1;
-  state_.unique_exec_ids.push_back(exec_id);
-  state_.order_status = OrdStatus::PartiallyFilled;
-  state_.last_reported_cum_qty = *executed;
-
+  const Quantity leaves = state_.original_qty - *executed;
   const ExecutionReport trade{
       .order_id = state_.order_id,
       .cl_ord_id = state_.cl_ord_id,
@@ -153,14 +156,28 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
       .order_qty = state_.original_qty,
       .last_qty = last_qty,
       .last_px = last_px,
-      .cum_qty = state_.executed_qty,
-      .leaves_qty = state_.leaves_qty,
+      .cum_qty = *executed,
+      .leaves_qty = leaves,
       .avg_px = last_px,
       .symbol = state_.symbol,
       .side = Side::Buy,
       .poss_dup = false,
   };
-  issued_.emplace(std::move(exec_id), trade);
+
+  // Spending the identity is the commit point. It cannot fail here -- the
+  // identity was checked under this same lock a few lines up -- but the
+  // result is read rather than discarded, so that a later edit which moves
+  // the check cannot silently leave two different reports under one ExecID.
+  if (!issued_.emplace(exec_id, trade).second) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+
+  state_.executed_qty = *executed;
+  state_.leaves_qty = leaves;
+  state_.applied_execution_count += 1;
+  state_.unique_exec_ids.push_back(std::move(exec_id));
+  state_.order_status = OrdStatus::PartiallyFilled;
+  state_.last_reported_cum_qty = *executed;
   return trade;
 }
 

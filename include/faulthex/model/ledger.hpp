@@ -32,6 +32,10 @@ struct BrokerSnapshot {
   std::vector<std::string> unique_exec_ids;
   OrdStatus order_status{OrdStatus::PendingNew};
   Quantity last_reported_cum_qty{};
+
+  /// Compared whole, so that "the refusal changed nothing" is one
+  /// assertion rather than a list that a new field can quietly fall out of.
+  friend bool operator==(const BrokerSnapshot &, const BrokerSnapshot &) = default;
 };
 
 /// What the client application believes happened. Same fields, separately
@@ -56,6 +60,10 @@ struct ClientSnapshot {
   OrdStatus order_status{OrdStatus::PendingNew};
   /// The running total the counterparty claimed, never used as our own.
   Quantity last_reported_cum_qty{};
+
+  /// Compared whole, so that "the refusal changed nothing" is one
+  /// assertion rather than a list that a new field can quietly fall out of.
+  friend bool operator==(const ClientSnapshot &, const ClientSnapshot &) = default;
 };
 
 /// The single synthetic order the M0 fixture is built around.
