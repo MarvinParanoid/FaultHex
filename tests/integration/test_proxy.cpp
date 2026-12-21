@@ -924,18 +924,25 @@ TEST_CASE("concurrent stop() from several external threads is serialised", "[pro
   // Every caller must return only once teardown has actually completed, not
   // while it is still in flight.
   std::atomic<int> returned{0};
+  std::atomic<int> still_running_on_return{0};
   std::vector<std::thread> stoppers;
   stoppers.reserve(8);
   for (int i = 0; i < 8; ++i) {
     stoppers.emplace_back([&] {
       proxy.stop();
-      CHECK_FALSE(proxy.running());
+      // Counted, not asserted here. Catch2's assertion macros write
+      // unsynchronised globals, so a CHECK on a worker thread is itself a
+      // data race and masks real ones under ThreadSanitizer.
+      if (proxy.running()) {
+        still_running_on_return.fetch_add(1);
+      }
       ++returned;
     });
   }
   for (auto &t : stoppers) {
     t.join();
   }
+  CHECK(still_running_on_return.load() == 0);
   CHECK(returned == 8);
   CHECK_FALSE(proxy.running());
   CHECK(proxy.counters().connections_closed == 1);

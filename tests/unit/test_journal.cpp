@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -182,12 +183,13 @@ TEST_CASE("concurrent writers lose nothing and share no id", "[journal]") {
   constexpr int kThreads = 8;
   constexpr int kPerThread = 500;
   std::vector<std::vector<std::uint64_t>> handed_out(kThreads);
+  std::vector<std::vector<std::uint64_t>> span_lengths(kThreads);
   {
     Journal journal(directory);
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
     for (int t = 0; t < kThreads; ++t) {
-      threads.emplace_back([&journal, &handed_out, t] {
+      threads.emplace_back([&journal, &handed_out, &span_lengths, t] {
         for (int i = 0; i < kPerThread; ++i) {
           nlohmann::json context;
           context["thread"] = t;
@@ -197,7 +199,11 @@ TEST_CASE("concurrent writers lose nothing and share no id", "[journal]") {
           // real use; exercise both paths against the same lock.
           const Span span = journal.append_wire(
               t % 2 == 0 ? Stream::client_to_broker : Stream::broker_to_client, "xy");
-          REQUIRE(span.length == 2);
+          // Collected, not asserted here: Catch2's assertion macros write
+          // unsynchronised globals, so a REQUIRE on a worker thread is itself
+          // a data race, and under ThreadSanitizer it drowns out anything the
+          // code under test might be doing wrong.
+          span_lengths[static_cast<std::size_t>(t)].push_back(span.length);
         }
       });
     }
@@ -206,6 +212,11 @@ TEST_CASE("concurrent writers lose nothing and share no id", "[journal]") {
     }
     REQUIRE(journal.finish().has_value());
     REQUIRE_FALSE(journal.failed());
+  }
+
+  for (const auto &per_thread : span_lengths) {
+    REQUIRE(per_thread.size() == kPerThread);
+    REQUIRE(std::ranges::all_of(per_thread, [](std::uint64_t n) { return n == 2; }));
   }
 
   std::set<std::uint64_t> unique;

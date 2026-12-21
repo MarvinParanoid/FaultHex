@@ -406,13 +406,19 @@ TEST_CASE("concurrent appliers produce one execution, not a race", "[model][clie
 
   std::atomic<int> applied{0};
   std::atomic<int> ignored{0};
+  std::atomic<int> failed{0};
   std::vector<std::thread> threads;
   threads.reserve(8);
   for (int i = 0; i < 8; ++i) {
     threads.emplace_back([&] {
       const auto outcome = fx.client.apply(trade);
-      REQUIRE(outcome.has_value());
-      if (*outcome == ApplyOutcome::trade_applied) {
+      // Counted, not asserted here. Catch2's assertion macros write
+      // unsynchronised globals, so a REQUIRE on a worker thread is itself a
+      // data race -- which under ThreadSanitizer drowns out whatever the code
+      // under test might really be doing.
+      if (!outcome) {
+        failed.fetch_add(1);
+      } else if (*outcome == ApplyOutcome::trade_applied) {
         applied.fetch_add(1);
       } else {
         ignored.fetch_add(1);
@@ -422,6 +428,7 @@ TEST_CASE("concurrent appliers produce one execution, not a race", "[model][clie
   for (auto &t : threads) {
     t.join();
   }
+  REQUIRE(failed.load() == 0);
 
   CHECK(applied.load() == 1);
   CHECK(ignored.load() == 7);
