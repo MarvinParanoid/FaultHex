@@ -31,10 +31,23 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # A floor, stated so that too old a toolchain fails here with a sentence
 # someone can act on, rather than four hundred lines of template diagnostics
-# from the first missing header. <print> is the binding constraint: libstdc++
-# gained it in GCC 14, and the CLI uses it throughout.
+# from the first missing header.
+#
+# For GCC the binding constraint is <print>, which libstdc++ gained in 14 and
+# the CLI uses throughout.
+#
+# For Clang the constraint is not Clang's own library but the interaction with
+# libstdc++, which is the standard library Clang uses on Linux unless told
+# otherwise. libstdc++ guards <expected> with
+#
+#     (__cplusplus >= 202100L) && (__cpp_concepts >= 202002L)
+#
+# and Clang reported __cpp_concepts as 201907L until 19, so under Clang 18 the
+# header is present, is included, and declares nothing. The symptom is
+# "no template named 'expected' in namespace 'std'" from our own headers. See
+# llvm-project PR #87998, whose commit message names this very guard.
 set(FAULTHEX_MIN_GCC 14)
-set(FAULTHEX_MIN_CLANG 18)
+set(FAULTHEX_MIN_CLANG 19)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
    AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${FAULTHEX_MIN_GCC})
   message(FATAL_ERROR
@@ -44,7 +57,46 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang"
        AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${FAULTHEX_MIN_CLANG})
   message(FATAL_ERROR
     "FaultHex needs Clang ${FAULTHEX_MIN_CLANG} or newer for its C++23 library usage; found "
-    "${CMAKE_CXX_COMPILER_VERSION}")
+    "${CMAKE_CXX_COMPILER_VERSION}. Clang 18 and older report __cpp_concepts as "
+    "201907L, which switches libstdc++'s <expected> off entirely.")
+endif()
+
+# A version number is a proxy. What the build actually needs is that these
+# declarations exist, and a version test cannot see a compiler paired with a
+# standard library older than itself -- which is exactly how Clang 18 failed:
+# the version was within its stated floor and <expected> was still empty.
+# Compiling the thing is the only honest test, so configuration does that.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_QUIET ON)
+check_cxx_source_compiles("
+#include <expected>
+#include <format>
+#include <print>
+#include <string>
+#include <optional>
+#include <span>
+std::expected<int, std::string> ok() { return 1; }
+std::expected<int, std::string> bad() { return std::unexpected(std::string{\"no\"}); }
+int main() {
+  std::print(\"{}\", std::format(\"{}\", ok().value_or(0)));
+  return bad().has_value() ? 1 : 0;
+}
+" FAULTHEX_CXX23_LIBRARY_USABLE)
+unset(CMAKE_REQUIRED_QUIET)
+
+if(NOT FAULTHEX_CXX23_LIBRARY_USABLE)
+  message(FATAL_ERROR
+    "This toolchain cannot compile the C++23 library features FaultHex requires "
+    "(std::expected, std::format, std::print).\n"
+    "  compiler:  ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n"
+    "  path:      ${CMAKE_CXX_COMPILER}\n"
+    "  standard:  C++${CMAKE_CXX_STANDARD}\n"
+    "The usual cause is a standard library older than the compiler. Clang on "
+    "Linux compiles against libstdc++, so Clang ${FAULTHEX_MIN_CLANG}+ paired "
+    "with a libstdc++ from GCC ${FAULTHEX_MIN_GCC}+ is the combination this "
+    "project is tested on; installing a newer clang alone is not enough if the "
+    "GCC it finds is older. See CMakeFiles/CMakeConfigureLog.yaml for what the "
+    "test program actually reported.")
 endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

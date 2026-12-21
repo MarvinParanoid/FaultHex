@@ -45,14 +45,14 @@ jobs:
             cxx: g++-14
           - name: clang
             preset: clang
-            packages: clang-18 g++-14
-            cc: clang-18
-            cxx: clang++-18
+            packages: clang-19 g++-14
+            cc: clang-19
+            cxx: clang++-19
           - name: clang-asan-ubsan
             preset: clang-asan-ubsan
-            packages: clang-18 g++-14
-            cc: clang-18
-            cxx: clang++-18
+            packages: clang-19 g++-14
+            cc: clang-19
+            cxx: clang++-19
 
     steps:
       - uses: actions/checkout@v4
@@ -85,6 +85,21 @@ jobs:
             -DCMAKE_C_COMPILER=${{ matrix.cc }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
 
+      # The first CI runs all built with a compiler no job had asked for, and
+      # looked like code failures. A job that cannot say which compiler it used
+      # cannot support a claim about a floor.
+      - name: The build resolved the compiler this job asked for
+        run: |
+          resolved=$(grep '^CMAKE_CXX_COMPILER:' \
+            build/${{ matrix.preset }}/CMakeCache.txt | cut -d= -f2-)
+          echo "resolved: $resolved"
+          "$resolved" --version | head -n 1
+          case "$(basename "$resolved")" in
+            ${{ matrix.cxx }}) ;;
+            *) echo "::error::job asked for ${{ matrix.cxx }}, CMake resolved $resolved"
+               exit 1 ;;
+          esac
+
       # The log of a failed run is readable only to someone with admin rights on
       # the repository, while annotations are public. Surfacing the first
       # diagnostics as an annotation is what makes a red run diagnosable from
@@ -93,9 +108,11 @@ jobs:
         run: |
           set -o pipefail
           if ! cmake --build --preset ${{ matrix.preset }} 2>&1 | tee "$RUNNER_TEMP/build.log"; then
-            msg=$(grep -E 'error:|Error [0-9]|FAILED:' "$RUNNER_TEMP/build.log" \
+            msg=$( { grep -E 'error:|Error [0-9]|FAILED:' "$RUNNER_TEMP/build.log" \
+                     || tail -n 25 "$RUNNER_TEMP/build.log"; } \
                   | head -n 25 | head -c 3000 \
-                  | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')
+                  | sed "s|$GITHUB_WORKSPACE/||g; s/%/%25/g; s/\r//g" \
+                  | awk '{printf "%s%%0A", $0}')
             echo "::error title=build failed on ${{ matrix.cxx }}::$msg"
             exit 1
           fi
@@ -153,12 +170,15 @@ jobs:
           set -o pipefail
           if ! { cmake --preset gcc -DFAULTHEX_WERROR=ON \
                    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+                 && grep '^CMAKE_CXX_COMPILER:' build/gcc/CMakeCache.txt \
                  && cmake --build --preset gcc \
                  && ctest --preset gcc --output-on-failure; } 2>&1 \
                  | tee "$RUNNER_TEMP/clean.log"; then
-            msg=$(grep -E 'error:|Error [0-9]|FAILED:|CMake Error' "$RUNNER_TEMP/clean.log" \
+            msg=$( { grep -E 'error:|Error [0-9]|FAILED:|CMake Error' "$RUNNER_TEMP/clean.log" \
+                     || tail -n 25 "$RUNNER_TEMP/clean.log"; } \
                   | head -n 25 | head -c 3000 \
-                  | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')
+                  | sed "s|$GITHUB_WORKSPACE/||g; s/%/%25/g; s/\r//g" \
+                  | awk '{printf "%s%%0A", $0}')
             echo "::error title=clean checkout failed on g++-14::$msg"
             exit 1
           fi
