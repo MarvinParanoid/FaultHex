@@ -1,0 +1,382 @@
+#include "faulthex/fixtures/engine.hpp"
+
+#include "faulthex/fixtures/session_config.hpp"
+
+#include "fix44_mapping.hpp"
+
+#include <quickfix/FileLog.h>
+#include <quickfix/FileStore.h>
+#include <quickfix/Session.h>
+#include <quickfix/SessionSettings.h>
+#include <quickfix/SocketAcceptor.h>
+#include <quickfix/SocketInitiator.h>
+
+#include <format>
+#include <sstream>
+#include <utility>
+
+namespace faulthex::fixtures {
+namespace {
+
+/// Everything QuickFIX needs, in construction order and destroyed in reverse.
+/// The acceptor or initiator must not outlive the factories it borrows.
+template <typename Connector>
+struct EngineParts {
+  explicit EngineParts(const std::string &text)
+      : stream(text),
+        settings(stream) {}
+
+  std::istringstream stream;
+  FIX::SessionSettings settings;
+  std::unique_ptr<FIX::FileStoreFactory> store;
+  std::unique_ptr<FIX::FileLogFactory> log;
+  std::unique_ptr<Connector> connector;
+};
+
+} // namespace
+
+struct BrokerEngine::Impl : EngineParts<FIX::SocketAcceptor> {
+  using EngineParts::EngineParts;
+};
+
+struct ClientEngine::Impl : EngineParts<FIX::SocketInitiator> {
+  using EngineParts::EngineParts;
+};
+
+// ---------------------------------------------------------------------------
+// BrokerEngine
+// ---------------------------------------------------------------------------
+
+BrokerEngine::BrokerEngine(std::string settings, model::FixtureOrder fixture)
+    : ledger_(std::move(fixture)),
+      impl_(std::make_unique<Impl>(settings)) {}
+
+BrokerEngine::~BrokerEngine() { stop(); }
+
+std::expected<StartedBroker, std::string> start_broker(
+    const std::filesystem::path &store,
+    const std::filesystem::path &log,
+    const std::filesystem::path &dictionary,
+    model::FixtureOrder fixture,
+    int attempts) {
+  std::string last_error = "no attempt was made";
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    const auto port = reserve_ephemeral_port();
+    if (!port) {
+      last_error = port.error();
+      continue;
+    }
+    auto engine = std::make_unique<BrokerEngine>(
+        broker_settings(store, log, dictionary, *port), fixture);
+    try {
+      const std::uint16_t bound = engine->start();
+      if (bound != *port) {
+        // The acceptor is listening somewhere other than where the client
+        // will be told to connect. Better to say so than to let the test
+        // time out on a logon that could never arrive.
+        last_error = std::format("acceptor bound {} but {} was configured", bound, *port);
+        continue;
+      }
+      return StartedBroker{.engine = std::move(engine), .port = bound};
+    } catch (const std::exception &e) {
+      // Almost always the probed port being taken in the gap between the
+      // probe closing and the acceptor binding. Retry; do not assume.
+      last_error = e.what();
+    }
+  }
+  return std::unexpected(
+      std::format("could not start the broker in {} attempts: {}", attempts, last_error));
+}
+
+std::uint16_t BrokerEngine::start() {
+  impl_->store = std::make_unique<FIX::FileStoreFactory>(impl_->settings);
+  impl_->log = std::make_unique<FIX::FileLogFactory>(impl_->settings);
+  impl_->connector =
+      std::make_unique<FIX::SocketAcceptor>(*this, *impl_->store, impl_->settings, *impl_->log);
+  impl_->connector->start();
+
+  // The configured port may be 0. The bound port is read back from the
+  // acceptor, which records the result of getsockname() rather than the
+  // configured value -- see docs/M0-deviations.md C1.
+  const auto &ports = impl_->connector->sessionToPort();
+  if (ports.empty()) {
+    throw std::runtime_error("acceptor bound no session to a port");
+  }
+  return ports.begin()->second;
+}
+
+void BrokerEngine::stop() {
+  if (impl_->connector) {
+    impl_->connector->stop();
+    impl_->connector.reset();
+  }
+  impl_->log.reset();
+  impl_->store.reset();
+}
+
+std::expected<void, std::string> BrokerEngine::acknowledge() {
+  const auto order = received_order();
+  if (!order) {
+    return std::unexpected("no order has been received");
+  }
+  const auto ack = ledger_.accept(*order);
+  if (!ack) {
+    return std::unexpected(std::format("{}: {}", to_string(ack.error().kind), ack.error().detail));
+  }
+  return send(*ack);
+}
+
+std::expected<void, std::string>
+BrokerEngine::fill(std::string exec_id, model::Quantity last_qty, model::Price last_px) {
+  const auto trade = ledger_.record_trade(std::move(exec_id), last_qty, last_px);
+  if (!trade) {
+    return std::unexpected(
+        std::format("{}: {}", to_string(trade.error().kind), trade.error().detail));
+  }
+  return send(*trade);
+}
+
+std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport &report) {
+  const auto session = with_lock([&] { return session_; });
+  if (!session) {
+    return std::unexpected("no session has been created");
+  }
+  auto message = to_fix(report);
+  // A false return means the message was not handed to the session at all.
+  // The specification is explicit that this is an ERROR, not a fault that
+  // happens to look like the one under test.
+  if (!FIX::Session::sendToTarget(message, *session)) {
+    return std::unexpected(std::format("sendToTarget refused ExecID {}", report.exec_id));
+  }
+  return {};
+}
+
+bool BrokerEngine::wait_logon(std::chrono::milliseconds timeout) const {
+  return wait_for([this] { return counters_.logons > 0; }, timeout);
+}
+
+bool BrokerEngine::wait_order(std::chrono::milliseconds timeout) const {
+  return wait_for([this] { return order_.has_value(); }, timeout);
+}
+
+EngineCounters BrokerEngine::counters() const {
+  return with_lock([this] { return counters_; });
+}
+
+std::vector<std::string> BrokerEngine::errors() const {
+  return with_lock([this] { return errors_; });
+}
+
+std::optional<model::NewOrder> BrokerEngine::received_order() const {
+  return with_lock([this] { return order_; });
+}
+
+void BrokerEngine::onCreate(const FIX::SessionID &id) {
+  const std::lock_guard lock(mutex_);
+  session_ = id;
+  condition_.notify_all();
+}
+
+void BrokerEngine::onLogon(const FIX::SessionID &id) {
+  const std::lock_guard lock(mutex_);
+  session_ = id;
+  counters_.logons += 1;
+  condition_.notify_all();
+}
+
+void BrokerEngine::onLogout(const FIX::SessionID &) {
+  const std::lock_guard lock(mutex_);
+  counters_.logouts += 1;
+  condition_.notify_all();
+}
+
+void BrokerEngine::toAdmin(FIX::Message &, const FIX::SessionID &) {}
+
+void BrokerEngine::toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
+  const std::lock_guard lock(mutex_);
+  counters_.app_messages_out += 1;
+  condition_.notify_all();
+}
+
+void BrokerEngine::fromAdmin(const FIX::Message &, const FIX::SessionID &)
+    EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon) {
+  const std::lock_guard lock(mutex_);
+  counters_.admin_messages_in += 1;
+  condition_.notify_all();
+}
+
+void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id)
+    EXCEPT(
+        FIX::FieldNotFound,
+        FIX::IncorrectDataFormat,
+        FIX::IncorrectTagValue,
+        FIX::UnsupportedMessageType) {
+  // Copy, record, notify. Nothing is sent from here: the reply is the test's
+  // decision, issued from its own thread.
+  const auto msg_type = message.getHeader().getField(FIX::FIELD::MsgType);
+  auto parsed = msg_type == "D" ? from_fix_order(message)
+                                : std::expected<model::NewOrder, std::string>{std::unexpect,
+                                                                              std::format(
+                                                                                  "MsgType {} is "
+                                                                                  "not modelled "
+                                                                                  "by this fixture",
+                                                                                  msg_type)};
+
+  const std::lock_guard lock(mutex_);
+  counters_.app_messages_in += 1;
+  session_ = id;
+  if (!parsed) {
+    errors_.push_back(std::move(parsed.error()));
+  } else if (order_) {
+    errors_.push_back(std::format("a second order arrived: {}", parsed->cl_ord_id));
+  } else {
+    order_ = std::move(*parsed);
+  }
+  condition_.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// ClientEngine
+// ---------------------------------------------------------------------------
+
+ClientEngine::ClientEngine(std::string settings, model::ClientMode mode)
+    : ledger_(mode),
+      impl_(std::make_unique<Impl>(settings)) {}
+
+ClientEngine::~ClientEngine() { stop(); }
+
+void ClientEngine::start() {
+  impl_->store = std::make_unique<FIX::FileStoreFactory>(impl_->settings);
+  impl_->log = std::make_unique<FIX::FileLogFactory>(impl_->settings);
+  impl_->connector =
+      std::make_unique<FIX::SocketInitiator>(*this, *impl_->store, impl_->settings, *impl_->log);
+  impl_->connector->start();
+}
+
+void ClientEngine::stop() {
+  if (impl_->connector) {
+    impl_->connector->stop();
+    impl_->connector.reset();
+  }
+  impl_->log.reset();
+  impl_->store.reset();
+}
+
+std::expected<void, std::string> ClientEngine::send_order(const model::NewOrder &order) {
+  const auto session = with_lock([&] { return session_; });
+  if (!session) {
+    return std::unexpected("no session has been created");
+  }
+  // The ledger records the intent before the wire does. A report for an order
+  // the application never sent is an error, and that check needs this to have
+  // happened first.
+  ledger_.record_sent_order(order);
+  auto message = to_fix(order);
+  if (!FIX::Session::sendToTarget(message, *session)) {
+    return std::unexpected(std::format("sendToTarget refused order {}", order.cl_ord_id));
+  }
+  return {};
+}
+
+bool ClientEngine::wait_logon(std::chrono::milliseconds timeout) const {
+  return wait_for([this] { return counters_.logons > 0; }, timeout);
+}
+
+bool ClientEngine::wait_applied(std::size_t count, std::chrono::milliseconds timeout) const {
+  // Reads the ledger, not a callback counter: "the engine delivered it" and
+  // "the application recorded it" are different claims.
+  return wait_for(
+      [&] { return ledger_.snapshot().applied_execution_count >= count; }, timeout);
+}
+
+bool ClientEngine::wait_reports(std::size_t count, std::chrono::milliseconds timeout) const {
+  return wait_for(
+      [&] { return ledger_.snapshot().received_trade_report_count >= count; }, timeout);
+}
+
+EngineCounters ClientEngine::counters() const {
+  return with_lock([this] { return counters_; });
+}
+
+std::vector<std::string> ClientEngine::errors() const {
+  return with_lock([this] { return errors_; });
+}
+
+std::vector<model::ApplyOutcome> ClientEngine::outcomes() const {
+  return with_lock([this] { return outcomes_; });
+}
+
+void ClientEngine::onCreate(const FIX::SessionID &id) {
+  const std::lock_guard lock(mutex_);
+  session_ = id;
+  condition_.notify_all();
+}
+
+void ClientEngine::onLogon(const FIX::SessionID &id) {
+  const std::lock_guard lock(mutex_);
+  session_ = id;
+  counters_.logons += 1;
+  condition_.notify_all();
+}
+
+void ClientEngine::onLogout(const FIX::SessionID &) {
+  const std::lock_guard lock(mutex_);
+  counters_.logouts += 1;
+  condition_.notify_all();
+}
+
+void ClientEngine::toAdmin(FIX::Message &, const FIX::SessionID &) {}
+
+void ClientEngine::toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
+  const std::lock_guard lock(mutex_);
+  counters_.app_messages_out += 1;
+  condition_.notify_all();
+}
+
+void ClientEngine::fromAdmin(const FIX::Message &, const FIX::SessionID &)
+    EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon) {
+  const std::lock_guard lock(mutex_);
+  counters_.admin_messages_in += 1;
+  condition_.notify_all();
+}
+
+void ClientEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id)
+    EXCEPT(
+        FIX::FieldNotFound,
+        FIX::IncorrectDataFormat,
+        FIX::IncorrectTagValue,
+        FIX::UnsupportedMessageType) {
+  const auto msg_type = message.getHeader().getField(FIX::FIELD::MsgType);
+  if (msg_type != "8") {
+    const std::lock_guard lock(mutex_);
+    counters_.app_messages_in += 1;
+    errors_.push_back(std::format("MsgType {} is not modelled by this fixture", msg_type));
+    condition_.notify_all();
+    return;
+  }
+
+  const auto parsed = from_fix_report(message);
+  // The ledger has its own lock. Taking it outside this fixture's lock keeps
+  // the two orders apart: fixture lock never nests inside the ledger's.
+  std::optional<model::ApplyOutcome> outcome;
+  std::optional<std::string> failure;
+  if (!parsed) {
+    failure = parsed.error();
+  } else if (const auto applied = ledger_.apply(*parsed); applied) {
+    outcome = *applied;
+  } else {
+    failure = std::format("{}: {}", to_string(applied.error().kind), applied.error().detail);
+  }
+
+  const std::lock_guard lock(mutex_);
+  counters_.app_messages_in += 1;
+  session_ = id;
+  if (failure) {
+    errors_.push_back(std::move(*failure));
+  } else {
+    outcomes_.push_back(*outcome);
+  }
+  condition_.notify_all();
+}
+
+} // namespace faulthex::fixtures

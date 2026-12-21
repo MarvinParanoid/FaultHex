@@ -1,0 +1,95 @@
+#include "faulthex/fixtures/session_config.hpp"
+
+#include <format>
+
+namespace faulthex::fixtures {
+namespace {
+
+/// Settings shared by both engines, with the reasoning kept attached.
+///
+/// PersistMessages=Y is load-bearing. Without it QuickFIX answers a
+/// ResendRequest with a SequenceReset-GapFill instead of replaying the stored
+/// application message, and the recovery experiment would "pass" without ever
+/// recovering anything.
+///
+/// The three Reset* flags are all N on purpose. Any of them set would start a
+/// fresh sequence on reconnect, which is precisely the behaviour the lost
+/// message must not be hidden by.
+///
+/// UseDataDictionary=Y keeps stock FIX 4.4 validation on. Turning it off to
+/// make a test pass would mean the messages under test were never checked.
+std::string common(
+    const std::filesystem::path &store,
+    const std::filesystem::path &log,
+    const std::filesystem::path &dictionary,
+    SessionTuning tuning) {
+  return std::format(
+      "StartTime=00:00:00\n"
+      "EndTime=00:00:00\n" // equal times mean a 24-hour session
+      "UseLocalTime=N\n"
+      "HeartBtInt={}\n"
+      "ReconnectInterval={}\n"
+      "UseDataDictionary=Y\n"
+      "DataDictionary={}\n"
+      "PersistMessages=Y\n"
+      "ResetOnLogon=N\n"
+      "ResetOnLogout=N\n"
+      "ResetOnDisconnect=N\n"
+      "CheckLatency=Y\n"
+      "FileStorePath={}\n"
+      "FileLogPath={}\n",
+      tuning.heartbeat_seconds,
+      tuning.reconnect_interval_seconds,
+      dictionary.string(),
+      store.string(),
+      log.string());
+}
+
+} // namespace
+
+std::string broker_settings(
+    const std::filesystem::path &store,
+    const std::filesystem::path &log,
+    const std::filesystem::path &dictionary,
+    std::uint16_t accept_port,
+    SessionTuning tuning) {
+  return std::format(
+      "[DEFAULT]\n"
+      "ConnectionType=acceptor\n"
+      "SocketAcceptPort={}\n"
+      "{}"
+      "\n[SESSION]\n"
+      "BeginString={}\n"
+      "SenderCompID={}\n"
+      "TargetCompID={}\n",
+      accept_port,
+      common(store, log, dictionary, tuning),
+      kBeginString,
+      kBrokerCompId,
+      kClientCompId);
+}
+
+std::string client_settings(
+    const std::filesystem::path &store,
+    const std::filesystem::path &log,
+    const std::filesystem::path &dictionary,
+    std::uint16_t connect_port,
+    SessionTuning tuning) {
+  return std::format(
+      "[DEFAULT]\n"
+      "ConnectionType=initiator\n"
+      "{}"
+      "\n[SESSION]\n"
+      "BeginString={}\n"
+      "SenderCompID={}\n"
+      "TargetCompID={}\n"
+      "SocketConnectHost=127.0.0.1\n"
+      "SocketConnectPort={}\n",
+      common(store, log, dictionary, tuning),
+      kBeginString,
+      kClientCompId,
+      kBrokerCompId,
+      connect_port);
+}
+
+} // namespace faulthex::fixtures

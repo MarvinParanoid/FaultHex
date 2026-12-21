@@ -1,0 +1,210 @@
+#pragma once
+
+// The two QuickFIX endpoints of the M0 experiment.
+//
+// Both are test fixtures, not adapters anyone should deploy. They exist to
+// produce and consume real FIX 4.4 traffic through a real session engine, so
+// that the experiment measures a session engine's recovery rather than a
+// simulation of one.
+//
+// Threading. QuickFIX calls back on its own threads. Every callback here does
+// two things only: copy what it was given, and notify. It never sends, never
+// blocks and never calls into the other engine -- a reentrant cross-engine
+// call from inside a callback is how these harnesses deadlock. Commands
+// (`acknowledge`, `fill`, `send_order`) are issued from the test thread.
+
+#include "faulthex/model/ledger.hpp"
+
+#include <quickfix/Application.h>
+#include <quickfix/SessionID.h>
+
+#include <chrono>
+#include <filesystem>
+#include <condition_variable>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace faulthex::fixtures {
+
+/// Events a test can wait for, counted. Counts, not flags: "logged on twice"
+/// and "logged on once" are different observations, and a reconnect
+/// experiment turns on telling them apart.
+struct EngineCounters {
+  std::size_t logons{};
+  std::size_t logouts{};
+  std::size_t app_messages_in{};
+  std::size_t app_messages_out{};
+  std::size_t admin_messages_in{};
+};
+
+/// Blocks until a predicate over fixture state holds, or the deadline passes.
+/// There is no sleep-and-hope anywhere in these fixtures: a missing event
+/// becomes a timeout, which is an ERROR, never a pass.
+class Waitable {
+public:
+  template <typename Pred>
+  [[nodiscard]] bool wait_for(Pred pred, std::chrono::milliseconds timeout) const {
+    std::unique_lock lock(mutex_);
+    return condition_.wait_for(lock, timeout, [&] { return pred(); });
+  }
+
+  /// Reads fixture state under the same lock the callbacks write it with.
+  template <typename Fn>
+  auto with_lock(Fn fn) const {
+    const std::lock_guard lock(mutex_);
+    return fn();
+  }
+
+protected:
+  mutable std::mutex mutex_;
+  mutable std::condition_variable condition_;
+};
+
+/// Asks the OS for a free loopback port and gives it straight back.
+///
+/// QuickFIX cannot be told to listen on port 0 -- see docs/M0-deviations.md
+/// C1 -- so the port has to be chosen before the acceptor is configured. The
+/// probe socket is closed immediately, which is exactly what leaves a window
+/// for somebody else to take the port. That window is real and is handled by
+/// retrying, not by pretending the reservation holds.
+[[nodiscard]] std::expected<std::uint16_t, std::string> reserve_ephemeral_port();
+
+/// Broker side: a QuickFIX acceptor over the authoritative BrokerLedger.
+///
+/// It accepts one order and executes it once, on command from the test. It
+/// never retransmits anything itself -- a replay in this experiment must come
+/// from the session engine's own store, or it proves nothing.
+class BrokerEngine : public FIX::Application, public Waitable {
+public:
+  BrokerEngine(std::string settings, model::FixtureOrder fixture = {});
+  ~BrokerEngine() override;
+
+  BrokerEngine(const BrokerEngine &) = delete;
+  BrokerEngine &operator=(const BrokerEngine &) = delete;
+
+  /// Starts the acceptor and returns the port the OS actually bound, read
+  /// back from the acceptor rather than assumed from the configuration.
+  [[nodiscard]] std::uint16_t start();
+  void stop();
+
+  /// Accepts the order received so far and sends its acknowledgement.
+  [[nodiscard]] std::expected<void, std::string> acknowledge();
+  /// Records one execution and sends its report.
+  [[nodiscard]] std::expected<void, std::string>
+  fill(std::string exec_id, model::Quantity last_qty, model::Price last_px);
+
+  [[nodiscard]] bool wait_logon(std::chrono::milliseconds timeout) const;
+  [[nodiscard]] bool wait_order(std::chrono::milliseconds timeout) const;
+
+  [[nodiscard]] model::BrokerSnapshot snapshot() const { return ledger_.snapshot(); }
+  [[nodiscard]] EngineCounters counters() const;
+  [[nodiscard]] std::vector<std::string> errors() const;
+  [[nodiscard]] std::optional<model::NewOrder> received_order() const;
+
+  // FIX::Application
+  void onCreate(const FIX::SessionID &) override;
+  void onLogon(const FIX::SessionID &) override;
+  void onLogout(const FIX::SessionID &) override;
+  void toAdmin(FIX::Message &, const FIX::SessionID &) override;
+  void toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) override;
+  void fromAdmin(const FIX::Message &, const FIX::SessionID &)
+      EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon)
+          override;
+  void fromApp(const FIX::Message &, const FIX::SessionID &)
+      EXCEPT(
+          FIX::FieldNotFound,
+          FIX::IncorrectDataFormat,
+          FIX::IncorrectTagValue,
+          FIX::UnsupportedMessageType) override;
+
+private:
+  struct Impl;
+  [[nodiscard]] std::expected<void, std::string> send(const model::ExecutionReport &report);
+
+  model::BrokerLedger ledger_;
+  std::unique_ptr<Impl> impl_;
+  EngineCounters counters_;
+  std::vector<std::string> errors_;
+  std::optional<FIX::SessionID> session_;
+  std::optional<model::NewOrder> order_;
+};
+
+/// A started broker and the port it is listening on.
+struct StartedBroker {
+  std::unique_ptr<BrokerEngine> engine;
+  std::uint16_t port{};
+};
+
+/// Starts a broker on an OS-selected loopback port, retrying a bounded number
+/// of times if the port is taken between the probe and the bind. Bounded:
+/// looping until it works would turn a misconfigured machine into a hang.
+[[nodiscard]] std::expected<StartedBroker, std::string> start_broker(
+    const std::filesystem::path &store,
+    const std::filesystem::path &log,
+    const std::filesystem::path &dictionary,
+    model::FixtureOrder fixture = {},
+    int attempts = 8);
+
+/// Client side: a QuickFIX initiator over the ClientLedger.
+///
+/// Reaching this fixture's ledger means the application recorded something.
+/// The engine having delivered a message does not; the oracle reads the
+/// ledger for exactly that reason.
+class ClientEngine : public FIX::Application, public Waitable {
+public:
+  ClientEngine(std::string settings, model::ClientMode mode);
+  ~ClientEngine() override;
+
+  ClientEngine(const ClientEngine &) = delete;
+  ClientEngine &operator=(const ClientEngine &) = delete;
+
+  void start();
+  void stop();
+
+  [[nodiscard]] std::expected<void, std::string> send_order(const model::NewOrder &order);
+
+  [[nodiscard]] bool wait_logon(std::chrono::milliseconds timeout) const;
+  /// Waits until the ledger has applied `count` executions. Application state,
+  /// not a wire event -- the difference is the point.
+  [[nodiscard]] bool wait_applied(std::size_t count, std::chrono::milliseconds timeout) const;
+  /// Waits until `count` trade reports have been delivered, applied or not.
+  [[nodiscard]] bool wait_reports(std::size_t count, std::chrono::milliseconds timeout) const;
+
+  [[nodiscard]] model::ClientSnapshot snapshot() const { return ledger_.snapshot(); }
+  [[nodiscard]] EngineCounters counters() const;
+  [[nodiscard]] std::vector<std::string> errors() const;
+  [[nodiscard]] std::vector<model::ApplyOutcome> outcomes() const;
+
+  // FIX::Application
+  void onCreate(const FIX::SessionID &) override;
+  void onLogon(const FIX::SessionID &) override;
+  void onLogout(const FIX::SessionID &) override;
+  void toAdmin(FIX::Message &, const FIX::SessionID &) override;
+  void toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) override;
+  void fromAdmin(const FIX::Message &, const FIX::SessionID &)
+      EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon)
+          override;
+  void fromApp(const FIX::Message &, const FIX::SessionID &)
+      EXCEPT(
+          FIX::FieldNotFound,
+          FIX::IncorrectDataFormat,
+          FIX::IncorrectTagValue,
+          FIX::UnsupportedMessageType) override;
+
+private:
+  struct Impl;
+
+  model::ClientLedger ledger_;
+  std::unique_ptr<Impl> impl_;
+  EngineCounters counters_;
+  std::vector<std::string> errors_;
+  std::vector<model::ApplyOutcome> outcomes_;
+  std::optional<FIX::SessionID> session_;
+};
+
+} // namespace faulthex::fixtures

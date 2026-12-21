@@ -15,7 +15,7 @@ Legend: **S** = simplification (removes planned work), **C** = correction
 
 | ID | Kind | Spec ref | Deviation | Status |
 |---|---|---|---|---|
-| C1 | S | §5.2 | No ephemeral-port retry loop for the broker acceptor | pending (M0.4) |
+| C1 | S | §5.2 | ~~No ephemeral-port retry loop for the broker acceptor~~ **withdrawn**: the retry loop the spec prescribed is required after all | **withdrawn (M0.4)** |
 | C2 | S | §3 | No C++17 adapter boundary; FaultHex is C++23 throughout | **done (M0.1)** |
 | C3 | C | §3 | `find_package(QuickFIX)` is impossible; pinned FetchContent only | **done (M0.1)** |
 | C4 | S | §3 | Standalone Asio 1.39.0 instead of Boost.Asio | **done (M0.1)** |
@@ -44,22 +44,61 @@ C14 and C15.
 
 ---
 
-## C1 — No ephemeral-port retry loop
+## C1 — Withdrawn: the ephemeral-port retry loop is needed after all
 
 §5.2 assumed QuickFIX has no reliable port-0 API and prescribed an
-OS-selected port with bounded retry on bind collision.
+OS-selected port with bounded retry on bind collision. **This deviation
+proposed skipping that, and it was wrong.** The spec's original prescription
+stands and is what M0.4 implements.
 
-Measured: `SocketAcceptPort=0` works. `SocketAcceptor::onInitialize()` records
-`m_sessionToPort[sessionID] = socket_hostport(acceptSocket)` — i.e. the result of
-`getsockname()` on the bound socket, not the configured value — and
-`SocketAcceptor::sessionToPort()` exposes it. Three consecutive runs reported
-ports 33227, 44705 and 44755.
+What was measured at M0.1 was true but did not establish what it was taken to
+establish. `SocketAcceptor::onInitialize()` does record
+`m_sessionToPort[sessionID] = socket_hostport(acceptSocket)` — the result of
+`getsockname()`, not the configured value — and `sessionToPort()` does expose
+it, so with `SocketAcceptPort=0` the real bound port can be read back. Three
+runs reported 33227, 44705 and 44755. All of that is still accurate.
 
-Consequence: startup becomes race-free rather than retry-based.
+It is not sufficient. Inbound connections are routed to a session by a
+*different* map, and that one is keyed on the **configured** port:
 
-1. Broker acceptor starts with `SocketAcceptPort=0`; read bound port **B**.
-2. Proxy binds `127.0.0.1:0`; read bound port **P**; upstream is `127.0.0.1:B`.
-3. Client settings are generated with `SocketConnectPort=P`.
+```cpp
+// SocketServer::add -- the port as configured, i.e. 0
+SocketInfo info(socket, port, noDelay, sendBufSize, rcvBufSize);
+m_socketToInfo[socket] = info;
+
+// SocketAcceptor::onConnect -- looks the session up by that same value
+uint16_t port = server.socketToPort(a);
+Sessions sessions = m_portToSessions[port];
+```
+
+while `onInitialize` registered the session under `m_portToSessions[<bound
+port>]`. With port 0 configured the two never meet. Measured end to end: the
+acceptor listens, the client connects, and every logon is refused with
+
+```
+Accepted connection from 127.0.0.1 on port 0
+Session not found for incoming message: 8=FIX.4.4|9=66|35=A|34=1|49=CLIENT|...
+```
+
+The client then reconnects once a second for as long as it is allowed to.
+
+The lesson is the specific one, not a general caution: reading a port back
+proved the socket was bound, and was taken to prove the session was
+reachable. Those are different claims, and only the second one mattered.
+
+Implemented instead, as §5.2 originally asked:
+
+1. Ask the OS for a loopback port, read it, close the probe socket.
+2. Configure the acceptor with that explicit port and start it.
+3. On failure, retry from step 1, bounded (8 attempts) — the probe is closed
+   before the acceptor binds, so the port genuinely can be taken in between.
+   The release of a probed port is not treated as a guarantee.
+4. Verify the acceptor's own `sessionToPort()` agrees with the port the client
+   will be told to use; a mismatch fails the start rather than becoming a
+   logon timeout with no explanation.
+5. Proxy binds `127.0.0.1:0` — Asio reports its bound port correctly and the
+   relay has no session registry — read port **P**; upstream is **B**.
+6. Client settings are generated with `SocketConnectPort=P`.
 
 Incidental finding, not a defect in practice: `SocketAcceptor.cpp:74` casts the
 configured port through `(short)`, making ephemeral-range ports negative. The

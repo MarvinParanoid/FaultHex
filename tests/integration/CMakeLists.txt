@@ -3,11 +3,21 @@
 # against a stalled reader, EOF and half-close only exist on a real socket.
 include(Catch)
 
-add_executable(faulthex_integration_tests test_proxy.cpp)
+add_executable(faulthex_integration_tests
+  test_proxy.cpp
+  test_baseline.cpp
+)
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# The experiments run against the stock FIX 4.4 dictionary the build stages.
+# Validation is never switched off to make a test pass.
+target_compile_definitions(faulthex_integration_tests PRIVATE
+  FAULTHEX_FIX44_DICTIONARY="${FAULTHEX_FIX44_XML}"
+)
 target_link_libraries(faulthex_integration_tests PRIVATE
   faulthex::wire
+  faulthex::fixtures
   faulthex::chaos
   faulthex::asio
   Catch2::Catch2WithMain

@@ -147,13 +147,15 @@ what happened is never reported as a pass, and never as a business failure.
 ## Repository layout
 
 ```
-cmake/      pinned dependency manifest, strict flags, test helpers
-docs/       ADRs and the record of deviations from the specification
-include/    public headers for FaultHex's own targets
-src/wire/   streaming FIX 4.4 frame decoder and the loopback TCP relay
-src/chaos/  the one-shot fault predicate
-src/        library code and the CLI
-tests/      unit tests, plus integration tests over real loopback TCP
+cmake/        pinned dependency manifest, strict flags, test helpers
+docs/         ADRs and the record of deviations from the specification
+include/      public headers for FaultHex's own targets
+src/wire/     streaming FIX 4.4 frame decoder and the loopback TCP relay
+src/chaos/    the one-shot fault predicate
+src/model/    broker and client ledgers -- pure domain, no FIX, no sockets
+src/fixtures/ the QuickFIX acceptor and initiator, and FIX44 <-> domain mapping
+src/          library code and the CLI
+tests/        unit tests, plus integration tests over real loopback TCP
 ```
 
 ## Documentation
