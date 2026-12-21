@@ -61,6 +61,41 @@ struct LedgerAgreement {
 [[nodiscard]] LedgerAgreement compare_ledgers(
     const model::BrokerSnapshot &broker, const model::ClientSnapshot &client);
 
+// ---------------------------------------------------------------------------
+// Recovery: the chain from the suppressed original to the applied replay
+// ---------------------------------------------------------------------------
+
+/// Each link is established against the one before it, by event id.
+///
+/// Event ids are allocated under the journal's lock, so they order
+/// observations exactly. That is weaker than ordering *events*, and the
+/// difference is respected here: a link is only asserted where the network
+/// already guarantees it. The client cannot ask for a gap on a connection
+/// that does not exist yet; the broker cannot answer a request it has not
+/// received. Those are facts about TCP and about FIX, not about scheduling,
+/// and they are the only orderings this function relies on.
+struct RecoveryEvidence {
+  /// The frame the fault took, and the connection it took it from. Zero when
+  /// no suppression was found, which is also when every link below is empty.
+  std::uint64_t lost_seq{};
+  std::uint64_t lost_connection{};
+
+  Finding suppressed_the_original;
+  Finding nothing_was_written;
+  Finding session_reconnected;
+  Finding resend_requested;
+  Finding native_replay_is_well_formed;
+  Finding replay_was_delivered;
+};
+
+[[nodiscard]] RecoveryEvidence evaluate_recovery(
+    const std::vector<Evidence::Record> &records, std::string_view exec_id,
+    std::uint64_t cum_qty);
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
 /// Every frame the relay decoded was written downstream, on a connection that
 /// stayed up. For the scenarios that expect nothing to go wrong.
 [[nodiscard]] Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records);

@@ -1,8 +1,18 @@
 // M0.8 -- the experiment's judgements, exercised without an experiment.
 //
-// `compare_ledgers` is a function of two snapshots, so the divergences it
-// has to notice can be written down directly -- including the ones no M0
-// scenario can produce, which is most of them.
+// `evaluate_recovery` asserts a chain of causes: the fault took a frame, that
+// connection died of it, the client came back on another one, asked for the
+// gap there, was answered, and the answer reached it. Every one of those
+// links can be broken on its own, and a run that breaks one still looks
+// almost exactly like a healthy one -- which is why it is tested here, on
+// sequences written down by hand, rather than only through a scenario that
+// can produce the healthy case and nothing else.
+//
+// Each test below starts from a sequence taken from a real recovery run and
+// changes one thing. The unchanged sequence is the positive control, and it
+// is asserted in every case, so a mutation that quietly breaks the builder
+// fails loudly instead of making every negative control pass for free.
+
 
 #include "experiment/checks.hpp"
 
@@ -15,6 +25,8 @@
 #include <vector>
 
 using faulthex::experiment::compare_ledgers;
+using faulthex::experiment::evaluate_recovery;
+using faulthex::experiment::Evidence;
 using faulthex::model::BrokerSnapshot;
 using faulthex::model::ClientSnapshot;
 using faulthex::model::OrdStatus;
@@ -22,6 +34,77 @@ using faulthex::model::OrdStatus;
 namespace {
 
 constexpr const char *kExecId = "TRADE-001";
+constexpr std::uint64_t kCumQty = 40;
+
+/// Writes the event stream a recovery run actually produces, so that a
+/// negative control differs from a real run in exactly one way.
+class Journal {
+public:
+  Evidence::Record &add(std::string type, nlohmann::json context) {
+    records_.push_back(
+        Evidence::Record{.id = next_++, .type = std::move(type), .context = std::move(context)});
+    return records_.back();
+  }
+
+  void open(std::uint64_t connection) { add("connection_open", {{"connection", connection}}); }
+
+  void close(std::uint64_t connection, std::string reason) {
+    add("connection_close", {{"connection", connection}, {"reason", std::move(reason)}});
+  }
+
+  /// An application frame, observed and then forwarded -- the healthy pair.
+  void frame(std::uint64_t connection, std::string direction, nlohmann::json frame) {
+    const nlohmann::json context{
+        {"connection", connection}, {"direction", direction}, {"frame", frame}};
+    add("frame_observed", context);
+    add("frame_forwarded", context);
+  }
+
+  [[nodiscard]] const std::vector<Evidence::Record> &records() const { return records_; }
+  [[nodiscard]] std::vector<Evidence::Record> &records() { return records_; }
+
+private:
+  std::vector<Evidence::Record> records_;
+  std::uint64_t next_{1};
+};
+
+nlohmann::json report(std::uint64_t seq, bool poss_dup) {
+  return {{"msg_type", "8"},
+          {"exec_id", kExecId},
+          {"exec_type", "F"},
+          {"cum_qty", kCumQty},
+          {"seq_num", seq},
+          {"poss_dup", poss_dup},
+          {"orig_sending_time", poss_dup ? "20261221-15:43:37.014" : ""}};
+}
+
+nlohmann::json resend_request(std::uint64_t begin, std::uint64_t end) {
+  return {{"msg_type", "2"}, {"seq_num", 2}, {"poss_dup", false},
+          {"begin_seq_no", begin}, {"end_seq_no", end}};
+}
+
+/// The sequence a passing recovery run produces, in the order it produces it.
+Journal healthy_recovery() {
+  Journal j;
+  j.open(1);
+  j.frame(1, "c2b", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.frame(1, "b2c", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.frame(1, "c2b", {{"msg_type", "D"}, {"seq_num", 2}, {"poss_dup", false}});
+  j.frame(1, "b2c", {{"msg_type", "8"}, {"exec_id", "ACK-001"}, {"exec_type", "0"},
+                     {"seq_num", 2}, {"poss_dup", false}});
+  // The fill is observed and then suppressed: no forwarded twin.
+  j.add("frame_observed",
+        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  j.add("fault_injected",
+        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  j.close(1, "fault_injected");
+  j.open(2);
+  j.frame(2, "c2b", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.frame(2, "b2c", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.frame(2, "c2b", resend_request(3, 0));
+  j.frame(2, "b2c", report(3, true));
+  return j;
+}
 
 /// Ledgers that agree about everything, after one partial fill of 40 on 100.
 BrokerSnapshot broker_after_fill() {
@@ -137,4 +220,214 @@ TEST_CASE("quantities that differ are still reported as quantities", "[checks][f
   CHECK_FALSE(found.client_claim.held);
   CHECK_FALSE(found.client_accounting.held);
   CHECK(found.order_identity.held);
+}
+
+// ---------------------------------------------------------------------------
+// FH-R06 -- the recovery chain
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a real recovery sequence satisfies every link", "[checks][fh-r06]") {
+  const auto found = evaluate_recovery(healthy_recovery().records(), kExecId, kCumQty);
+  CHECK(found.suppressed_the_original.held);
+  CHECK(found.nothing_was_written.held);
+  CHECK(found.session_reconnected.held);
+  CHECK(found.resend_requested.held);
+  CHECK(found.native_replay_is_well_formed.held);
+  CHECK(found.replay_was_delivered.held);
+  CHECK(found.lost_seq == 3);
+  CHECK(found.lost_connection == 1);
+}
+
+TEST_CASE("a chain with no suppression at its root establishes nothing", "[checks][fh-r06]") {
+  Journal j;
+  j.open(1);
+  j.close(1, "fault_injected");
+  j.open(2);
+  j.frame(2, "c2b", resend_request(3, 0));
+  j.frame(2, "b2c", report(3, true));
+  const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+  CHECK_FALSE(found.suppressed_the_original.held);
+  // Not "the rest passed because there was nothing to contradict them".
+  CHECK_FALSE(found.session_reconnected.held);
+  CHECK_FALSE(found.resend_requested.held);
+  CHECK_FALSE(found.native_replay_is_well_formed.held);
+  CHECK_FALSE(found.replay_was_delivered.held);
+}
+
+TEST_CASE("the suppressed frame must not also have been written", "[checks][fh-r06]") {
+  auto j = healthy_recovery();
+  j.add("frame_forwarded",
+        {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+  const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+  CHECK(found.suppressed_the_original.held);
+  CHECK_FALSE(found.nothing_was_written.held);
+}
+
+TEST_CASE("a reconnection unrelated to the fault does not count", "[checks][fh-r06]") {
+  SECTION("the connection died of something else") {
+    Journal j;
+    j.open(1);
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.close(1, "io_error");
+    j.open(2);
+    j.frame(2, "c2b", resend_request(3, 0));
+    j.frame(2, "b2c", report(3, true));
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK(found.suppressed_the_original.held);
+    CHECK_FALSE(found.session_reconnected.held);
+    CHECK_FALSE(found.resend_requested.held);
+  }
+
+  SECTION("the connection was already down before the fault fired") {
+    Journal j;
+    j.open(1);
+    j.close(1, "fault_injected");
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.open(2);
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK_FALSE(found.session_reconnected.held);
+  }
+
+  SECTION("nothing reopened after the close") {
+    Journal j;
+    j.open(2); // opened early, so an id-blind check would find two opens
+    j.open(1);
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.close(1, "fault_injected");
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK_FALSE(found.session_reconnected.held);
+  }
+}
+
+TEST_CASE("only a ResendRequest that could be about this gap counts", "[checks][fh-r06]") {
+  SECTION("one sent before the loss, on the connection that died") {
+    Journal j;
+    j.open(1);
+    j.frame(1, "c2b", resend_request(3, 0)); // asks for the right range, too early
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.close(1, "fault_injected");
+    j.open(2);
+    j.frame(2, "b2c", report(3, true));
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK(found.session_reconnected.held);
+    CHECK_FALSE(found.resend_requested.held);
+    CHECK_FALSE(found.native_replay_is_well_formed.held);
+  }
+
+  SECTION("a range that stops short of the gap") {
+    auto j = healthy_recovery();
+    for (auto &record : j.records()) {
+      if (record.context.contains("frame") && record.context["frame"].value("msg_type", "") == "2") {
+        record.context["frame"]["end_seq_no"] = 2;
+      }
+    }
+    CHECK_FALSE(evaluate_recovery(j.records(), kExecId, kCumQty).resend_requested.held);
+  }
+
+  SECTION("a request carrying neither tag is not an open-ended one") {
+    auto j = healthy_recovery();
+    for (auto &record : j.records()) {
+      if (record.context.contains("frame") && record.context["frame"].value("msg_type", "") == "2") {
+        record.context["frame"].erase("begin_seq_no");
+        record.context["frame"].erase("end_seq_no");
+      }
+    }
+    CHECK_FALSE(evaluate_recovery(j.records(), kExecId, kCumQty).resend_requested.held);
+  }
+
+  SECTION("an irrelevant request before the covering one does not hide it") {
+    Journal j;
+    j.open(1);
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.close(1, "fault_injected");
+    j.open(2);
+    j.frame(2, "c2b", resend_request(1, 1)); // covers nothing of the gap
+    j.frame(2, "c2b", resend_request(3, 0)); // this one does
+    j.frame(2, "b2c", report(3, true));
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK(found.resend_requested.held);
+    CHECK(found.native_replay_is_well_formed.held);
+  }
+}
+
+TEST_CASE("the replay must be an answer to the request, not merely present",
+          "[checks][fh-r06]") {
+  SECTION("it arrived before the request was sent") {
+    Journal j;
+    j.open(1);
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.close(1, "fault_injected");
+    j.open(2);
+    j.frame(2, "b2c", report(3, true));      // the answer
+    j.frame(2, "c2b", resend_request(3, 0)); // and only then the question
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK(found.resend_requested.held);
+    CHECK_FALSE(found.native_replay_is_well_formed.held);
+    CHECK_FALSE(found.replay_was_delivered.held);
+  }
+
+  SECTION("it carried no PossDupFlag, so it is a new message, not a replay") {
+    auto j = healthy_recovery();
+    for (auto &record : j.records()) {
+      if (record.context.contains("frame") && record.context["frame"].value("seq_num", 0U) == 3U
+          && record.context["connection"] == 2) {
+        record.context["frame"]["poss_dup"] = false;
+      }
+    }
+    CHECK_FALSE(evaluate_recovery(j.records(), kExecId, kCumQty).native_replay_is_well_formed.held);
+  }
+
+  SECTION("it carried no OrigSendingTime") {
+    auto j = healthy_recovery();
+    for (auto &record : j.records()) {
+      if (record.context.contains("frame") && record.context["frame"].value("poss_dup", false)) {
+        record.context["frame"]["orig_sending_time"] = "";
+      }
+    }
+    CHECK_FALSE(evaluate_recovery(j.records(), kExecId, kCumQty).native_replay_is_well_formed.held);
+  }
+
+  SECTION("it carried a different sequence number") {
+    auto j = healthy_recovery();
+    for (auto &record : j.records()) {
+      if (record.context.contains("frame") && record.context["frame"].value("poss_dup", false)) {
+        record.context["frame"]["seq_num"] = 9;
+      }
+    }
+    CHECK_FALSE(evaluate_recovery(j.records(), kExecId, kCumQty).native_replay_is_well_formed.held);
+  }
+
+  SECTION("it was decoded by the relay but never written to the client") {
+    Journal j;
+    j.open(1);
+    j.add("frame_observed",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.add("fault_injected",
+          {{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}});
+    j.close(1, "fault_injected");
+    j.open(2);
+    j.frame(2, "c2b", resend_request(3, 0));
+    j.add("frame_observed", {{"connection", 2}, {"direction", "b2c"}, {"frame", report(3, true)}});
+    const auto found = evaluate_recovery(j.records(), kExecId, kCumQty);
+    CHECK(found.native_replay_is_well_formed.held);
+    CHECK_FALSE(found.replay_was_delivered.held); // observed is not forwarded
+  }
 }

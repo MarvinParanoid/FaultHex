@@ -492,97 +492,50 @@ void build_recovery_checks(
     Checklist &checks, const Records &records, const model::BrokerSnapshot &broker,
     const model::ClientSnapshot &client, const std::vector<fixtures::ResentMessage> &resent,
     const fixtures::EngineCounters &broker_counters) {
-  // 1. The original existed and was suppressed, in that order.
-  const auto injected = frames(records, "fault_injected", "b2c", "8");
+  auto chain = evaluate_recovery(records, kExecId, static_cast<std::uint64_t>(kLastQty));
   checks.evidence(
       "fault.suppressed_the_original", "the relay suppressed exactly one original execution report",
-      injected.size() == 1 && !injected.empty() && text(frame_of(*injected.front()), "exec_id") == kExecId
-          && !flag(frame_of(*injected.front()), "poss_dup"),
-      std::format("fault_injected events: {}", injected.size()), ids(injected));
-
-  const std::uint64_t lost_seq =
-      injected.empty() ? 0 : number(frame_of(*injected.front()), "seq_num");
-  const std::uint64_t lost_connection =
-      injected.empty() ? 0 : number(injected.front()->context, "connection");
-
-  // 2. Suppressed, not merely decided against: nothing of it was written.
-  const auto written_on_first = frames(records, "frame_forwarded", "b2c");
-  const bool never_written = std::ranges::none_of(written_on_first, [&](const auto *record) {
-    return number(record->context, "connection") == lost_connection
-        && number(frame_of(*record), "seq_num") == lost_seq && !flag(frame_of(*record), "poss_dup");
-  });
-  const auto partial = count_type(records, "frame_write_failed");
+      std::move(chain.suppressed_the_original));
   checks.evidence(
       "fault.nothing_was_written",
       "not one byte of the suppressed report was written to the client's socket",
-      never_written && partial == 0,
-      std::format(
-          "connection={} seq={} forwarded_b2c={} partial_writes={}", lost_connection, lost_seq,
-          written_on_first.size(), partial));
-
-  // 3. A real disconnect and a real reconnect.
-  const auto opens = ids_of_type(records, "connection_open");
-  const auto closes = count_type(records, "connection_close");
+      std::move(chain.nothing_was_written));
   checks.evidence(
-      "session.reconnected", "the connection was torn down and the client reconnected",
-      opens.size() >= 2 && closes >= 1,
-      std::format("connections opened={} closed={}", opens.size(), closes), opens);
-
-  // 4. The gap was detected by the client's engine, not by the harness.
-  const auto requests = frames(records, "frame_observed", "c2b", "2");
-  std::string range_observed = "no ResendRequest";
-  const bool covers_the_gap = !requests.empty() && [&] {
-    const auto &first = frame_of(*requests.front());
-    // Both tags have to be there. `number` reads an absent field as 0, and a
-    // ResendRequest carrying neither would then read as "from the beginning,
-    // open ended" -- a check that passes without having seen a range at all.
-    const auto begin = integer_at(first, "begin_seq_no");
-    const auto end = integer_at(first, "end_seq_no");
-    range_observed = std::format(
-        "BeginSeqNo={} EndSeqNo={}", begin ? std::to_string(*begin) : "absent",
-        end ? std::to_string(*end) : "absent");
-    if (!begin || !end) {
-      return false;
-    }
-    // EndSeqNo 0 is FIX's open-ended range, which does cover the gap.
-    return *begin <= lost_seq && (*end == 0 || *end >= lost_seq);
-  }();
+      "session.reconnected",
+      "the connection carrying the suppressed report was torn down by the fault, and the client "
+      "came back on another one",
+      std::move(chain.session_reconnected));
   checks.evidence(
       "recovery.resend_requested",
-      "the client's FIX engine asked for a range covering the gap; nothing in the fixture "
-      "sends admin messages",
-      covers_the_gap, std::format("ResendRequest frames: {}, {}", requests.size(), range_observed),
-      ids(requests));
+      "after the loss, on the new connection, the client's own engine asked for a range covering "
+      "the gap; nothing in the fixture sends admin messages",
+      std::move(chain.resend_requested));
+  checks.evidence(
+      "recovery.replay_is_well_formed",
+      "the answer to that request carried the original sequence number, PossDupFlag and "
+      "OrigSendingTime",
+      std::move(chain.native_replay_is_well_formed));
+  checks.evidence(
+      "recovery.replay_was_delivered",
+      "the retransmission was written to the client's socket, not merely decoded by the relay",
+      std::move(chain.replay_was_delivered));
 
-  // 5. The broker's engine replayed it from its own store.
+  // The one link the journal cannot carry: that the replay came out of
+  // QuickFIX's own store rather than from anything the fixture sent. It is
+  // read from the broker engine's counters, so it stays here.
   const auto replayed = std::ranges::find_if(resent, [](const fixtures::ResentMessage &message) {
     return message.exec_id == std::optional<std::string>{kExecId};
   });
   checks.evidence(
       "recovery.native_replay",
       "the replay came from QuickFIX's own store, not from anything the fixture sent",
-      replayed != resent.end() && replayed->seq_num == lost_seq
+      replayed != resent.end() && chain.lost_seq != 0 && replayed->seq_num == chain.lost_seq
           && broker_counters.app_messages_out > broker_counters.app_messages_requested,
       std::format(
-          "requested={} sent={} resent={}", broker_counters.app_messages_requested,
-          broker_counters.app_messages_out, broker_counters.app_messages_resent));
-
-  // 6. And it looked like a retransmission on the wire.
-  const auto replays = executions(records, "frame_observed", kExecId);
-  const auto replay = std::ranges::find_if(replays, [](const auto *record) {
-    return flag(frame_of(*record), "poss_dup");
-  });
-  const bool well_formed = replay != replays.end() && [&] {
-    const auto &f = frame_of(**replay);
-    return number(f, "seq_num") == lost_seq && !text(f, "orig_sending_time").empty()
-        && text(f, "exec_type") == "F" && number(f, "cum_qty") == kLastQty
-        && number((*replay)->context, "connection") != lost_connection;
-  }();
-  checks.evidence(
-      "recovery.replay_is_well_formed",
-      "the replayed frame carried the original sequence number, PossDupFlag and OrigSendingTime",
-      well_formed, std::format("ExecutionReport({}) frames observed b2c: {}", kExecId, replays.size()),
-      ids(replays));
+          "requested={} sent={} resent={} replayed_seq={} lost_seq={}",
+          broker_counters.app_messages_requested, broker_counters.app_messages_out,
+          broker_counters.app_messages_resent,
+          replayed != resent.end() ? std::to_string(replayed->seq_num) : "none", chain.lost_seq));
 
   checks.evidence(
       "application.report_received",
