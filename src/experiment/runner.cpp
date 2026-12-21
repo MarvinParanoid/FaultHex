@@ -114,24 +114,6 @@ private:
   std::vector<Check> checks_;
 };
 
-/// Missing evidence outranks a violated invariant, always.
-///
-/// A run that could not establish what happened has not proved a violation,
-/// however suggestive its numbers are. Reporting it as FAIL would be the
-/// false positive this project exists to avoid.
-Status classify(const std::vector<Check> &checks) noexcept {
-  const bool evidence_missing = std::ranges::any_of(checks, [](const Check &c) {
-    return c.kind == CheckKind::evidence && !c.satisfied;
-  });
-  if (evidence_missing) {
-    return Status::error;
-  }
-  const bool violated = std::ranges::any_of(checks, [](const Check &c) {
-    return c.kind == CheckKind::invariant && !c.satisfied;
-  });
-  return violated ? Status::fail : Status::pass;
-}
-
 // ---------------------------------------------------------------------------
 // Topology
 // ---------------------------------------------------------------------------

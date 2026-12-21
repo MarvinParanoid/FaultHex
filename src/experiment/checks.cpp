@@ -37,6 +37,19 @@ std::vector<const Evidence::Record *> closes_of(
 
 } // namespace
 
+Status classify(const std::vector<Check> &checks) noexcept {
+  const bool evidence_missing = std::ranges::any_of(checks, [](const Check &c) {
+    return c.kind == CheckKind::evidence && !c.satisfied;
+  });
+  if (evidence_missing) {
+    return Status::error;
+  }
+  const bool violated = std::ranges::any_of(checks, [](const Check &c) {
+    return c.kind == CheckKind::invariant && !c.satisfied;
+  });
+  return violated ? Status::fail : Status::pass;
+}
+
 // ---------------------------------------------------------------------------
 // Ledgers
 // ---------------------------------------------------------------------------

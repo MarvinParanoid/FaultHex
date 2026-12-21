@@ -760,3 +760,37 @@ TEST_CASE("the client refuses a closing fill on the same terms", "[model][client
   after.received_trade_report_count = before.received_trade_report_count;
   CHECK(after == before);
 }
+
+TEST_CASE("an acknowledgement that arrives late does not un-fill the order",
+          "[model][client][fh-r01]") {
+  // Found by the property tests, not by hand: the repeated-acknowledgement
+  // fix covered reports the ledger had already accepted, and this one has
+  // never been seen before. It is new as an identity and stale as a
+  // description -- OrdStatus New, CumQty 0, about an order that has since
+  // been partially filled.
+  ClientLedger client;
+  client.record_sent_order(fixture_order());
+
+  BrokerLedger broker;
+  const auto ack = broker.accept(fixture_order());
+  REQUIRE(ack.has_value());
+  const auto trade = broker.record_trade("TRADE-001", 40, Price::from_scaled(1000));
+  REQUIRE(trade.has_value());
+
+  REQUIRE(client.apply(*trade) == ApplyOutcome::trade_applied);
+  REQUIRE(client.snapshot().order_status == OrdStatus::PartiallyFilled);
+
+  // Accepted -- the identity is new and the broker's order id is worth
+  // learning -- but the position it describes is out of date.
+  REQUIRE(client.apply(*ack) == ApplyOutcome::order_acknowledged);
+  const auto state = client.snapshot();
+  CHECK(state.order_status == OrdStatus::PartiallyFilled);
+  CHECK(state.last_reported_cum_qty == 40);
+  CHECK(state.executed_qty == 40);
+  CHECK(state.leaves_qty == 60);
+  CHECK(state.order_id == "BROKER-001");
+
+  // And it is a duplicate from here on, as any accepted report is.
+  CHECK(client.apply(*ack) == ApplyOutcome::duplicate_ignored);
+  CHECK(client.snapshot() == state);
+}

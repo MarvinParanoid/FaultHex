@@ -293,8 +293,17 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
     // claims -- all of which are first-hand and none of which are derived.
     seen_.emplace(report.exec_id, report);
     state_.order_id = report.order_id;
-    state_.last_reported_cum_qty = report.cum_qty;
-    state_.order_status = report.ord_status;
+    if (state_.executed_qty == 0) {
+      // An acknowledgement describes the order at the moment it was
+      // accepted, so it cannot un-fill one. A first acknowledgement that
+      // arrives after an execution has already been applied is new as an
+      // identity and stale as a description: taking its OrdStatus New and
+      // CumQty 0 would roll a partially filled order back, which is the
+      // repeated-acknowledgement defect wearing a different hat. The
+      // identity is still spent, and the broker's order id is still learned.
+      state_.last_reported_cum_qty = report.cum_qty;
+      state_.order_status = report.ord_status;
+    }
     return ApplyOutcome::order_acknowledged;
   }
 

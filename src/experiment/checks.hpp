@@ -10,6 +10,7 @@
 
 #include "evidence.hpp"
 
+#include "faulthex/experiment/scenario.hpp"
 #include "faulthex/model/ledger.hpp"
 
 #include <cstdint>
@@ -18,6 +19,16 @@
 #include <vector>
 
 namespace faulthex::experiment {
+
+/// Missing evidence outranks a violated invariant, always.
+///
+/// A run that could not establish what happened has not proved a violation,
+/// however suggestive its numbers are. Reporting it as FAIL would be the
+/// false positive this project exists to avoid -- and the ordering has to
+/// hold for every checklist, not just the ones the three M0 scenarios can
+/// produce, which is why it is a function of a vector of checks and nothing
+/// else.
+[[nodiscard]] Status classify(const std::vector<Check> &checks) noexcept;
 
 /// One judgement: whether it held, what was seen, and which events say so.
 struct Finding {

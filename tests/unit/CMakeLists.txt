@@ -8,6 +8,7 @@ add_executable(faulthex_unit_tests
   test_journal.cpp
   test_oracle.cpp
   test_checks.cpp
+  test_properties.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)
 
