@@ -32,7 +32,9 @@ namespace faulthex::trace {
 /// something the artifact does not actually say.
 ///
 /// Called on whatever thread recorded the event -- for relay events, the
-/// proxy's io thread. Implementations must not block and must not throw.
+/// proxy's io thread. Implementations must not block. A throw is caught by
+/// JournalObserver and latched as a journal failure, so it ends the
+/// experiment with an ERROR rather than reaching the relay.
 class JournalListener {
 public:
   JournalListener() = default;
@@ -52,27 +54,32 @@ public:
 /// The listener seam matters for test discipline: an experiment that decides
 /// its verdict from the journalled events cannot pass on evidence that never
 /// reached the artifact.
+///
+/// Nothing here throws. The relay would survive it -- a throwing observer is
+/// a diagnosable close (deviation C20) -- but a close is a transport event,
+/// and an allocation failure while building an event is not. It is recorded
+/// as what it is: a journal failure, which the experiment must then report.
 class JournalObserver final : public wire::ProxyObserver {
 public:
   explicit JournalObserver(Journal &journal, JournalListener *listener = nullptr) noexcept;
 
-  void on_connection_open(wire::ConnectionId connection) override;
-  void on_frame_observed(wire::ConnectionId, wire::Direction, const wire::Frame &) override;
+  void on_connection_open(wire::ConnectionId connection) noexcept override;
+  void on_frame_observed(wire::ConnectionId, wire::Direction, const wire::Frame &) noexcept override;
   void on_fault_decision(wire::ConnectionId, wire::Direction, const wire::FrameMeta &,
-                         wire::Decision) override;
+                         wire::Decision) noexcept override;
   void on_fault_injected(wire::ConnectionId, wire::Direction, const wire::FrameMeta &,
-                         std::string_view bytes) override;
+                         std::string_view bytes) noexcept override;
   void on_frame_enqueued(wire::ConnectionId, wire::Direction, const wire::FrameMeta &,
-                         std::size_t bytes) override;
+                         std::size_t bytes) noexcept override;
   void on_frame_forwarded(wire::ConnectionId, wire::Direction, const wire::FrameMeta &,
-                          std::size_t bytes) override;
+                          std::size_t bytes) noexcept override;
   void on_frame_write_failed(wire::ConnectionId, wire::Direction, const wire::FrameMeta &,
                              std::size_t written, std::size_t expected,
-                             std::string_view reason) override;
+                             std::string_view reason) noexcept override;
   void on_frame_abandoned(wire::ConnectionId, wire::Direction, const wire::FrameMeta &,
-                          std::size_t bytes) override;
-  void on_connection_close(wire::ConnectionId, wire::CloseReason, std::string_view detail) override;
-  void on_error(wire::ConnectionId, std::string_view detail) override;
+                          std::size_t bytes) noexcept override;
+  void on_connection_close(wire::ConnectionId, wire::CloseReason, std::string_view detail) noexcept override;
+  void on_error(wire::ConnectionId, std::string_view detail) noexcept override;
 
 private:
   /// Records one event and passes its id to the listener. The listener sees
