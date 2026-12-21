@@ -185,7 +185,7 @@ reason, and when the replay the relay decoded was never written to anyone.
   [ok] evidence  fault.suppressed_the_original            fault_injected events for TRADE-001: 1
   [ok] evidence  fault.nothing_was_written                connection=1 seq=3 forwarded_b2c=4 partial_writes=0
   [ok] evidence  session.reconnected                      connection 1 closed: fault_injected; reconnected as 2
-  [ok] evidence  recovery.resend_requested                ResendRequests: 1 (conn 2 [3,0]); gap at seq 3 on connection 2
+  [ok] evidence  recovery.resend_requested                ResendRequests: 1 (conn 2 [3,0]); gap at seq 3, connections opened after the loss: 2
   [ok] evidence  recovery.replay_is_well_formed           ExecutionReport(TRADE-001) frames observed b2c: 2; retransmission after the request on connection 2: seq 3
   [ok] evidence  recovery.replay_was_delivered            ExecutionReport(TRADE-001) frames forwarded b2c: 1; the retransmission was written downstream
   [ok] evidence  recovery.native_replay                   requested=2 sent=3 resent=1 replayed_seq=3 lost_seq=3
@@ -194,12 +194,17 @@ reason, and when the replay the relay decoded was never written to anyone.
 
 The fault took frame 3 on connection 1; connection 1 closed *after that*, and
 the close says `fault_injected`; a *different* connection opened after that
-close; the `ResendRequest` covering sequence 3 was seen on *that* connection,
-*after* it opened; the retransmission arrived on it *after* the request; and
-it was written downstream, not merely decoded. Only orderings the network
-already guarantees are asserted — a client cannot ask for a gap on a
-connection that does not exist yet, and a broker cannot answer a request it
-has not received.
+close; the `ResendRequest` covering sequence 3 was seen on a connection that
+opened after the loss, *after* it opened; the retransmission arrived on that
+same connection *after* the request; and it was written downstream, not
+merely decoded.
+
+Only orderings the network already guarantees are asserted — a client cannot
+ask for a gap on a connection that does not exist yet, and a broker cannot
+answer a request it has not received. *Which* connection carries the recovery
+is not one of them: an initiator may open a connection and drop it before
+sending anything, so the connection that matters is found from where the
+`ResendRequest` arrived rather than assumed to be the first reopen.
 
 ### duplicate — a business duplicate, which is a different thing
 
