@@ -30,6 +30,14 @@ public:
     nlohmann::json context;
   };
 
+  /// Backstop on how many events are held in memory.
+  ///
+  /// Looser than the journal's own byte budget, which latches first for any
+  /// plausible run, so this is what stops a flood the journal would have
+  /// accepted from growing the heap without limit. Reaching it is latched as
+  /// a journal failure: truncated evidence must not produce a verdict.
+  static constexpr std::size_t kMaxRecords = 50'000;
+
   explicit Evidence(trace::Journal &journal) noexcept : journal_(journal) {}
 
   /// Records an experiment-level event -- something the runner knows that the
@@ -52,6 +60,12 @@ public:
     return records_;
   }
 
+  /// True once the bound was reached and events stopped being kept.
+  [[nodiscard]] bool truncated() const noexcept {
+    const std::lock_guard lock(mutex_);
+    return truncated_;
+  }
+
 private:
   void store(std::uint64_t id, std::string_view type, const nlohmann::json &context);
 
@@ -59,6 +73,7 @@ private:
   mutable std::mutex mutex_;
   mutable std::condition_variable condition_;
   std::vector<Record> records_;
+  bool truncated_{false};
 };
 
 /// Reading helpers over recorded events. They never throw on a missing or

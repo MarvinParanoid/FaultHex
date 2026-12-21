@@ -722,6 +722,11 @@ std::string summarise(Status status, const std::vector<Check> &checks, Scenario 
     const auto violated = std::ranges::find_if(checks, [](const Check &c) {
       return c.kind == CheckKind::invariant && !c.satisfied;
     });
+    if (violated == checks.end()) {
+      // classify() cannot produce FAIL without one, but a summary that
+      // crashed while explaining a failure would be the worst of both.
+      return std::format("{}: a business invariant was violated", to_string(scenario));
+    }
     return std::format(
         "{}: invariant {} does not hold -- expected that {}; observed {}", to_string(scenario),
         violated->id, violated->statement, violated->observed);
@@ -835,6 +840,10 @@ Outcome run(const Options &options) noexcept try {
   }
 
   check_nothing_was_rejected(checks, during);
+  checks.evidence(
+      "evidence.complete", "the run's events were kept whole, not truncated by a memory bound",
+      !topology.evidence().truncated(),
+      std::format("{} events kept", records.size()));
   checks.evidence(
       "engines.reported_no_errors", "neither FIX engine rejected or failed to parse anything",
       broker_errors.empty() && client_errors.empty(),
