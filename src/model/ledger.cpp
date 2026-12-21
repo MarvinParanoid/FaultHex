@@ -1,0 +1,280 @@
+#include "faulthex/model/ledger.hpp"
+
+#include <algorithm>
+#include <format>
+#include <limits>
+#include <utility>
+
+namespace faulthex::model {
+namespace {
+
+std::unexpected<LedgerError> fail(LedgerErrorKind kind, std::string detail) {
+  return std::unexpected(LedgerError{.kind = kind, .detail = std::move(detail)});
+}
+
+/// Addition that refuses to wrap. Quantities come off the wire, and an
+/// overflowed total would be a plausible-looking number with no basis.
+std::expected<Quantity, LedgerError> checked_add(Quantity a, Quantity b) {
+  Quantity sum = 0;
+  if (__builtin_add_overflow(a, b, &sum)) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds, std::format("{} + {} overflows", a, b));
+  }
+  return sum;
+}
+
+/// Two reports describe the same execution only if every business field
+/// agrees. Session-level differences -- PossDupFlag above all -- are expected
+/// on a retransmission and are excluded deliberately: a replayed report must
+/// compare equal to the original it replays, or recovery would look like a
+/// conflict.
+bool same_execution(const ExecutionReport &a, const ExecutionReport &b) noexcept {
+  return a.order_id == b.order_id && a.cl_ord_id == b.cl_ord_id && a.exec_id == b.exec_id
+      && a.exec_type == b.exec_type && a.ord_status == b.ord_status && a.order_qty == b.order_qty
+      && a.last_qty == b.last_qty && a.last_px == b.last_px && a.cum_qty == b.cum_qty
+      && a.leaves_qty == b.leaves_qty && a.avg_px == b.avg_px && a.symbol == b.symbol
+      && a.side == b.side;
+}
+
+} // namespace
+
+std::string_view to_string(ClientMode mode) noexcept {
+  switch (mode) {
+  case ClientMode::Healthy: return "healthy";
+  case ClientMode::Buggy:   return "buggy";
+  }
+  return "unknown";
+}
+
+std::string_view to_string(ApplyOutcome outcome) noexcept {
+  switch (outcome) {
+  case ApplyOutcome::order_acknowledged: return "order_acknowledged";
+  case ApplyOutcome::trade_applied:      return "trade_applied";
+  case ApplyOutcome::duplicate_ignored:  return "duplicate_ignored";
+  }
+  return "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// BrokerLedger
+// ---------------------------------------------------------------------------
+
+BrokerLedger::BrokerLedger(FixtureOrder fixture)
+    : fixture_(std::move(fixture)) {}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder &order) {
+  const std::lock_guard lock(mutex_);
+  if (state_.order_accepted) {
+    return fail(
+        LedgerErrorKind::duplicate_order,
+        std::format("already holding {}", state_.cl_ord_id));
+  }
+  // The fixture models one order. Anything else is refused loudly rather than
+  // half-handled, so a test that drifts off the fixture fails instead of
+  // quietly measuring something else.
+  if (order.cl_ord_id != fixture_.cl_ord_id || order.symbol != fixture_.symbol
+      || order.side != fixture_.side || order.order_qty != fixture_.order_qty
+      || order.price != fixture_.price) {
+    return fail(
+        LedgerErrorKind::unsupported_order,
+        std::format(
+            "expected {} {} {} qty {} @ {}, got {} {} {} qty {} @ {}",
+            fixture_.cl_ord_id, fixture_.symbol, to_string(fixture_.side), fixture_.order_qty,
+            fixture_.price.to_string(), order.cl_ord_id, order.symbol, to_string(order.side),
+            order.order_qty, order.price.to_string()));
+  }
+
+  state_.order_accepted = true;
+  state_.cl_ord_id = fixture_.cl_ord_id;
+  state_.order_id = fixture_.order_id;
+  state_.symbol = fixture_.symbol;
+  state_.original_qty = fixture_.order_qty;
+  state_.executed_qty = 0;
+  state_.leaves_qty = fixture_.order_qty;
+  state_.order_status = OrdStatus::New;
+  state_.last_reported_cum_qty = 0;
+
+  return ExecutionReport{
+      .order_id = fixture_.order_id,
+      .cl_ord_id = fixture_.cl_ord_id,
+      .exec_id = "ACK-001",
+      .exec_type = ExecType::New,
+      .ord_status = OrdStatus::New,
+      .order_qty = fixture_.order_qty,
+      .last_qty = std::nullopt,
+      .last_px = std::nullopt,
+      .cum_qty = 0,
+      .leaves_qty = fixture_.order_qty,
+      .avg_px = Price{},
+      .symbol = fixture_.symbol,
+      .side = fixture_.side,
+      .poss_dup = false,
+  };
+}
+
+std::expected<ExecutionReport, LedgerError>
+BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px) {
+  const std::lock_guard lock(mutex_);
+  if (!state_.order_accepted) {
+    return fail(LedgerErrorKind::unknown_order, "no order has been accepted");
+  }
+  if (last_qty <= 0) {
+    return fail(
+        LedgerErrorKind::quantity_out_of_bounds, std::format("last_qty {} is not positive", last_qty));
+  }
+  if (std::ranges::find(state_.unique_exec_ids, exec_id) != state_.unique_exec_ids.end()) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already recorded", exec_id));
+  }
+
+  const auto executed = checked_add(state_.executed_qty, last_qty);
+  if (!executed) {
+    return std::unexpected(executed.error());
+  }
+  if (*executed > state_.original_qty) {
+    return fail(
+        LedgerErrorKind::quantity_out_of_bounds,
+        std::format("executing {} would exceed the ordered {}", *executed, state_.original_qty));
+  }
+
+  state_.executed_qty = *executed;
+  state_.leaves_qty = state_.original_qty - *executed;
+  state_.applied_execution_count += 1;
+  state_.unique_exec_ids.push_back(exec_id);
+  state_.order_status = OrdStatus::PartiallyFilled;
+  state_.last_reported_cum_qty = *executed;
+
+  return ExecutionReport{
+      .order_id = state_.order_id,
+      .cl_ord_id = state_.cl_ord_id,
+      .exec_id = std::move(exec_id),
+      .exec_type = ExecType::Trade,
+      .ord_status = OrdStatus::PartiallyFilled,
+      .order_qty = state_.original_qty,
+      .last_qty = last_qty,
+      .last_px = last_px,
+      .cum_qty = state_.executed_qty,
+      .leaves_qty = state_.leaves_qty,
+      .avg_px = last_px,
+      .symbol = state_.symbol,
+      .side = Side::Buy,
+      .poss_dup = false,
+  };
+}
+
+BrokerSnapshot BrokerLedger::snapshot() const {
+  const std::lock_guard lock(mutex_);
+  return state_; // owned copy, by design
+}
+
+// ---------------------------------------------------------------------------
+// ClientLedger
+// ---------------------------------------------------------------------------
+
+ClientLedger::ClientLedger(ClientMode mode)
+    : mode_(mode) {}
+
+void ClientLedger::record_sent_order(const NewOrder &order) {
+  const std::lock_guard lock(mutex_);
+  state_.order_sent = true;
+  state_.cl_ord_id = order.cl_ord_id;
+  state_.symbol = order.symbol;
+  state_.original_qty = order.order_qty;
+  state_.leaves_qty = order.order_qty;
+  state_.order_status = OrdStatus::PendingNew;
+}
+
+std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionReport &report) {
+  const std::lock_guard lock(mutex_);
+  if (!state_.order_sent) {
+    return fail(
+        LedgerErrorKind::unknown_order,
+        std::format("report {} arrived before any order was sent", report.exec_id));
+  }
+  if (report.cl_ord_id != state_.cl_ord_id) {
+    return fail(
+        LedgerErrorKind::unknown_order,
+        std::format("report {} is for {}, we sent {}", report.exec_id, report.cl_ord_id,
+                    state_.cl_ord_id));
+  }
+
+  const auto known = seen_.find(report.exec_id);
+  if (known != seen_.end() && !same_execution(known->second, report)) {
+    // Same execution identity, different business content. That is not a
+    // retransmission; something on the far side disagrees with itself, and
+    // skipping it as a duplicate would hide exactly that.
+    return fail(
+        LedgerErrorKind::conflicting_execution,
+        std::format("{} was already seen with different content", report.exec_id));
+  }
+  const bool already_seen = known != seen_.end();
+
+  if (report.exec_type == ExecType::Trade) {
+    if (!report.last_qty) {
+      return fail(
+          LedgerErrorKind::unsupported_report,
+          std::format("trade {} carries no LastQty", report.exec_id));
+    }
+    if (*report.last_qty <= 0) {
+      return fail(
+          LedgerErrorKind::quantity_out_of_bounds,
+          std::format("trade {} LastQty {} is not positive", report.exec_id, *report.last_qty));
+    }
+    // Counts deliveries, not applications, and so counts duplicates too.
+    state_.received_trade_report_count += 1;
+  }
+
+  if (!already_seen) {
+    seen_.emplace(report.exec_id, report);
+  }
+
+  state_.order_id = report.order_id;
+  // Recorded for cross-checking what the counterparty claims; never used to
+  // assign our own total.
+  state_.last_reported_cum_qty = report.cum_qty;
+
+  if (report.exec_type == ExecType::New) {
+    state_.order_status = report.ord_status;
+    // A repeated acknowledgement moves no quantity either way. The injected
+    // defect is specifically about executions, so both modes agree here.
+    return already_seen ? ApplyOutcome::duplicate_ignored : ApplyOutcome::order_acknowledged;
+  }
+
+  if (already_seen && mode_ == ClientMode::Healthy) {
+    return ApplyOutcome::duplicate_ignored;
+  }
+  // Buggy mode falls through and applies a known execution a second time.
+
+  const auto executed = checked_add(state_.executed_qty, *report.last_qty);
+  if (!executed) {
+    return std::unexpected(executed.error());
+  }
+  if (*executed > state_.original_qty) {
+    // More has been executed than was ever ordered. Recording it would make
+    // leaves_qty negative and the snapshot nonsense; the counterparty is
+    // wrong and the client says so.
+    return fail(
+        LedgerErrorKind::quantity_out_of_bounds,
+        std::format(
+            "applying {} would take the executed total to {}, over the ordered {}",
+            *report.last_qty, *executed, state_.original_qty));
+  }
+  const auto leaves = checked_add(state_.original_qty, -*executed);
+  if (!leaves) {
+    return std::unexpected(leaves.error());
+  }
+
+  state_.executed_qty = *executed;
+  state_.leaves_qty = *leaves;
+  state_.applied_execution_count += 1;
+  if (!already_seen) {
+    state_.unique_exec_ids.push_back(report.exec_id);
+  }
+  state_.order_status = report.ord_status;
+  return ApplyOutcome::trade_applied;
+}
+
+ClientSnapshot ClientLedger::snapshot() const {
+  const std::lock_guard lock(mutex_);
+  return state_; // owned copy, by design
+}
+
+} // namespace faulthex::model

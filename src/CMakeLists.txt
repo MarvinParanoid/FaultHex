@@ -6,6 +6,7 @@ target_include_directories(faulthex_public_headers INTERFACE "${PROJECT_SOURCE_D
 
 add_subdirectory(wire)
 add_subdirectory(chaos)
+add_subdirectory(model)
 
 # Build provenance. QuickFIX publishes no version macro, so the pinned commit
 # recorded by the dependency manifest is the authoritative identifier.
