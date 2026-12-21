@@ -136,6 +136,15 @@ BrokerEngine::fill(std::string exec_id, model::Quantity last_qty, model::Price l
   return send(*trade);
 }
 
+std::expected<void, std::string> BrokerEngine::repeat(const std::string &exec_id) {
+  const auto report = ledger_.reissue(exec_id);
+  if (!report) {
+    return std::unexpected(
+        std::format("{}: {}", to_string(report.error().kind), report.error().detail));
+  }
+  return send(*report);
+}
+
 std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport &report) {
   const auto session = with_lock([&] { return session_; });
   if (!session) {

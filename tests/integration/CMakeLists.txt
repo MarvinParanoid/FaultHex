@@ -7,6 +7,7 @@ add_executable(faulthex_integration_tests
   test_proxy.cpp
   test_baseline.cpp
   test_recovery.cpp
+  test_duplicate.cpp
 )
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

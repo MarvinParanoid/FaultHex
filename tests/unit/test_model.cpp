@@ -149,6 +149,52 @@ TEST_CASE("the broker records an execution exactly once", "[model][broker]") {
   CHECK(fx.broker.snapshot().executed_qty == 40);
 }
 
+TEST_CASE("reissuing a report repeats the message, not the execution", "[model][broker]") {
+  Paired fx;
+  const auto trade = fx.fill();
+
+  const auto repeat = fx.broker.reissue("TRADE-001");
+  REQUIRE(repeat.has_value());
+
+  // The second message says exactly what the first said, including its
+  // execution identity, and claims no session provenance: PossDupFlag stays
+  // clear, because this is the broker speaking again, not the session
+  // replaying. A client cannot dismiss it on session grounds.
+  CHECK(repeat->exec_id == trade.exec_id);
+  CHECK(repeat->exec_type == trade.exec_type);
+  CHECK(repeat->last_qty == trade.last_qty);
+  CHECK(repeat->cum_qty == trade.cum_qty);
+  CHECK(repeat->leaves_qty == trade.leaves_qty);
+  CHECK(repeat->ord_status == trade.ord_status);
+  CHECK_FALSE(repeat->poss_dup);
+
+  // And the broker's own books do not move. One execution happened; it has
+  // now been described twice.
+  const auto state = fx.broker.snapshot();
+  CHECK(state.executed_qty == 40);
+  CHECK(state.leaves_qty == 60);
+  CHECK(state.applied_execution_count == 1);
+  CHECK(state.unique_exec_ids == std::vector<std::string>{"TRADE-001"});
+
+  // Reissuing it a dozen more times still moves nothing.
+  for (int i = 0; i < 12; ++i) {
+    CHECK(fx.broker.reissue("TRADE-001").has_value());
+  }
+  CHECK(fx.broker.snapshot().applied_execution_count == 1);
+  CHECK(fx.broker.snapshot().executed_qty == 40);
+
+  // The acknowledgement is reissuable on the same terms.
+  const auto ack_again = fx.broker.reissue("ACK-001");
+  REQUIRE(ack_again.has_value());
+  CHECK(ack_again->exec_type == ExecType::New);
+
+  // Negative control: a report the broker never issued cannot be repeated.
+  // Inventing one would be the broker fabricating an execution.
+  const auto unknown = fx.broker.reissue("TRADE-002");
+  REQUIRE_FALSE(unknown.has_value());
+  CHECK(unknown.error().kind == LedgerErrorKind::no_execution);
+}
+
 TEST_CASE("the broker refuses quantities it cannot honour", "[model][broker]") {
   Paired fx;
   CHECK(fx.broker.record_trade("T", 0, Price::from_scaled(1000)).error().kind

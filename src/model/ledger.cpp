@@ -93,7 +93,7 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
   state_.order_status = OrdStatus::New;
   state_.last_reported_cum_qty = 0;
 
-  return ExecutionReport{
+  const ExecutionReport acknowledgement{
       .order_id = fixture_.order_id,
       .cl_ord_id = fixture_.cl_ord_id,
       .exec_id = "ACK-001",
@@ -109,6 +109,8 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
       .side = fixture_.side,
       .poss_dup = false,
   };
+  issued_.emplace(acknowledgement.exec_id, acknowledgement);
+  return acknowledgement;
 }
 
 std::expected<ExecutionReport, LedgerError>
@@ -142,10 +144,10 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
   state_.order_status = OrdStatus::PartiallyFilled;
   state_.last_reported_cum_qty = *executed;
 
-  return ExecutionReport{
+  const ExecutionReport trade{
       .order_id = state_.order_id,
       .cl_ord_id = state_.cl_ord_id,
-      .exec_id = std::move(exec_id),
+      .exec_id = exec_id,
       .exec_type = ExecType::Trade,
       .ord_status = OrdStatus::PartiallyFilled,
       .order_qty = state_.original_qty,
@@ -158,6 +160,23 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
       .side = Side::Buy,
       .poss_dup = false,
   };
+  issued_.emplace(std::move(exec_id), trade);
+  return trade;
+}
+
+std::expected<ExecutionReport, LedgerError>
+BrokerLedger::reissue(const std::string &exec_id) const {
+  const std::lock_guard lock(mutex_);
+  const auto known = issued_.find(exec_id);
+  if (known == issued_.end()) {
+    return fail(
+        LedgerErrorKind::no_execution,
+        std::format("{} was never issued, so there is nothing to repeat", exec_id));
+  }
+  // Byte for byte what was sent the first time. Rebuilding it from current
+  // state could quietly produce a different message and turn a duplicate-
+  // detection test into a conflict-detection test.
+  return known->second;
 }
 
 BrokerSnapshot BrokerLedger::snapshot() const {

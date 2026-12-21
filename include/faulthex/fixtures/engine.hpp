@@ -117,6 +117,18 @@ public:
   [[nodiscard]] std::expected<void, std::string>
   fill(std::string exec_id, model::Quantity last_qty, model::Price last_px);
 
+  /// Sends an already-issued report again as a new application message.
+  ///
+  /// This is the business duplicate of scenarios C and D: a fresh MsgSeqNum,
+  /// no PossDupFlag, the same execution identity. Nothing in the session layer
+  /// has grounds to filter it, so whether the execution is counted once or
+  /// twice is decided entirely by the client application -- which is the only
+  /// place worth measuring it. It is not a session retransmission and must
+  /// never be confused with one.
+  ///
+  /// The broker's own ledger is untouched: one execution, described twice.
+  [[nodiscard]] std::expected<void, std::string> repeat(const std::string &exec_id);
+
   [[nodiscard]] bool wait_logon(std::chrono::milliseconds timeout) const;
   [[nodiscard]] bool wait_order(std::chrono::milliseconds timeout) const;
 

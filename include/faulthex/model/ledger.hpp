@@ -88,12 +88,30 @@ public:
   [[nodiscard]] std::expected<ExecutionReport, LedgerError>
   record_trade(std::string exec_id, Quantity last_qty, Price last_px);
 
+  /// Hands back a report the broker has already issued, so it can be sent a
+  /// second time as a fresh application message.
+  ///
+  /// This is a *business* duplicate, not a session retransmission: the report
+  /// carries the same execution identity and no PossDupFlag, and it travels
+  /// under a new MsgSeqNum. The client's FIX engine therefore has no session
+  /// reason to filter it, and whether the execution is counted once or twice
+  /// is decided by the application alone -- which is the only place the
+  /// experiment can honestly measure it.
+  ///
+  /// Reissuing changes nothing here. The broker's own count of what was
+  /// executed is unmoved by how many times it described it.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError>
+  reissue(const std::string &exec_id) const;
+
   [[nodiscard]] BrokerSnapshot snapshot() const;
 
 private:
   mutable std::mutex mutex_;
   FixtureOrder fixture_;
   BrokerSnapshot state_;
+  /// Every report this broker has issued, by execution identity, so a
+  /// reissue repeats what was actually said rather than rebuilding it.
+  std::map<std::string, ExecutionReport> issued_;
 };
 
 /// Whether the client fixture deduplicates executions.
