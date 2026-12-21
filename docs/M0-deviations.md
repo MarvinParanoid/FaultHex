@@ -491,3 +491,137 @@ build rather than being waved through.
 Known consequence, stated rather than discovered later: the workflow has
 never executed, because publication is not yet authorised. Its first run will
 be its first test.
+
+
+## C24 — What the M0.7 control review found and did not fix
+
+The independent review of M0.7 produced more findings than the milestone
+fixed. Everything that could produce a wrong verdict, a terminate, or a
+record that disagrees with what happened was fixed, each in its own commit
+with a regression test. The rest is written down here rather than quietly
+carried, because a known limitation and an unknown one are different things.
+
+**Not fixed, with reasons.**
+
+*`Proxy::stop()` ends in an unbounded join.* The posted-handler
+acknowledgement is bounded to five seconds and the failure is reported, but
+the join below it has no deadline: an io thread that is genuinely wedged
+would hang `stop()` for ever. The comment claiming the bounded wait guards
+against a dead io thread overstated what the code does, and has been
+corrected. Fixing it properly means what the journal's `finish()` needed --
+shared ownership of the implementation so an abandoned thread cannot
+outlive it -- which is a larger change than a control review warrants for a
+state no in-tree path reaches. Every observer that ships is `noexcept` and
+non-blocking; the header already forbids a blocking callback. A third-party
+observer that blocks anyway would hang the process.
+
+*A re-entrant `stop()` from inside an observer leaves frames unaccounted.*
+`handle_frame` re-checks `closed_` only when a callback threw. An observer
+that calls `Proxy::stop()` -- documented as unsupported, detected and
+reported -- closes the pair inline and then returns normally, so the frames
+decoded from the rest of that read are reported as enqueued and end in
+nothing: not forwarded, not failed, not abandoned. That is the accounting
+hole `on_frame_abandoned` exists to close. It is reachable only through the
+usage the header already refuses.
+
+*A transient accept error stops the listener permanently.* `EMFILE`,
+`ENFILE` or `ECONNABORTED` on `accept` reports the error and does not
+re-arm, so the proxy stays bound and deaf. The experiment then fails by
+timeout, which is an ERROR and never a pass, but the diagnosis in hand is
+not the diagnosis reported. Re-arming without a backoff would spin.
+
+*`stats()` can report pending bytes for a closed connection.* The in-flight
+write's aborted completion decrements the counter without republishing, so
+the last published figure for that direction claims bytes are still queued.
+The next connection republishes zeros, so it persists only if no further
+connection arrives. Telemetry, not evidence: no check reads it.
+
+*`on_frame_write_failed` can arrive after `on_connection_close`.*
+`discard_and_close` deliberately leaves the in-flight write alone so its
+completion reports what really went out, and `finish_close` emits the close
+before that completion is dequeued. The event is never lost -- `stop()`
+joins only after the loop returns -- but a consumer that treated
+`connection_close` as the last event for a connection would miss it.
+Nothing in `trace` or `experiment` does.
+
+*`Proxy::stop()`'s timeout path reports through the observer from the
+calling thread,* breaking the "every callback runs on the io thread" rule
+exactly when the io thread is already unresponsive. The alternative is not
+reporting the misuse at all.
+
+*`Evidence::wait_until` holds its mutex while the predicate scans every
+record.* Each notification re-runs a predicate that is linear in the number
+of records, so the cost is quadratic in the length of a run and the relay's
+io thread waits on that mutex to store its next event. At sixty events it
+is unmeasurable; at the fifty-thousand-record bound it would not be. It is
+the shape of bug the journal was fixed for in M0.6, one layer up.
+
+*`record()` consumes an event id even when the event never reaches the
+file.* Reachable only once the journal has already latched a failure, so
+the run is already an ERROR; it makes a failed run's artifacts internally
+inconsistent rather than merely incomplete.
+
+*A `--out` naming an existing empty regular file exits 2, not 64.* The
+emptiness test is true for a zero-byte file, so it is refused later, by the
+run directory, as an error rather than earlier as a usage mistake.
+
+**Related, and fixed:** `--timeout` bounds the scenario, not the process.
+QuickFIX's initiator waits up to ten seconds for a logout during teardown,
+so a run with `--timeout 5` can legitimately take about fifteen seconds of
+wall clock. The help text said "the whole run" and now says what it means.
+
+
+## C25 — QuickFIX's acceptor shutdown is not thread-safe, and can crash a run
+
+ThreadSanitizer reports 119 data races in the integration binary. Every one
+of them has both conflicting accesses inside QuickFIX/C++ v1.16.0; none
+involves FaultHex code on either side. The unit binary, which starts no FIX
+session, runs clean: 75 cases, 20589 assertions, zero warnings.
+
+The reports cluster into four upstream defects:
+
+| Count | Site | What |
+|---|---|---|
+| 47 | `Mutex.h:57` | `FIX::Mutex::lock()` reads `m_count` and `m_threadID` *before* taking the pthread mutex, to detect recursive acquisition. Both are plain members, read and written with no synchronisation. |
+| 26+24 | `SessionState.h`, `FieldTypes.h` | `lastSentTime`/`lastReceivedTime` assigned on one thread while `withinHeartBeat` reads them on another. |
+| 13 | `SocketAcceptor.cpp:114-117` | `m_pServer->close(); delete m_pServer; m_pServer = 0;` on the acceptor thread, racing `SocketAcceptor::onStop()`'s `if (m_pServer) m_pServer->close();` on the stopping thread. |
+| 9 | `SessionState.h:57,60` | `enabled(bool)` and `receivedLogon(bool)` write plain bools another thread reads. |
+
+The third one is not theoretical. One whole-binary GCC run segfaulted during
+teardown; the core's backtrace is
+
+```
+std::_Rb_tree_increment
+std::_Rb_tree_iterator<std::pair<const int, FIX::SocketInfo>>::operator++
+FIX::Acceptor::stop(bool)
+faulthex::fixtures::BrokerEngine::stop()
+faulthex::test::Experiment::~Experiment()
+```
+
+— the stopping thread iterating a `std::map` the acceptor thread has already
+destroyed. A use-after-free, exactly where TSan pointed.
+
+**Observed frequency**: once in six whole-binary runs under heavy load (a
+parallel sanitiser build saturating all cores); not once in sixty consecutive
+`faulthex demo baseline` runs, and not once under CTest, where each case gets
+its own process and the run ends immediately after.
+
+**Not fixable from here.** `Acceptor::stop()` sets `m_stop` and then calls
+`onStop()`; the acceptor thread sees `m_stop`, runs its exit path and deletes
+the server while `onStop()` is dereferencing it. No argument FaultHex can pass
+-- including `force` -- changes that sequence. Fixing it means patching the
+dependency, and dependency pins are not changed without agreement.
+
+**Consequences, stated plainly.**
+
+- TSan cannot serve as a gate for the integration binary. A real race in
+  FaultHex code would be findable, but it would have to be picked out of 119
+  upstream reports. Suppressing them would be a suppression of someone else's
+  bug, which is not the same as a clean run, so none is written.
+- A run can die at teardown with a signal rather than an exit code. That is an
+  unhelpful failure, but not a wrong answer: the crash happens in
+  `shut_down()`, before `summary.json` is written, so there is no artifact to
+  mislead anyone and no exit code claiming a verdict. A crashed run looks
+  crashed.
+- Anything built on this engine inherits the defect. It belongs in any
+  pre-pilot assessment, and upstream should be told.

@@ -1,45 +1,368 @@
 # FaultHex
 
-Protocol-aware chaos engineering laboratory for FIX integrations and electronic
-trading systems.
+**A chaos engineering laboratory for FIX integrations.** FaultHex breaks a FIX
+session on purpose, in a precisely specified way, and then asks whether the
+application on the other side got the right answer — with the evidence to
+support whatever it concludes.
 
-> **Status: M0.6 of an M0 engineering spike.** This is not a product, not a
-> release, and not a general-purpose tool for third-party counterparties. What
-> is implemented today is the build foundation, the streaming FIX 4.4 frame
-> decoder, the loopback TCP relay, the one-shot fault, the two QuickFIX
-> fixtures, the run journal, and the three demo experiments behind
-> `faulthex demo`. Everything is synthetic and loopback-bound; there is no
-> external SUT mode and no scenario language.
+> **Status: M0 engineering spike.** Not a product, not a release, not a tool
+> for pointing at someone else's system. Everything here is synthetic and
+> loopback-bound. See [Limitations](#limitations) before you form expectations.
 
-## Security and environment constraints
+## Why
 
-**Do not run FaultHex outside a trusted or isolated environment.**
+An order management system that is correct on a healthy network is not the
+same thing as an OMS that is correct. The interesting failures in electronic
+trading live in the gap between the FIX session layer and the application
+above it:
 
-M0 is designed around loopback traffic, but loopback-only operation is *not
-enforceable* at this layer. QuickFIX/C++ binds its acceptor socket with
-`INADDR_ANY` and exposes no setting to restrict the bind address, so while every
-connection FaultHex itself initiates targets `127.0.0.1`, the broker acceptor's
-listening socket is reachable from any interface for the duration of a run.
-FaultHex's own proxy listener does bind `127.0.0.1` explicitly.
+- A message is lost in flight. The session engine recovers it by its own
+  resend mechanism. Does the application end up with the right position, or
+  does it double-count the recovered fill?
+- The counterparty reports the same economic execution twice, as two distinct
+  application messages with different sequence numbers. The session layer
+  cannot filter that — it is not a retransmission, it is a second message. Does
+  the application deduplicate on execution identity, or does it book the trade
+  twice?
 
-No claim of full network isolation is made. Resolving this is a prerequisite for
-any corporate pilot. See `docs/M0-deviations.md` (C8).
+Testing that requires making the failure happen, not waiting for it, and it
+requires being able to tell apart "the message never arrived" from "the message
+arrived and the application mishandled it". That distinction is the whole
+design.
 
-All fixtures and demonstrations use synthetic data only. No production systems,
-no real accounts, no credentials.
+FaultHex is a laboratory for those questions: a real TCP relay between two real
+FIX engines, a fault that fires exactly once on a frame you describe, and a
+journal that records what happened at each stage so a verdict can be audited
+rather than believed.
 
-## Requirements
+## Architecture
 
-- Linux x86_64 (developed on Arch Linux)
-- GCC >= 16 or Clang >= 23 with C++23 support
-- CMake >= 3.25 (verified on 4.5.2) and Ninja
-- Network access at **configure time only** to fetch pinned dependencies.
-  Nothing is downloaded while tests run.
+```
+  ┌────────────────┐        ┌───────────────────────┐        ┌────────────────┐
+  │ client engine  │        │        relay          │        │ broker engine  │
+  │   (QuickFIX    │◄──TCP──┤  frame decoder        ├──TCP──►│   (QuickFIX    │
+  │   initiator)   │        │  one-shot fault       │        │   acceptor)    │
+  │                │        │  byte-for-byte relay  │        │                │
+  │  client ledger │        └───────────┬───────────┘        │ broker ledger  │
+  └────────────────┘                    │                    └────────────────┘
+                                        │ every stage
+                                        ▼
+                                  ┌───────────┐
+                                  │  journal  │──► events.jsonl, wire.*.fix,
+                                  └───────────┘    manifest.json, summary.json
+```
 
-No system packages are required beyond the toolchain. Every dependency is
-fetched by CMake at a pinned revision.
+Five pieces, deliberately separated:
 
-## Dependencies
+**`wire`** — a streaming FIX 4.4 frame decoder and a bidirectional loopback TCP
+relay. The decoder is length-driven: it reads `BodyLength(9)` and takes exactly
+that many bytes, never scanning for `10=`, so a field whose value contains the
+checksum pattern cannot split a frame. The relay forwards bytes it has decoded
+*unchanged* — it never re-serialises — and bounds how much it will hold for a
+peer that has stopped reading.
+
+**`chaos`** — the fault. One predicate, matched against the decoded frame's
+fields (direction, MsgType, ExecType, ExecID, CumQty, and whether PossDupFlag
+is set), firing a bounded number of times. The fault outlives a connection, so
+"suppress one transmission and let the engine recover" is expressible at all.
+
+**`fixtures`** — two real QuickFIX engines with real FileStores, and the FIX
+4.4 ⇄ domain mapping. No shortcuts: the client reaches the broker only through
+two TCP connections and the relay between them.
+
+**`model`** — the broker's and the client's ledgers, as pure domain code with
+no FIX and no sockets. They are independent: the client's position is built
+from `LastQty(32)` as executions arrive, never by copying the `CumQty(14)` the
+broker reported. A client that copied `CumQty` would arrive at the right total
+by accident, and the experiment would prove the opposite of what it claims.
+
+**`trace` and `experiment`** — the journal, and the runner that composes
+everything into a scenario and decides what the result means.
+
+## Quick start
+
+Requirements: Linux x86_64, GCC ≥ 14 or Clang ≥ 18 with C++23, CMake ≥ 3.25,
+Ninja. Network access at **configure time only**, to fetch pinned dependencies;
+nothing is downloaded while tests run.
+
+```bash
+cmake --preset gcc
+cmake --build --preset gcc
+ctest --preset gcc
+
+./build/gcc/src/faulthex demo baseline --out runs/baseline
+```
+
+The first configure of a build directory downloads about 22 MB and takes
+roughly 40 seconds.
+
+## The three experiments
+
+```bash
+faulthex demo <scenario> --out DIR [--client healthy|buggy] [--timeout SECONDS]
+```
+
+| Scenario | What happens | Expected |
+|---|---|---|
+| `baseline` | an order is acknowledged and filled once; nothing is injected | PASS |
+| `recovery` | the fill is suppressed on the wire; QuickFIX's own resend recovers it | PASS |
+| `duplicate` | the same execution is reported twice, as two application messages | PASS |
+| `duplicate --client buggy` | the same, against a client that omits business deduplication | **FAIL** |
+
+### baseline
+
+The control. An order crosses, is acknowledged, is filled once, and both
+ledgers agree. Nothing is injected — and it runs through the identical relay
+and the identical fault engine, merely disarmed, so a later result cannot be
+explained by a path that was never exercised.
+
+```console
+$ faulthex demo baseline --out runs/baseline ; echo "exit=$?"
+faulthex 0.0.1 | scenario baseline | client healthy | timeout 60s
+  [ok] evidence  experiment.completed                     completed
+  [ok] evidence  wire.order_delivered                     NewOrderSingle frames forwarded c2b: 1
+  [ok] evidence  wire.execution_delivered                 ExecutionReport(TRADE-001) frames forwarded b2c: 1
+  [ok] evidence  application.report_received              trade reports delivered: 1
+  [ok] evidence  transport.intact                         observed=5 forwarded=5 abandoned=0 write_failed=0 injected=0 closed=0 errors=0
+  [ok] invariant broker.executes_once                     executions=1 executed_qty=40 exec_ids=1
+  [ok] invariant client.counts_execution_once             applied=1 executed_qty=40 leaves_qty=60 received_reports=1 unique_exec_ids=1
+  [ok] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=40 leaves=60
+  [ok] evidence  protocol.nothing_was_rejected            rejections observed: 0
+  [ok] evidence  evidence.complete                        37 events kept
+  [ok] evidence  engines.reported_no_errors               broker errors=0 client errors=0
+  [ok] evidence  journal.complete                         37 events recorded
+
+PASS: baseline: every invariant held
+artifacts: runs/baseline
+exit=0
+```
+
+### recovery — a native FIX resend
+
+The relay suppresses one `ExecutionReport` on its way to the client and closes
+the connection. Nothing in FaultHex writes a `ResendRequest`, replays a report,
+resets a sequence number or touches a FileStore. The client's engine reconnects,
+notices the gap, asks for it, and the broker's engine replays the report from
+its own store with `PossDupFlag(43)=Y` and `OrigSendingTime(122)` set. The
+client applies it once.
+
+What the relay actually saw, with `SOH` shown as `|`:
+
+```
+c2b  35=A|34=1|…                      logon
+c2b  35=D|34=2|11=CLIENT-ORDER-001|…  the order
+b2c  35=8|34=2|17=ACK-001|150=0|…     acknowledged
+b2c  35=8|34=3|17=TRADE-001|150=F|14=40|32=40|31=10.00|151=60     SUPPRESSED
+     ── connection closed: fault_injected ──
+c2b  35=A|34=4|…                      reconnect
+c2b  35=2|7=3|16=0|…                  ResendRequest, sent by the client's engine
+b2c  35=8|34=3|43=Y|122=…|17=TRADE-001|150=F|14=40|32=40|…        the replay
+```
+
+The verdict rests on each link separately — the fault fired, not one byte of
+the original was written, the session really reconnected, the engine asked for
+the range covering the gap, the replay carried `PossDupFlag`, the client
+applied it exactly once — because "the two ledgers agree" on its own is worth
+nothing. Ledgers also agree when the fault never fired.
+
+### duplicate — a business duplicate, which is a different thing
+
+The broker sends the *same execution* a second time: same `ExecID`, same
+`LastQty`, same price, but a fresh `MsgSeqNum` and no `PossDupFlag`.
+
+```
+b2c  35=8|34=3|17=TRADE-001|150=F|39=1|14=40|32=40|31=10.00|151=60
+b2c  35=8|34=4|17=TRADE-001|150=F|39=1|14=40|32=40|31=10.00|151=60
+```
+
+This is not a retransmission and the session layer must not treat it as one:
+
+| | session retransmission | business duplicate |
+|---|---|---|
+| `MsgSeqNum(34)` | the original's | a new one |
+| `PossDupFlag(43)` | `Y` | absent |
+| `OrigSendingTime(122)` | present | absent |
+| produced by | the FIX engine, from its store | the application |
+| may be filtered by the engine | yes | **no** |
+
+So the second message reaches the client's application callback, and whether
+the execution is counted once is a question about the application, not about
+the session. That is what makes it the interesting test.
+
+### healthy versus buggy
+
+The two clients differ in exactly one thing: whether the application checks
+`ExecID` before applying an execution. Nothing else — not the transport, not
+the engine, not the ledger arithmetic.
+
+```console
+$ faulthex demo duplicate --out runs/healthy ; echo "exit=$?"
+  [ok] invariant client.counts_execution_once   applied=1 executed_qty=40 leaves_qty=60 received_reports=2 unique_exec_ids=1
+PASS: duplicate: every invariant held
+exit=0
+
+$ faulthex demo duplicate --client buggy --out runs/buggy ; echo "exit=$?"
+  [XX] invariant client.counts_execution_once   applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
+FAIL: duplicate: invariant client.counts_execution_once does not hold -- expected
+that the client application counted the execution exactly once; observed
+applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
+exit=1
+```
+
+`received_reports=2` in both: the duplicate reached the application either way.
+`unique_exec_ids=1`: there was only ever one economic execution. The healthy
+client ends at 40 and the buggy one at 80, on identical input.
+
+`--client buggy` is the negative control, and it is accepted only for
+`duplicate` — offering it elsewhere would be a switch that silently changes
+nothing. Every evidence check is green in the failing run: the FAIL is a proven
+invariant violation, not a timeout or a disconnection wearing its clothes.
+
+## Reading a result
+
+Three claims, in three renderings of one verdict — the terminal line, the
+`status` field in `summary.json`, and the process exit code. They cannot
+disagree; a failure to write the artifact changes the verdict rather than being
+noted beside it.
+
+| Code | Verdict | Meaning |
+|---|---|---|
+| 0 | PASS | every required piece of evidence was collected, and every invariant holds |
+| 1 | FAIL | every required piece of evidence was collected, and a business invariant is violated |
+| 2 | ERROR | the run could not establish what happened: I/O, a timeout, missing evidence |
+| 64 | USAGE | the command line or configuration is wrong |
+
+The distinction between 1 and 2 is load-bearing, and it is why checks carry a
+kind:
+
+- An **evidence** check asserts something the experiment must have observed for
+  its verdict to mean anything — the order crossed the wire, the fault fired,
+  the journal was written. A failed evidence check is an **ERROR**. The run did
+  not happen as described, so neither pass nor fail can be claimed about it.
+- An **invariant** check asserts a business property — the broker executed once,
+  the client counted it once, the two ledgers agree. A failed invariant is a
+  **FAIL**: the run did happen as described, and the application got the answer
+  wrong.
+
+A run that could not establish what happened is never reported as a pass, and
+never as a business failure either. Missing evidence never becomes a verdict.
+
+## The evidence model
+
+Every run writes, into `--out`:
+
+```
+events.jsonl   every evidence event, in id order, with connection ids
+wire.c2b.fix   raw bytes, client → broker, byte for byte as they crossed
+wire.b2c.fix   raw bytes, broker → client
+manifest.json  what was run, against which pinned dependencies
+summary.json   the verdict, and every check behind it with the events it cites
+quickfix/      both engines' own FileStore and FileLog
+```
+
+The journal keeps the stages of a frame's life apart, because conflating any
+two of them produces a confident claim nobody checked:
+
+| Event | What it means, and what it does not |
+|---|---|
+| `frame_observed` | the relay decoded a complete frame. Not that it will be delivered. |
+| `fault_decision` | the predicate was evaluated. Not that anything was suppressed. |
+| `fault_injected` | the frame was dropped and not one byte was written downstream. |
+| `frame_enqueued` | queued for writing. Not written. |
+| `frame_forwarded` | the local write completed. **Not** that the peer application received anything. |
+| `frame_write_failed` | with how many of how many bytes actually went out. A partial write is neither delivery nor suppression. |
+| `frame_abandoned` | queued, then discarded on close. |
+| `connection_close` | with the reason it ended — the first reason, not the last thing to happen. |
+
+Application-level facts — a report reaching the client's callback, an execution
+being applied to a ledger — are separate events again. A completed socket write
+is not evidence that an application received anything; only the ledger is.
+
+Every `frame_observed` event carries the offset and length of that frame in its
+raw stream file, so any claim can be checked against the original bytes:
+
+```bash
+python3 - <<'PY'
+import json
+e = [json.loads(l) for l in open("runs/buggy/events.jsonl")]
+raw = {"c2b": open("runs/buggy/wire.c2b.fix","rb").read(),
+       "b2c": open("runs/buggy/wire.b2c.fix","rb").read()}
+for ev in e:
+    if ev["type"] == "frame_observed":
+        w = ev["context"]["wire"]
+        print(ev["event_id"], raw[w["stream"]][w["offset"]:w["offset"]+w["length"]])
+PY
+```
+
+Each check in `summary.json` cites the event ids behind it. A claim with no
+citation is a claim nobody can check.
+
+## Limitations
+
+This is an engineering spike. The following are known and deliberate, not
+oversights:
+
+**Run it only in a trusted, isolated environment.** M0 is designed around
+loopback traffic, but loopback-only operation is *not enforceable* at this
+layer: QuickFIX/C++ binds its acceptor with `INADDR_ANY` and offers no setting
+to restrict the bind address, so the broker acceptor's listening socket is
+reachable from any interface for the duration of a run. FaultHex's own relay
+listener does bind `127.0.0.1` explicitly. **No claim of network isolation is
+made.** Resolving this is a prerequisite for any pilot. (`docs/M0-deviations.md`, C8.)
+
+- **No external system under test.** Both FIX engines are FaultHex's own
+  fixtures. You cannot point this at another party's gateway, and nothing here
+  constitutes a finding about any third-party trading platform.
+- **Not production software.** No stability guarantee, no supported upgrade
+  path, no security review.
+- **Linux only.** There is no Windows support and none is in progress.
+- **One session, one connection, three scenarios.** No scenario language, no
+  TLS, no multi-session topology, no GUI.
+- **FIX 4.4 only**, against the stock dictionary, with validation always on.
+- **Synthetic data throughout.** No production systems, no real accounts, no
+  credentials.
+- **A run can crash at teardown.** QuickFIX/C++ v1.16.0's acceptor shutdown has
+  a use-after-free: the acceptor thread deletes the server while the stopping
+  thread is still using it. Observed once in six whole-binary test runs under
+  heavy load, never in sixty consecutive CLI runs. It happens before any
+  artifact is written, so a crashed run looks crashed rather than producing a
+  misleading verdict — but it is there. (`docs/M0-deviations.md`, C25.)
+
+`docs/M0-deviations.md` is the full record: every departure from the
+specification this was built against, and every review finding that was
+accepted rather than fixed, with the reason.
+
+## Building and testing in detail
+
+Presets: `gcc`, `gcc-debug`, `clang`, `clang-asan-ubsan`.
+
+```bash
+cmake --preset clang-asan-ubsan
+cmake --build --preset clang-asan-ubsan
+ctest --preset clang-asan-ubsan
+```
+
+### Running each test binary whole
+
+`ctest` runs every case in its own process, which hides anything that leaks
+between cases — shared state, a thread left running, a gauge read before the io
+thread has ordered it. One genuinely flaky relay test failed 22 runs out of 25
+this way while passing under CTest every time. So a second gate runs each binary
+as a single process:
+
+```bash
+./build/gcc/tests/unit/faulthex_unit_tests
+./build/gcc/tests/integration/faulthex_integration_tests
+```
+
+Both gates are required, under every preset. Catch2 randomises case order per
+run, so repeating the whole-binary run is worthwhile.
+
+When filtering by name, note that Catch2 splits its command-line filter on
+commas, so a test whose name contains one needs the parts quoted separately or
+a wildcard — a filter that silently matches nothing otherwise looks like a pass.
+
+### Dependencies
 
 All four are pinned twice over: the download URL names an immutable commit SHA,
 and the archive is verified against a recorded SHA-256. Nothing floats.
@@ -51,56 +374,13 @@ and the archive is verified against a recorded SHA-256. Nothing floats.
 | Catch2 | v3.16.1 | `08092139210881f01a34e60c5f2fd6afa0ea4024` |
 | nlohmann/json | v3.12.0 | `55f93686c01528224f448c19128836e7df245f72` |
 
-Rationale, measurements and the upstream quirks we work around are in
-`docs/adr/0001-m0-dependencies.md`.
-
-## Build and test
-
-From a clean checkout:
+`faulthex --version` reports every pin, and so does each run's
+`manifest.json`. To change one, update both the commit and the hash in
+`cmake/FaultHexDependencies.cmake`:
 
 ```bash
-cmake --preset gcc
-cmake --build --preset gcc
-ctest --preset gcc
+curl -sSL "https://codeload.github.com/<owner>/<repo>/tar.gz/<full-commit-sha>" | sha256sum
 ```
-
-Available presets: `gcc`, `gcc-debug`, `clang`, `clang-asan-ubsan`.
-
-```bash
-# Clang
-cmake --preset clang && cmake --build --preset clang && ctest --preset clang
-
-# ASan + UBSan
-cmake --preset clang-asan-ubsan
-cmake --build --preset clang-asan-ubsan
-ctest --preset clang-asan-ubsan
-```
-
-The first configure of each build directory downloads ~22 MB and takes roughly
-40 s. Subsequent configures reuse the populated tree.
-
-### Running each test binary whole
-
-`ctest` runs every case in its own process, which hides anything that leaks
-between cases -- shared state, a thread left running, a gauge read before the
-io thread has ordered it. One genuinely flaky relay test failed 22 runs out of
-25 this way while passing under CTest every time. So a second gate runs each
-binary as a single process, which is also how the cases share an io thread and
-a scheduler:
-
-```bash
-./build/gcc/tests/unit/faulthex_unit_tests
-./build/gcc/tests/integration/faulthex_integration_tests
-```
-
-Both gates are required, under every preset. Catch2 randomises case order per
-run, so repeating the whole-binary run is worthwhile.
-
-Note when filtering by name: Catch2 splits its command-line filter on commas,
-so a test whose name contains one needs the parts quoted separately or a
-wildcard.
-
-### Faster local iteration
 
 To reuse an already-populated dependency tree instead of re-downloading per
 build directory:
@@ -111,118 +391,36 @@ cmake --preset clang \
   -DFETCHCONTENT_SOURCE_DIR_ASIO=$PWD/build/gcc/_deps/asio-src
 ```
 
-These overrides are machine-local. They are never committed, and the M0 release
-gate builds from a clean checkout with no overrides.
-
-### Changing a pinned dependency
-
-Update both the commit and the hash in `cmake/FaultHexDependencies.cmake`:
-
-```bash
-curl -sSL "https://codeload.github.com/<owner>/<repo>/tar.gz/<full-commit-sha>" \
-  | sha256sum
-```
-
-## Commands
-
-```bash
-faulthex --version   # build provenance, including every dependency pin
-faulthex --help
-faulthex demo <scenario> --out DIR [--client healthy|buggy] [--timeout SECONDS]
-```
-
-### Experiments
-
-| Scenario | What happens | Expected |
-|---|---|---|
-| `baseline` | an order is acknowledged and filled once; nothing is injected | PASS |
-| `recovery` | the fill is suppressed on the wire; QuickFIX's own resend recovers it | PASS |
-| `duplicate` | the same execution is reported twice as two application messages | PASS |
-| `duplicate --client buggy` | same, against a client that omits business deduplication | **FAIL** |
-
-```bash
-faulthex demo baseline  --out runs/baseline                   # 0  PASS
-faulthex demo recovery  --out runs/recovery                   # 0  PASS
-faulthex demo duplicate --out runs/healthy                    # 0  PASS
-faulthex demo duplicate --client buggy --out runs/buggy       # 1  FAIL
-```
-
-`--client buggy` is the negative control and is accepted only for `duplicate`:
-the buggy client differs from the healthy one *only* in business
-deduplication, which no other scenario exercises. It still derives its total
-from `LastQty(32)` rather than copying the reported `CumQty(14)` — a client
-that copied `CumQty` would arrive at the right answer by accident and the
-control would prove the opposite of what it claims.
-
-`--out` is required and refuses a directory that already holds something.
-Overwriting a previous run would destroy the evidence the tool exists to
-produce.
-
-### Artifacts
-
-Every run writes, into `--out`:
-
-```
-events.jsonl   every evidence event in order, with ids and connection ids
-wire.c2b.fix   raw bytes, client -> broker, byte for byte as they crossed
-wire.b2c.fix   raw bytes, broker -> client
-manifest.json  what was run, against which pinned dependencies
-summary.json   the verdict, and every check behind it
-quickfix/      both engines' own FileStore and FileLog
-```
-
-`events.jsonl` distinguishes the stages a frame passes through, because
-conflating any two of them produces a confident claim nobody checked:
-`frame_observed`, `fault_decision`, `fault_injected`, `frame_enqueued`,
-`frame_forwarded`, `frame_write_failed` (with how many of how many bytes went
-out), `frame_abandoned`, `connection_close`. A completed local write is not
-evidence that the peer application received anything; only the client's ledger
-is.
-
-Each `frame_observed` event carries the offset and length of the frame in its
-raw stream file, so any claim can be checked against the original bytes.
-
-The terminal line, `summary.json`'s `status` and the exit code are one verdict
-rendered three times. A failure to write the artifact changes the verdict
-rather than being noted beside it.
-
-### Exit codes
-
-| Code | Meaning |
-|---|---|
-| 0 | PASS — all required evidence collected, invariants hold |
-| 1 | FAIL — all required evidence collected, a business invariant is violated |
-| 2 | ERROR — I/O, timeout, missing evidence, inconclusive run |
-| 64 | USAGE — invalid command line or configuration |
-
-The distinction between 1 and 2 is load-bearing. A run that could not establish
-what happened is never reported as a pass, and never as a business failure.
+These overrides are machine-local, are never committed, and the release gate
+builds from a clean checkout without them.
 
 ## Repository layout
 
 ```
-cmake/        pinned dependency manifest, strict flags, test helpers
-docs/         ADRs, the deviation record, and the observed FIX exchange
-include/      public headers for FaultHex's own targets
-src/wire/     streaming FIX 4.4 frame decoder and the loopback TCP relay
-src/chaos/    the one-shot fault predicate
-src/model/    broker and client ledgers -- pure domain, no FIX, no sockets
-src/fixtures/ the QuickFIX acceptor and initiator, and FIX44 <-> domain mapping
-src/trace/    the run journal and the relay-to-journal adapter
+cmake/          pinned dependency manifest, strict flags, test helpers
+docs/           ADRs, the deviation record, and the observed FIX exchange
+include/        public headers for FaultHex's own targets
+src/wire/       streaming FIX 4.4 frame decoder and the loopback TCP relay
+src/chaos/      the one-shot fault predicate
+src/model/      broker and client ledgers — pure domain, no FIX, no sockets
+src/fixtures/   the QuickFIX acceptor and initiator, and FIX44 ⇄ domain mapping
+src/trace/      the run journal and the relay-to-journal adapter
 src/experiment/ the scenario runner and the pass/fail/error classification
-src/          library code and the CLI
-tests/        unit tests, plus integration tests over real loopback TCP
+src/cli/        the command line
+tests/          unit tests, plus integration tests over real loopback TCP
 ```
 
 ## Documentation
 
-- `docs/M0-deviations.md` — every departure from the M0 specification, with
-  justification. The specification itself is owner-maintained and lives outside
-  this repository; it is kept unchanged and is not a project artifact.
+- `docs/M0-deviations.md` — every departure from the specification this was
+  built against, with justification, and every review finding accepted rather
+  than fixed. The specification itself is owner-maintained, lives outside this
+  repository, and is not a project artifact.
 - `docs/protocol-notes.md` — the FIX 4.4 exchange actually observed, including
   the native retransmission, and why a session replay and a duplicate
   application report are not the same thing
 - `docs/adr/0001-m0-dependencies.md` — toolchain and dependency decisions
+- `docs/adr/0002-project-name.md` — the rename from the working title
 
 ## Licence
 
