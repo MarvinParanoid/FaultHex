@@ -43,6 +43,7 @@ C14 and C15.
 | C20 | C | §5.2 | A throwing observer or predicate is a diagnosable close, and a throwing predicate fails closed | **done (M0.3R)** |
 | C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
 | C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
+| C23 | L | §10 | CI builds on GCC 14 / Clang 18, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
 
 ---
 
@@ -467,3 +468,26 @@ real mistakes -- and the single site is written with a named local instead.
 Silencing a whole warning class to accommodate one false positive would cost
 more than it saves. Contrast C15, where the false positive was inside a
 third-party header and could not be rewritten.
+
+
+## C23 — CI builds on the floor, not on the development toolchain
+
+FaultHex is developed against GCC 16.2.1 and Clang 23.1.7. GitHub's
+`ubuntu-24.04` image carries neither and can install neither, so the workflow
+builds with the newest it can get: GCC 14 and Clang 18.
+
+That is the floor `CMakeLists.txt` now states, and the floor is set by
+`<print>`, which libstdc++ gained in GCC 14. A toolchain below it fails at
+configure time with one sentence instead of several hundred lines of template
+diagnostics from the first missing header.
+
+What CI therefore proves is that the project builds and passes **on the
+floor**. It does not prove anything about GCC 16 or Clang 23; those are
+covered only by local runs, and the M0.7 report says which results came from
+where. Warning gates are not relaxed for CI -- `FAULTHEX_WERROR=ON` is passed
+explicitly in every job -- so a warning that only GCC 14 emits will fail the
+build rather than being waved through.
+
+Known consequence, stated rather than discovered later: the workflow has
+never executed, because publication is not yet authorised. Its first run will
+be its first test.

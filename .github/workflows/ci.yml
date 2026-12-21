@@ -1,0 +1,141 @@
+# Linux build and test gates, mirroring what is run locally.
+#
+# The gates are not relaxed to fit CI. Warnings stay errors, the sanitizer
+# job stays on, and every suite runs twice: once under CTest, which isolates
+# each case in its own process, and once as a whole binary, which is the only
+# way state leaking between cases shows up. One genuinely flaky relay test
+# failed 22 runs out of 25 the second way while passing the first way every
+# time.
+#
+# Toolchain note. FaultHex is developed against GCC 16 and Clang 23. GitHub's
+# ubuntu-24.04 image carries neither, so CI builds with the newest the image
+# can install -- GCC 14 and Clang 18 -- which is the floor CMakeLists states.
+# This is recorded as deviation C23: CI proves the project builds and passes
+# on the floor, not on the toolchain it is written against.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            preset: gcc
+            packages: g++-14
+            cc: gcc-14
+            cxx: g++-14
+          - name: clang
+            preset: clang
+            packages: clang-18
+            cc: clang-18
+            cxx: clang++-18
+          - name: clang-asan-ubsan
+            preset: clang-asan-ubsan
+            packages: clang-18
+            cc: clang-18
+            cxx: clang++-18
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ${{ matrix.packages }}
+          ${{ matrix.cxx }} --version
+          cmake --version
+          ninja --version
+
+      # Keyed on the dependency manifest. The archives are pinned by commit
+      # SHA and verified by SHA-256, so a cache hit cannot substitute
+      # different content for them.
+      - name: Cache fetched dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/${{ matrix.preset }}/_deps
+          key: deps-${{ matrix.preset }}-${{ hashFiles('cmake/FaultHexDependencies.cmake') }}
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test (CTest)
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      # The second gate. CTest gives every case its own process, which hides
+      # anything that leaks between them; this is how the cases share an io
+      # thread and a scheduler.
+      - name: Test (whole binary)
+        run: |
+          ./build/${{ matrix.preset }}/tests/unit/faulthex_unit_tests
+          ./build/${{ matrix.preset }}/tests/integration/faulthex_integration_tests
+
+      - name: Demo runs produce the documented exit codes
+        run: |
+          set +e
+          out=$(mktemp -d)
+          ./build/${{ matrix.preset }}/src/faulthex demo baseline --out "$out/baseline"
+          test $? -eq 0 || { echo "baseline should exit 0"; exit 1; }
+          ./build/${{ matrix.preset }}/src/faulthex demo duplicate --client buggy --out "$out/buggy"
+          test $? -eq 1 || { echo "buggy duplicate should exit 1"; exit 1; }
+          ./build/${{ matrix.preset }}/src/faulthex --help > /dev/null
+          test $? -eq 0 || { echo "--help should exit 0"; exit 1; }
+          ./build/${{ matrix.preset }}/src/faulthex demo baseline
+          test $? -eq 64 || { echo "a missing --out should exit 64"; exit 1; }
+
+      - name: Upload artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-logs
+          path: |
+            build/${{ matrix.preset }}/Testing/
+            build/${{ matrix.preset }}/tests/cli-runs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  clean-checkout:
+    name: clean checkout, no local overrides
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++-14
+      # No dependency cache here on purpose: this job exists to prove the
+      # project builds from nothing, with no scratchpad and no FETCHCONTENT
+      # source overrides.
+      - name: Configure, build, test
+        env:
+          CC: gcc-14
+          CXX: g++-14
+        run: |
+          cmake --preset gcc -DFAULTHEX_WERROR=ON
+          cmake --build --preset gcc
+          ctest --preset gcc --output-on-failure

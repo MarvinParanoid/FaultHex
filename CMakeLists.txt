@@ -29,6 +29,24 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# A floor, stated so that too old a toolchain fails here with a sentence
+# someone can act on, rather than four hundred lines of template diagnostics
+# from the first missing header. <print> is the binding constraint: libstdc++
+# gained it in GCC 14, and the CLI uses it throughout.
+set(FAULTHEX_MIN_GCC 14)
+set(FAULTHEX_MIN_CLANG 18)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${FAULTHEX_MIN_GCC})
+  message(FATAL_ERROR
+    "FaultHex needs GCC ${FAULTHEX_MIN_GCC} or newer for its C++23 library usage; found "
+    "${CMAKE_CXX_COMPILER_VERSION}")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang"
+       AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${FAULTHEX_MIN_CLANG})
+  message(FATAL_ERROR
+    "FaultHex needs Clang ${FAULTHEX_MIN_CLANG} or newer for its C++23 library usage; found "
+    "${CMAKE_CXX_COMPILER_VERSION}")
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
 endif()
