@@ -622,6 +622,128 @@ TEST_CASE("stop() during a stalled flush returns promptly", "[proxy][integration
   upstream.close();
 }
 
+// ---------------------------------------------------------------------------
+// Evidence: a frame's three possible endings
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a successful write is reported as enqueued then forwarded", "[proxy][integration][evidence]") {
+  Fixture fx;
+  auto [client, broker] = fx.link();
+  const std::string frame = ack_frame(1);
+  broker->write(frame);
+  REQUIRE(client->read_exactly(frame.size()) == frame);
+  REQUIRE(fx.observer.wait_forwarded(1));
+
+  fx.observer.with_lock([&] {
+    REQUIRE(fx.observer.enqueued.size() == 1);
+    CHECK(fx.observer.enqueued[0].seq_num == 1);
+    CHECK(fx.observer.enqueued[0].bytes == frame.size());
+    REQUIRE(fx.observer.forwarded.size() == 1);
+    CHECK(fx.observer.forwarded[0].seq_num == 1);
+    CHECK(fx.observer.forwarded[0].bytes == frame.size());
+    // The three endings are exclusive. This one ended in a completed write.
+    CHECK(fx.observer.write_failures.empty());
+    CHECK(fx.observer.abandoned.empty());
+    return 0;
+  });
+}
+
+TEST_CASE("a suppressed frame is never enqueued and never written", "[proxy][integration][evidence]") {
+  // The discriminating case for C21. Suppression must be distinguishable from
+  // a write that failed: here not one byte was handed to the socket, and the
+  // journal must be able to say so rather than infer it from an absence.
+  auto fault = std::make_unique<OneShotFault>(trade_spec());
+  fault->arm();
+  Fixture fx{ProxyConfig{}, fault->as_predicate()};
+  auto [client, broker] = fx.link();
+
+  const std::string ack = ack_frame(2);
+  broker->write(ack);
+  REQUIRE(client->read_exactly(ack.size()) == ack);
+  REQUIRE(fx.observer.wait_forwarded(1));
+
+  const std::string trade = trade_frame(3, "TRADE-001");
+  broker->write(trade);
+  REQUIRE(fx.observer.wait_injected(1));
+  REQUIRE(fx.observer.wait_closed(1));
+
+  fx.observer.with_lock([&] {
+    // The ack was enqueued and forwarded. The trade was neither.
+    CHECK(std::ranges::count_if(fx.observer.enqueued, [](const auto &e) { return e.seq_num == 3; }) == 0);
+    CHECK(std::ranges::count_if(fx.observer.forwarded, [](const auto &f) { return f.seq_num == 3; }) == 0);
+    CHECK(std::ranges::count_if(fx.observer.write_failures, [](const auto &w) { return w.seq_num == 3; }) == 0);
+    CHECK(std::ranges::count_if(fx.observer.abandoned, [](const auto &a) { return a.seq_num == 3; }) == 0);
+    // And it was reported as suppressed, with the bytes retained.
+    REQUIRE(fx.observer.injected.size() == 1);
+    CHECK(fx.observer.injected[0].seq_num == 3);
+    return 0;
+  });
+}
+
+TEST_CASE("a failed write reports how far it got", "[proxy][integration][evidence]") {
+  // The other half of C21: a frame that put real bytes on the peer's socket
+  // before the write failed. "Not forwarded" is true of this and of a
+  // suppressed frame, and they are opposite claims about what the peer saw.
+  ProxyConfig config;
+  config.pause_read_above_bytes = 8 * 1024 * 1024;
+  config.max_pending_bytes = 16 * 1024 * 1024;
+  Fixture fx{config};
+  auto [client, broker] = fx.link();
+  client->socket().set_option(asio::socket_base::receive_buffer_size(4096));
+
+  // Queue far more than the client's window can hold, then make the client
+  // vanish with a reset so the in-flight write fails rather than blocking.
+  std::string batch;
+  for (std::uint64_t i = 1; i <= 4000; ++i) {
+    batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
+                         "58=" + std::string(600, 'y')});
+  }
+  std::thread feeder([&] {
+    std::error_code ignored;
+    asio::write(broker->socket(), asio::buffer(batch), ignored);
+  });
+
+  REQUIRE(fx.observer.wait_for([&] {
+    return fx.proxy.stats(Direction::BrokerToClient).pending_bytes > 128 * 1024;
+  }));
+  client->socket().set_option(asio::socket_base::linger(true, 0)); // reset, not FIN
+  client->close();
+
+  REQUIRE(fx.observer.wait_for([&] { return !fx.observer.write_failures.empty(); }));
+  REQUIRE(fx.observer.wait_closed(1));
+
+  fx.observer.with_lock([&] {
+    REQUIRE(fx.observer.write_failures.size() == 1); // one frame was in flight
+    const auto &failure = fx.observer.write_failures.front();
+    CHECK(failure.direction == Direction::BrokerToClient);
+    CHECK(failure.expected > 0);
+    CHECK(failure.written <= failure.expected);
+    CHECK_FALSE(failure.reason.empty());
+    INFO("write failed after " << failure.written << " of " << failure.expected
+                               << " bytes: " << failure.reason);
+
+    // The frame that failed is not reported as forwarded, and not reported as
+    // abandoned either -- it has its own ending.
+    CHECK(std::ranges::none_of(fx.observer.forwarded, [&](const auto &f) {
+      return f.direction == failure.direction && f.seq_num == failure.seq_num;
+    }));
+    CHECK(std::ranges::none_of(fx.observer.abandoned, [&](const auto &a) {
+      return a.direction == failure.direction && a.seq_num == failure.seq_num;
+    }));
+    return 0;
+  });
+
+  // Every frame the relay committed to the queue has exactly one ending.
+  const auto accounted = fx.observer.with_lock([&] {
+    return fx.observer.forwarded.size() + fx.observer.abandoned.size()
+         + fx.observer.write_failures.size();
+  });
+  const auto enqueued = fx.observer.with_lock([&] { return fx.observer.enqueued.size(); });
+  CHECK(accounted == enqueued);
+
+  feeder.join();
+}
+
 TEST_CASE("an idle relay does not spin", "[proxy][integration][backpressure]") {
   Fixture fx;
   auto [client, broker] = fx.link();

@@ -99,6 +99,41 @@ public:
     cv_.notify_all();
   }
 
+  struct WriteFailure {
+    wire::Direction direction{};
+    std::string msg_type;
+    std::uint64_t seq_num{};
+    std::size_t written{};
+    std::size_t expected{};
+    std::string reason;
+  };
+
+  void on_frame_enqueued(
+      wire::ConnectionId id, wire::Direction d, const wire::FrameMeta &m, std::size_t n) override {
+    const std::lock_guard lock(mutex_);
+    enqueued.push_back(Forwarded{
+        .id = id, .direction = d, .msg_type = m.msg_type, .seq_num = m.seq_num, .bytes = n});
+    cv_.notify_all();
+  }
+
+  void on_frame_write_failed(
+      wire::ConnectionId, wire::Direction d, const wire::FrameMeta &m, std::size_t written,
+      std::size_t expected, std::string_view reason) override {
+    const std::lock_guard lock(mutex_);
+    write_failures.push_back(WriteFailure{
+        .direction = d, .msg_type = m.msg_type, .seq_num = m.seq_num, .written = written,
+        .expected = expected, .reason = std::string{reason}});
+    cv_.notify_all();
+  }
+
+  void on_frame_abandoned(
+      wire::ConnectionId id, wire::Direction d, const wire::FrameMeta &m, std::size_t n) override {
+    const std::lock_guard lock(mutex_);
+    abandoned.push_back(Forwarded{
+        .id = id, .direction = d, .msg_type = m.msg_type, .seq_num = m.seq_num, .bytes = n});
+    cv_.notify_all();
+  }
+
   void on_frame_forwarded(
       wire::ConnectionId id, wire::Direction d, const wire::FrameMeta &m, std::size_t n) override {
     const std::lock_guard lock(mutex_);
@@ -151,6 +186,9 @@ public:
   std::vector<Decided> decided;
   std::vector<Observed> injected;
   std::vector<Forwarded> forwarded;
+  std::vector<Forwarded> enqueued;
+  std::vector<Forwarded> abandoned;
+  std::vector<WriteFailure> write_failures;
   std::vector<Closed> closed;
   std::vector<std::string> errors;
 

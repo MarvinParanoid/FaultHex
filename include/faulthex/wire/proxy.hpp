@@ -57,13 +57,23 @@ struct ProxyConfig {
 
 /// Observation seam.
 ///
-/// This is deliberately NOT the M0.6 journal. It exists so the four events the
-/// specification insists must not be conflated can actually be told apart:
+/// Not the journal itself -- that lives in `trace` and is built on top of
+/// this. What this interface guarantees is that the stages a frame passes
+/// through stay distinguishable, because conflating any two of them produces
+/// a confident claim nobody checked:
 ///
-///   on_frame_observed   a complete valid frame arrived at the proxy
-///   on_fault_decision   the predicate returned a decision for that frame
-///   on_frame_forwarded  the write of that frame to the peer socket COMPLETED
-///   on_connection_close the pair ended, with a reason
+///   on_frame_observed     a complete valid frame arrived at the proxy
+///   on_fault_decision     the predicate returned a decision for that frame
+///   on_fault_injected     the frame was suppressed; it was never enqueued
+///   on_frame_enqueued     the frame was committed to the peer's write queue
+///   on_frame_forwarded    the write of that frame to the peer socket COMPLETED
+///   on_frame_write_failed the write failed, with how many bytes did go out
+///   on_connection_close   the pair ended, with a reason
+///
+/// The last two exist because "not forwarded" used to mean both "suppressed,
+/// not one byte written" and "written in part, then the socket failed". Those
+/// are opposite claims about what the peer saw -- see docs/M0-deviations.md
+/// C21.
 ///
 /// A completed local socket write is not evidence that the peer application
 /// received, parsed or acted on the message. Nothing in this interface should
@@ -99,8 +109,30 @@ public:
   /// them was written downstream.
   virtual void on_fault_injected(ConnectionId, Direction, const FrameMeta &, std::string_view) {}
 
+  /// The frame was committed to the peer's write queue. It has not been
+  /// written yet, and a frame that gets this far can still be abandoned -- by
+  /// a close, or by the flush deadline. Enqueued is not delivered.
+  virtual void on_frame_enqueued(ConnectionId, Direction, const FrameMeta &, std::size_t) {}
+
   /// The async_write of this frame to the peer socket has completed.
   virtual void on_frame_forwarded(ConnectionId, Direction, const FrameMeta &, std::size_t) {}
+
+  /// The write failed. `written` is how many bytes the local write operation
+  /// did transfer out of `expected`; both are reported because a truncated
+  /// frame and a suppressed frame are not the same event, and the peer's
+  /// socket holds the difference.
+  virtual void on_frame_write_failed(
+      ConnectionId,
+      Direction,
+      const FrameMeta &,
+      std::size_t /*written*/,
+      std::size_t /*expected*/,
+      std::string_view /*reason*/) {}
+
+  /// Frames abandoned without ever being written: the queue was discarded by
+  /// a close or by the flush deadline. Reported once per frame so a journal
+  /// can account for every frame it saw enqueued.
+  virtual void on_frame_abandoned(ConnectionId, Direction, const FrameMeta &, std::size_t) {}
 
   virtual void on_connection_close(ConnectionId, CloseReason, std::string_view) {}
   virtual void on_error(ConnectionId, std::string_view) {}

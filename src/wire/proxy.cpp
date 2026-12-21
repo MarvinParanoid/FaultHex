@@ -13,7 +13,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <deque>
+#include <optional>
 #include <exception>
 #include <format>
 #include <future>
@@ -188,7 +190,14 @@ private:
     tcp::socket socket;
     StreamFramer framer;
     std::vector<char> read_buffer;
+    /// Frames committed for writing but not yet started.
     std::deque<Queued> out;
+    /// The frame async_write currently owns. Held apart from `out` so that a
+    /// close cannot discard it: whatever happens to it, its own completion
+    /// handler reports the outcome, including how many bytes went out. A
+    /// frame that reaches the queue ends in exactly one of forwarded,
+    /// write_failed or abandoned -- never in nothing at all.
+    std::optional<Queued> in_flight;
     std::size_t pending_bytes{0};
     bool reading{false};
     bool writing{false};
@@ -339,8 +348,12 @@ private:
       return false;
     }
 
-    dst.pending_bytes += frame.bytes.size();
-    dst.out.push_back(Queued{.bytes = std::move(frame.bytes), .meta = std::move(frame.meta)});
+    const std::size_t bytes = frame.bytes.size();
+    dst.pending_bytes += bytes;
+    dst.out.push_back(Queued{.bytes = std::move(frame.bytes), .meta = frame.meta});
+    if (!notify([&] { observer_.on_frame_enqueued(id_, direction, frame.meta, bytes); })) {
+      return false;
+    }
     if (!dst.writing) {
       start_write(direction);
     }
@@ -391,33 +404,47 @@ private:
       dst.writing = false;
       return;
     }
+    dst.in_flight = std::move(dst.out.front());
+    dst.out.pop_front();
     dst.writing = true;
     // asio::async_write loops internally until every byte is written, so a
     // partial write is handled without us ever issuing a second concurrent
     // write on the same socket.
     asio::async_write(
         dst.socket,
-        asio::buffer(dst.out.front().bytes),
+        asio::buffer(dst.in_flight->bytes),
         [self = shared_from_this(), direction](const std::error_code &ec, std::size_t n) {
           self->on_write(direction, ec, n);
         });
   }
 
   void on_write(Direction direction, const std::error_code &ec, std::size_t written) {
-    if (closed_) {
-      return;
-    }
     Side &dst = sink_of(direction);
     dst.writing = false;
 
-    if (ec == asio::error::operation_aborted) {
-      return;
+    // The frame is taken out of flight first, whatever happened to it. This
+    // runs even for a pair that has already closed, because the outcome of
+    // this particular write is evidence that exists nowhere else -- only the
+    // completion handler knows how many bytes actually left.
+    std::optional<Queued> done = std::move(dst.in_flight);
+    dst.in_flight.reset();
+    if (!done) {
+      return; // nothing was in flight; a duplicate or stale completion
     }
+    const std::size_t expected = done->bytes.size();
+    dst.pending_bytes -= std::min(dst.pending_bytes, expected);
+
     if (ec) {
-      // Say how much of the frame went out. A failed write is reported as
-      // neither delivered nor suppressed -- on_frame_forwarded is not emitted
-      // -- but "not forwarded" must not be read as "the peer saw none of it".
-      // See docs/M0-deviations.md C21 for what a full account would need.
+      const bool aborted = ec == asio::error::operation_aborted;
+      const std::string reason =
+          aborted ? std::format("aborted by close: {}", ec.message()) : ec.message();
+      const FrameMeta meta = done->meta;
+      quietly([&] {
+        observer_.on_frame_write_failed(id_, direction, meta, written, expected, reason);
+      });
+      if (closed_ || aborted) {
+        return; // the pair is already ending; the close was reported there
+      }
       close_now(
           CloseReason::io_error,
           std::format(
@@ -425,18 +452,18 @@ private:
               to_string(direction),
               ec.message(),
               written,
-              dst.out.empty() ? 0U : dst.out.front().bytes.size()));
+              expected));
       return;
     }
 
-    const Queued done = std::move(dst.out.front());
-    dst.out.pop_front();
-    dst.pending_bytes -= done.bytes.size();
+    if (closed_) {
+      return; // late success on a pair that has ended
+    }
 
     // The local write completed. This says nothing about whether the peer
     // application received or processed the message.
     telemetry_.frames_forwarded.fetch_add(1, std::memory_order_acq_rel);
-    if (!notify([&] { observer_.on_frame_forwarded(id_, direction, done.meta, written); })) {
+    if (!notify([&] { observer_.on_frame_forwarded(id_, direction, done->meta, written); })) {
       return;
     }
     publish_stats();
@@ -446,7 +473,6 @@ private:
       return;
     }
 
-    dst.writing = false;
     if (closing_) {
       maybe_finish_close();
       return;
@@ -526,10 +552,22 @@ private:
   /// never written are NOT reported as forwarded -- on_frame_forwarded is only
   /// ever emitted from a completed write.
   void discard_and_close() {
-    down_.out.clear();
-    up_.out.clear();
-    down_.pending_bytes = 0;
-    up_.pending_bytes = 0;
+    // Report every frame that is being dropped. A frame the journal saw
+    // enqueued must end in exactly one of forwarded, write_failed or
+    // abandoned; silently clearing the queue would leave it unaccounted for,
+    // which is the same hole C21 described at the other end.
+    for (const Direction direction : {Direction::ClientToBroker, Direction::BrokerToClient}) {
+      Side &dst = sink_of(direction);
+      for (const Queued &queued : dst.out) {
+        const std::size_t bytes = queued.bytes.size();
+        const FrameMeta meta = queued.meta;
+        quietly([&] { observer_.on_frame_abandoned(id_, direction, meta, bytes); });
+      }
+      dst.out.clear();
+      // in_flight is deliberately untouched. Closing the socket aborts its
+      // write, and that handler reports what really went out.
+      dst.pending_bytes = dst.in_flight ? dst.in_flight->bytes.size() : 0;
+    }
     finish_close();
   }
 

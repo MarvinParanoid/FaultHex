@@ -41,7 +41,7 @@ C14 and C15.
 | C18 | C | §5.1 | Frames decoded before a decode error in the same read are still forwarded | **done (M0.3)** |
 | C19 | C | §5.2 | The flush that precedes a close is bounded by a deadline | **done (M0.3R)** |
 | C20 | C | §5.2 | A throwing observer or predicate is a diagnosable close, and a throwing predicate fails closed | **done (M0.3R)** |
-| C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **deferred to M0.6** |
+| C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
 
 ---
 
@@ -365,8 +365,33 @@ target frame, so its suppression does not depend on any write outcome, and
 that is asserted directly: at the instant `on_fault_injected` fires the
 sink queue is empty and the forwarded count has not moved.
 
-**Requirement for M0.6**, where the journal is built: a frame must carry an
-explicit delivery outcome rather than the absence of a forwarded event --
-at least `delivered`, `suppressed`, and `truncated` with the byte count.
-Deliberately not implemented now: inventing a third event in M0.5 would
-duplicate what the journal has to model properly in M0.6.
+**Closed in M0.6.** A frame now carries an explicit outcome instead of being
+described by the absence of an event. The observer reports each stage
+separately:
+
+```
+on_frame_observed      a complete valid frame arrived
+on_fault_decision      the predicate judged it
+on_fault_injected      it was suppressed; it was never enqueued
+on_frame_enqueued      it was committed to the peer's write queue
+on_frame_forwarded     its write to the peer socket completed
+on_frame_write_failed  its write failed, after N of M bytes, with a reason
+on_frame_abandoned     it was dropped from the queue, never written
+on_connection_close    the pair ended
+```
+
+Every frame that reaches the queue ends in exactly one of forwarded,
+write_failed or abandoned, and a test asserts that count identity directly.
+A suppressed frame produces none of the four, because it never entered the
+queue -- which is now a positive statement rather than an inference.
+
+Making that true required one structural change: the frame `async_write`
+owns is held apart from the queue behind it. A close used to clear the whole
+queue including the frame in flight, so the only party that knew how many
+bytes had actually left -- that write's own completion handler -- found
+nothing left to report against. The in-flight frame is now untouched by a
+close; the socket shutdown aborts its write and the handler reports
+`write_failed` with the real byte count and `aborted by close` as the reason.
+
+Three tests cover the distinction: a clean write, a suppressed frame, and a
+frame truncated by a peer that vanishes with a reset.
