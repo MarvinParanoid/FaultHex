@@ -354,18 +354,26 @@ std::expected<void, std::string> Journal::finish() noexcept {
   // Only when the writer is known to be done. Touching a stream it may still
   // be writing into would be a data race, and flushing one is pointless when
   // the thing underneath it has stopped reading.
-  for (std::ofstream *file : drained
-           ? std::initializer_list<std::ofstream *>{
-                 &impl_->events_file, &impl_->wire_c2b, &impl_->wire_b2c}
-           : std::initializer_list<std::ofstream *>{}) {
-    if (file->is_open()) {
-      file->flush();
-      if (!file->good()) {
-        impl_->fail_locked("flushing the journal failed");
-      }
-      file->close();
-      if (file->fail()) {
-        impl_->fail_locked("closing the journal failed");
+  //
+  // The condition is a statement rather than part of the range. Selecting
+  // between two std::initializer_list prvalues in the range expression
+  // extends the lifetime of the list object but not of the backing array it
+  // points into: the array dies at the end of the full-expression, and the
+  // loop body then reads through pointers into it. GCC 14 reports that as
+  // -Wdangling-pointer; GCC 16 and Clang do not, which is how it survived.
+  if (drained) {
+    std::ofstream *const files[] = {
+        &impl_->events_file, &impl_->wire_c2b, &impl_->wire_b2c};
+    for (std::ofstream *file : files) {
+      if (file->is_open()) {
+        file->flush();
+        if (!file->good()) {
+          impl_->fail_locked("flushing the journal failed");
+        }
+        file->close();
+        if (file->fail()) {
+          impl_->fail_locked("closing the journal failed");
+        }
       }
     }
   }
