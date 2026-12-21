@@ -29,6 +29,16 @@
 
 namespace {
 
+/// These tests use FIFOs as sinks that stall or fail, and a journal writer
+/// abandoned by `finish` can still be inside a write when the test that
+/// created it has returned. EPIPE has to come back as an error for the whole
+/// process, not just for the scope that set it up, or one test's leftover
+/// thread kills the next test's process.
+const int ignore_sigpipe = [] {
+  ::signal(SIGPIPE, SIG_IGN);
+  return 0;
+}();
+
 using faulthex::trace::Journal;
 using faulthex::trace::JournalLimits;
 using faulthex::trace::Span;
@@ -402,8 +412,7 @@ TEST_CASE("a sink that fails mid-run is reported, not absorbed", "[journal]") {
   const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
   REQUIRE(reader >= 0);
 
-  // EPIPE must come back as an error rather than killing the test process.
-  const auto previous = ::signal(SIGPIPE, SIG_IGN);
+  static_cast<void>(ignore_sigpipe); // EPIPE is an error here, not a signal
 
   {
     Journal journal(directory, JournalLimits{.max_bytes = 64 * 1024 * 1024,
@@ -428,6 +437,125 @@ TEST_CASE("a sink that fails mid-run is reported, not absorbed", "[journal]") {
     REQUIRE_FALSE(finished.has_value());
     REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("writing"));
   }
+}
 
-  ::signal(SIGPIPE, previous);
+TEST_CASE("finish gives up on a writer that cannot finish", "[journal]") {
+  // Regression, M0.7 control review. `finish` used to join unconditionally.
+  // A sink that stops accepting data blocks the writer inside write(), and a
+  // join with no deadline turned that into a process nobody could kill --
+  // the one outcome worse than an ERROR for a tool whose whole contract is
+  // that it always classifies.
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+  std::filesystem::create_directories(directory);
+
+  const auto fifo = directory / "events.jsonl";
+  REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+  const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+  REQUIRE(reader >= 0);
+
+  std::chrono::steady_clock::duration elapsed{};
+  {
+    // Bounds generous enough that neither the queue nor the budget can latch
+    // first: the stall itself has to be what gets reported.
+    Journal journal(directory, JournalLimits{.max_bytes = 64 * 1024 * 1024,
+                                             .max_queued_items = 1'000'000,
+                                             .finish_timeout = std::chrono::milliseconds(300)});
+    REQUIRE_FALSE(journal.failed());
+
+    // Comfortably more than a pipe buffer, so the writer is certainly stuck
+    // inside a write by the time finish is called.
+    for (int i = 0; i < 4000; ++i) {
+      journal.record("sample", nlohmann::json{{"index", i}, {"padding", std::string(64, 'x')}});
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto finished = journal.finish();
+    elapsed = std::chrono::steady_clock::now() - started;
+
+    REQUIRE_FALSE(finished.has_value());
+    REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("did not finish"));
+    REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("300"));
+    // A second call repeats the verdict instead of waiting again.
+    const auto again = journal.finish();
+    REQUIRE_FALSE(again.has_value());
+    REQUIRE(again.error() == finished.error());
+  }
+  // Destroying the journal while its writer is still blocked must not hang
+  // either: reaching this line at all is the assertion.
+  CHECK(elapsed < std::chrono::seconds(5));
+  CHECK(elapsed >= std::chrono::milliseconds(250));
+
+  // Let the abandoned writer out of its write so it can finish and exit. The
+  // read end is deliberately not closed: closing it would turn the next write
+  // that thread makes into EPIPE, and the thread is no longer anybody's to
+  // wait for. One leaked descriptor for the rest of the test binary is the
+  // cheaper trade.
+  std::array<char, 65536> buffer{};
+  auto quiet_since = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - quiet_since < std::chrono::milliseconds(200)) {
+    if (::read(reader, buffer.data(), buffer.size()) > 0) {
+      quiet_since = std::chrono::steady_clock::now();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+}
+
+TEST_CASE("bytes_written counts only bytes the sink accepted", "[journal]") {
+  // Regression, M0.7 control review. The counter used to advance on every
+  // attempt, so a journal whose sink was refusing data still reported it as
+  // written -- the journal misreporting itself.
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+  std::filesystem::create_directories(directory);
+
+  const auto fifo = directory / "events.jsonl";
+  REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+  const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+  REQUIRE(reader >= 0);
+  static_cast<void>(ignore_sigpipe);
+
+  {
+    Journal journal(directory, JournalLimits{.max_bytes = 64 * 1024 * 1024,
+                                             .max_queued_items = 1'000'000});
+    ::close(reader); // every write from here on fails with EPIPE
+
+    for (int i = 0; i < 4000; ++i) {
+      journal.record("sample", nlohmann::json{{"index", i}, {"padding", std::string(64, 'x')}});
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!journal.failed() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(journal.failed());
+
+    const auto finished = journal.finish();
+    REQUIRE_FALSE(finished.has_value());
+
+    // Positive control on the other side of the same counter: the file really
+    // is shorter than what was recorded, and the counter agrees with the file
+    // rather than with the attempt.
+    REQUIRE(journal.events_recorded() == 4000);
+    CHECK(journal.bytes_written() < 4000 * 64);
+  }
+}
+
+TEST_CASE("an externally raised failure is latched like any other", "[journal]") {
+  const Scratch scratch;
+  Journal journal(scratch.path() / "run");
+  REQUIRE_FALSE(journal.failed());
+
+  journal.fail("the evidence outgrew its bound");
+  CHECK(journal.failed());
+  CHECK(journal.failure() == "the evidence outgrew its bound");
+
+  // First failure wins: the thing that went wrong first is the one worth
+  // reporting, and a later one must not paper over it.
+  journal.fail("something else");
+  CHECK(journal.failure() == "the evidence outgrew its bound");
+
+  const auto finished = journal.finish();
+  REQUIRE_FALSE(finished.has_value());
+  CHECK(finished.error() == "the evidence outgrew its bound");
 }

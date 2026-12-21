@@ -18,7 +18,15 @@
 // exceeded byte budget or a failed write all latch a failure that the
 // experiment must consult before reporting a result. Missing evidence is
 // never a pass.
+//
+// And it never hangs. A sink that stops accepting data would otherwise block
+// the writer thread inside write(), and a `finish` that waited for it would
+// take the whole process down with it. `finish` waits only as long as
+// JournalLimits::finish_timeout, then reports the stall as a failure and
+// abandons the writer rather than joining it -- an ERROR the caller can
+// print beats a process nobody can kill.
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -52,6 +60,9 @@ struct JournalLimits {
   /// How far the writer thread may fall behind before the journal gives up.
   /// Bounded so a stalled disk cannot grow the queue without limit.
   std::size_t max_queued_items = 65536;
+  /// How long `finish` waits for the writer to drain before giving up on it.
+  /// This is the bound that keeps a stuck sink from becoming a stuck process.
+  std::chrono::milliseconds finish_timeout{5000};
 };
 
 /// Writes `events.jsonl`, `wire.c2b.fix` and `wire.b2c.fix` into a directory.
@@ -76,12 +87,29 @@ public:
   /// Appends raw frame bytes to a stream and says where they went. The offset
   /// is assigned here, synchronously, so it is exact no matter when the writer
   /// thread catches up.
+  ///
+  /// Exact, that is, on a journal that has not failed. Once a budget or a
+  /// queue bound has rejected a payload the file is missing bytes that the
+  /// offsets already counted, and every later span is off by that much. There
+  /// is no way to un-reserve an offset another thread may already have read
+  /// past, so the guarantee is stated rather than patched: spans mean
+  /// something only while `failed()` is false, which is exactly when a result
+  /// may be reported at all.
   [[nodiscard]] Span append_wire(Stream stream, std::string_view bytes) noexcept;
+
+  /// Latches a failure raised outside the journal -- an observer that could
+  /// not build an event, evidence that outgrew its bound. It belongs here
+  /// because this is what the experiment consults before reporting a result.
+  void fail(std::string reason) noexcept;
 
   /// Writes a JSON file into the run directory, via a temporary and a rename
   /// so a reader never sees half of one.
+  ///
+  /// Deliberately not noexcept. The caller runs inside a handler that turns
+  /// any escape into an ERROR, and an ERROR a human can read beats the
+  /// std::terminate that a noexcept violation would produce here.
   [[nodiscard]] std::expected<void, std::string>
-  write_json(std::string_view filename, const nlohmann::json &document) noexcept;
+  write_json(std::string_view filename, const nlohmann::json &document);
 
   [[nodiscard]] bool failed() const noexcept;
   /// Why the journal failed, or empty. Reading this is how an experiment
@@ -92,14 +120,21 @@ public:
   [[nodiscard]] std::uint64_t bytes_written() const noexcept;
   [[nodiscard]] const std::filesystem::path &directory() const noexcept;
 
-  /// Drains the queue, flushes and closes. Idempotent. Call it before
-  /// reporting any result: a flush that fails must not be discovered after a
-  /// PASS has been printed.
+  /// Drains the queue, flushes and closes. Idempotent, and bounded by
+  /// JournalLimits::finish_timeout. Call it before reporting any result: a
+  /// flush that fails must not be discovered after a PASS has been printed.
+  ///
+  /// If the writer does not finish in time the artifact files are left alone
+  /// -- the writer may still be inside one -- and the stall is returned as
+  /// the failure. Nothing is reported as complete that is not.
   [[nodiscard]] std::expected<void, std::string> finish() noexcept;
 
 private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  /// Shared, not unique: an abandoned writer thread keeps its own reference,
+  /// so a journal that outlived its `finish` cannot be written into after it
+  /// is destroyed.
+  std::shared_ptr<Impl> impl_;
 };
 
 } // namespace faulthex::trace

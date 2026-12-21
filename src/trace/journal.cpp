@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <initializer_list>
 #include <format>
 #include <fstream>
 #include <mutex>
@@ -65,6 +66,11 @@ struct Journal::Impl {
   std::string failure;
   bool stopping{false};
   bool finished{false};
+  /// Set by the writer thread as the last thing it does. `finish` waits on
+  /// this rather than on join(), because join() has no deadline and a sink
+  /// that stopped accepting data has no deadline either.
+  bool drained{false};
+  std::condition_variable drained_signal;
 
   std::ofstream events_file;
   std::ofstream wire_c2b;
@@ -117,12 +123,9 @@ struct Journal::Impl {
 
   void drain() {
     std::unique_lock lock(mutex);
-    while (true) {
+    while (!queue.empty() || !stopping) {
       work.wait(lock, [this] { return !queue.empty() || stopping; });
       if (queue.empty()) {
-        if (stopping) {
-          return;
-        }
         continue;
       }
       Item item = std::move(queue.front());
@@ -135,19 +138,28 @@ struct Journal::Impl {
       case Item::Kind::wire_c2b: sink = &wire_c2b; break;
       case Item::Kind::wire_b2c: sink = &wire_b2c; break;
       }
+      // The only unbounded wait in the journal, and the reason `finish` has
+      // a deadline: a sink that stops accepting data blocks here.
       sink->write(item.payload.data(), static_cast<std::streamsize>(item.payload.size()));
+      const bool landed = sink->good();
 
       lock.lock();
-      written_bytes += item.payload.size();
-      if (!sink->good()) {
+      if (landed) {
+        // Counted only when the write succeeded. A byte count that includes
+        // bytes the sink refused would be the journal lying about itself.
+        written_bytes += item.payload.size();
+      } else {
         fail(std::format("writing {} bytes to the journal failed", item.payload.size()));
       }
     }
+    drained = true;
+    lock.unlock();
+    drained_signal.notify_all();
   }
 };
 
 Journal::Journal(std::filesystem::path directory, JournalLimits limits)
-    : impl_(std::make_unique<Impl>(std::move(directory), limits)) {
+    : impl_(std::make_shared<Impl>(std::move(directory), limits)) {
   std::error_code ec;
   std::filesystem::create_directories(impl_->directory, ec);
   if (ec) {
@@ -168,7 +180,9 @@ Journal::Journal(std::filesystem::path directory, JournalLimits limits)
     return;
   }
 
-  impl_->writer = std::thread([impl = impl_.get()] { impl->drain(); });
+  // The thread holds its own reference. If `finish` ever has to abandon it,
+  // the state it is writing into stays alive for as long as it does.
+  impl_->writer = std::thread([impl = impl_] { impl->drain(); });
 }
 
 Journal::~Journal() {
@@ -223,7 +237,7 @@ Span Journal::append_wire(Stream stream, std::string_view bytes) noexcept {
 }
 
 std::expected<void, std::string>
-Journal::write_json(std::string_view filename, const nlohmann::json &document) noexcept {
+Journal::write_json(std::string_view filename, const nlohmann::json &document) {
   const auto final_path = impl_->directory / filename;
   const auto temporary = impl_->directory / std::format("{}.partial", filename);
   try {
@@ -235,6 +249,9 @@ Journal::write_json(std::string_view filename, const nlohmann::json &document) n
       file << document.dump(2) << '\n';
       file.flush();
       if (!file.good()) {
+        file.close();
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
         return std::unexpected(std::format("writing {} failed", temporary.string()));
       }
     }
@@ -248,9 +265,19 @@ Journal::write_json(std::string_view filename, const nlohmann::json &document) n
                       ec.message()));
     }
   } catch (const std::exception &e) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
     return std::unexpected(std::format("writing {} failed: {}", final_path.string(), e.what()));
   }
   return {};
+}
+
+void Journal::fail(std::string reason) noexcept {
+  try {
+    impl_->fail_locked(std::move(reason));
+  } catch (...) {
+    // Nothing useful is left to say if even latching the reason fails.
+  }
 }
 
 bool Journal::failed() const noexcept {
@@ -286,11 +313,36 @@ std::expected<void, std::string> Journal::finish() noexcept {
     impl_->stopping = true;
   }
   impl_->work.notify_all();
+
+  bool drained = true;
   if (impl_->writer.joinable()) {
-    impl_->writer.join();
+    {
+      std::unique_lock lock(impl_->mutex);
+      drained = impl_->drained_signal.wait_for(
+          lock, impl_->limits.finish_timeout, [this] { return impl_->drained; });
+      if (!drained) {
+        impl_->fail(std::format(
+            "the journal writer did not finish within {} ms; the sink has stopped accepting data",
+            impl_->limits.finish_timeout.count()));
+      }
+    }
+    if (drained) {
+      impl_->writer.join();
+    } else {
+      // Abandoned, not joined. The thread may still be inside write(), and a
+      // join with no deadline is how a diagnosable error becomes a hang. It
+      // keeps its own reference to the state it is using.
+      impl_->writer.detach();
+    }
   }
 
-  for (std::ofstream *file : {&impl_->events_file, &impl_->wire_c2b, &impl_->wire_b2c}) {
+  // Only when the writer is known to be done. Touching a stream it may still
+  // be writing into would be a data race, and flushing one is pointless when
+  // the thing underneath it has stopped reading.
+  for (std::ofstream *file : drained
+           ? std::initializer_list<std::ofstream *>{
+                 &impl_->events_file, &impl_->wire_c2b, &impl_->wire_b2c}
+           : std::initializer_list<std::ofstream *>{}) {
     if (file->is_open()) {
       file->flush();
       if (!file->good()) {
