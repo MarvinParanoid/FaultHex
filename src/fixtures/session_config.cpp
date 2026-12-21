@@ -18,6 +18,12 @@ namespace {
 ///
 /// UseDataDictionary=Y keeps stock FIX 4.4 validation on. Turning it off to
 /// make a test pass would mean the messages under test were never checked.
+///
+/// SendNextExpectedMsgSeqNum=N is stated rather than left to the default
+/// (deviation C6). With it set, QuickFIX negotiates the gap through Logon tag
+/// 789 and never emits a ResendRequest, so the recovery scenario would
+/// complete green without the mechanism it exists to demonstrate ever
+/// running. One flag, and the experiment proves nothing.
 std::string common(
     const std::filesystem::path &store,
     const std::filesystem::path &log,
@@ -32,6 +38,7 @@ std::string common(
       "UseDataDictionary=Y\n"
       "DataDictionary={}\n"
       "PersistMessages=Y\n"
+      "SendNextExpectedMsgSeqNum=N\n"
       "ResetOnLogon=N\n"
       "ResetOnLogout=N\n"
       "ResetOnDisconnect=N\n"

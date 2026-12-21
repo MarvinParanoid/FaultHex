@@ -319,3 +319,40 @@ TEST_CASE("the journal records a partial write with the byte counts",
   CHECK(count("frame_forwarded") + count("frame_abandoned") + count("frame_write_failed")
         == count("frame_enqueued"));
 }
+
+TEST_CASE("a rejection is recorded by MsgType so an experiment can notice it",
+          "[journal][integration][evidence]") {
+  // The anti-vacuity guard (deviation C12) refuses to call a run meaningful if
+  // a Reject(35=3) or BusinessMessageReject(35=j) crossed the wire: a scenario
+  // whose messages were all refused can still look tidy from the ledgers'
+  // side, because nothing was applied twice when nothing arrived at all.
+  //
+  // No M0 scenario can produce a rejection, so this pins the input that guard
+  // reads rather than the guard firing end to end.
+  Journalled fx;
+  auto [client, broker] = fx.link();
+
+  std::vector<std::string> fields;
+  for (const char *field : {"35=3", "34=5", "49=BROKER", "52=20260101-00:00:00", "56=CLIENT",
+                            "45=4", "58=rejected"}) {
+    fields.emplace_back(field);
+  }
+  const std::string reject = make_frame(fields);
+  broker->write(reject);
+  REQUIRE(client->read_exactly(reject.size()) == reject);
+  REQUIRE(fx.waiter.wait_for("frame_forwarded", 1));
+
+  const auto events = fx.settle();
+  const auto observed = about(events, "frame_observed", 5);
+  REQUIRE(observed.size() == 1);
+  CHECK(observed.front().at("context").at("frame").at("msg_type") == "3");
+
+  // Negative control: an ordinary ExecutionReport is not mistaken for one.
+  CHECK(std::ranges::none_of(events, [](const nlohmann::json &event) {
+    if (event.at("type") != "frame_observed") {
+      return false;
+    }
+    const auto type = event.at("context").at("frame").at("msg_type").get<std::string>();
+    return type != "3";
+  }));
+}

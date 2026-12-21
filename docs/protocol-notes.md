@@ -122,3 +122,54 @@ executed 40, leaves 60, one execution. [steps 6 and 7]
   puts three application messages on the wire. The difference is the replay.
 - No sequence number is reset, and `141` is never sent.
 - The FileStore is not reinitialised between the disconnect and the recovery.
+
+## Scenario C/D: a business duplicate, which is a different thing entirely
+
+Recorded from `faulthex demo duplicate --client buggy`, SOH rendered as `|`.
+Nothing is injected and nothing disconnects: this is a healthy transport
+carrying one message too many.
+
+```
+-> 8=FIX.4.4|9=66|35=A|34=1|49=CLIENT|52=...57.880|56=BROKER|98=0|108=5|10=104|
+<- 8=FIX.4.4|9=66|35=A|34=1|49=BROKER|52=...57.881|56=CLIENT|98=0|108=5|10=105|
+-> 8=FIX.4.4|9=135|35=D|34=2|11=CLIENT-ORDER-001|21=1|38=100|40=2|44=10.00|
+   54=1|55=TEST|60=...57|10=191|
+<- 8=FIX.4.4|9=172|35=8|34=2|17=ACK-001|150=0|39=0|14=0|151=100|10=033|
+<- 8=FIX.4.4|9=190|35=8|34=3|17=TRADE-001|150=F|39=1|14=40|32=40|31=10.00|
+   151=60|10=172|
+<- 8=FIX.4.4|9=190|35=8|34=4|17=TRADE-001|150=F|39=1|14=40|32=40|31=10.00|
+   151=60|10=170|
+```
+
+Compare the last two frames with the replay in the recovery scenario above.
+They say the same business thing, and they are not the same event:
+
+| | session retransmission (B) | business duplicate (C/D) |
+|---|---|---|
+| MsgSeqNum (34) | the original, `3` | a new one, `4` |
+| PossDupFlag (43) | `Y` | absent |
+| OrigSendingTime (122) | the original 52 | absent |
+| Who produced it | the sending engine's store | the application |
+| Who may filter it | the session layer | nobody but the application |
+
+That last row is the whole scenario. A repeat of `34=3` would be discarded by
+QuickFIX before `fromApp` ever ran, and a test built on it would be measuring
+the engine's sequence handling rather than the client's deduplication. The
+duplicate here carries `34=4` and no `43`, so there is no session rule that
+could touch it: it reaches the application, and what happens next is the
+application's own doing.
+
+Which is why the experiment proves delivery before it looks at any ledger —
+two `frame_observed` events for `17=TRADE-001`, the second with a higher
+sequence and no PossDupFlag, both written downstream, and two trade reports
+counted by the client's `fromApp`. Only then does the outcome mean anything:
+
+- healthy: applied once. 40 executed, 60 leaves, one execution identity, two
+  reports received. Broker and client agree.
+- buggy: applied twice. 80 executed, 20 leaves, still one execution identity,
+  two reports received. The broker still says 40. `faulthex` exits 1.
+
+The buggy client reaches 80 by adding `32=40` twice, not by copying `14=40`.
+A client that assigned the reported `CumQty` to its own total would land on 40
+and look correct, and the negative control would prove the opposite of what it
+claims.

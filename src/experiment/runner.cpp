@@ -395,6 +395,31 @@ Progress drive_duplicate(Topology &topology, Clock::time_point deadline) {
 // Checks
 // ---------------------------------------------------------------------------
 
+/// Nothing was rejected by either engine (deviation C12).
+///
+/// A Reject(3) or BusinessMessageReject(j) means a message the experiment
+/// depends on was refused, and a scenario that quietly ends in rejections can
+/// still look tidy from the ledgers' side -- nothing applied twice because
+/// nothing arrived at all. Anti-vacuity: the run must have been about the
+/// messages it claims to be about.
+void check_nothing_was_rejected(Checklist &checks, const Records &records) {
+  std::vector<const Evidence::Record *> rejections;
+  for (const auto &record : records) {
+    if (!is_type(record, "frame_observed")) {
+      continue;
+    }
+    const auto msg_type = text(frame_of(record), "msg_type");
+    if (msg_type == "3" || msg_type == "j") {
+      rejections.push_back(&record);
+    }
+  }
+  checks.evidence(
+      "protocol.nothing_was_rejected",
+      "no Reject(35=3) or BusinessMessageReject(35=j) crossed the wire",
+      rejections.empty(), std::format("rejections observed: {}", rejections.size()),
+      ids(rejections));
+}
+
 /// True when the relay carried everything it decoded, on one connection that
 /// was never torn down. Shared by the scenarios that expect a healthy
 /// transport, because "the ledgers disagree" means nothing if the wire was
@@ -809,6 +834,7 @@ Outcome run(const Options &options) noexcept try {
     }
   }
 
+  check_nothing_was_rejected(checks, during);
   checks.evidence(
       "engines.reported_no_errors", "neither FIX engine rejected or failed to parse anything",
       broker_errors.empty() && client_errors.empty(),

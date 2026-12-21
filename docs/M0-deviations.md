@@ -20,13 +20,13 @@ Legend: **S** = simplification (removes planned work), **C** = correction
 | C3 | C | §3 | `find_package(QuickFIX)` is impossible; pinned FetchContent only | **done (M0.1)** |
 | C4 | S | §3 | Standalone Asio 1.39.0 instead of Boost.Asio | **done (M0.1)** |
 | C5 | C | §5.1.6 | Framing is length-driven; DATA-field rejection belongs to the metadata scanner | **done (M0.2)** |
-| C6 | C | §6 | `SendNextExpectedMsgSeqNum` must stay `N` | pending (M0.4) |
-| C7 | C | §6 | Broker `toApp` must never throw `DoNotSend` | pending (M0.4) |
+| C6 | C | §6 | `SendNextExpectedMsgSeqNum` must stay `N` | **done (M0.6)** |
+| C7 | C | §6 | Broker `toApp` must never throw `DoNotSend` | **done (M0.5)** |
 | C8 | L | §1.1, §2 | QuickFIX acceptor binds `INADDR_ANY`; loopback-only is not enforceable | **accepted** |
-| C9 | S | §6 | `FIX::MessageCracker` is not used; manual `MsgType` dispatch instead | pending (M0.4) |
-| C10 | C | §8 | Deadlines scale under sanitizers via `FAULTHEX_TIMEOUT_SCALE` | partial (M0.1: preset defined) |
-| C11 | C | §9, §10 | Assertions are classified `evidence` or `invariant` | pending (M0.6) |
-| C12 | C | §10 | Added anti-vacuity assertion: no `35=3` / `35=j` observed | pending (M0.6) |
+| C9 | S | §6 | `FIX::MessageCracker` is not used; manual `MsgType` dispatch instead | **done (M0.4)** |
+| C10 | C | §8 | Deadlines scale under sanitizers via `FAULTHEX_TIMEOUT_SCALE` | **done (M0.4)** |
+| C11 | C | §9, §10 | Assertions are classified `evidence` or `invariant` | **done (M0.6)** |
+| C12 | C | §10 | Added anti-vacuity assertion: no `35=3` / `35=j` observed | **done (M0.6)** |
 | C13 | — | §0, §4 | Repository created at M0.1; licence is Apache-2.0 | **done (M0.1)** |
 
 Two further deviations were discovered while executing M0.1 and are recorded as
@@ -42,6 +42,7 @@ C14 and C15.
 | C19 | C | §5.2 | The flush that precedes a close is bounded by a deadline | **done (M0.3R)** |
 | C20 | C | §5.2 | A throwing observer or predicate is a diagnosable close, and a throwing predicate fails closed | **done (M0.3R)** |
 | C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
+| C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
 
 ---
 
@@ -395,3 +396,74 @@ close; the socket shutdown aborts its write and the handler reports
 
 Three tests cover the distinction: a clean write, a suppressed frame, and a
 frame truncated by a peer that vanishes with a reset.
+
+
+## C6 — Closed: the flag is stated, not inherited
+
+Implemented in M0.6. `SendNextExpectedMsgSeqNum=N` is now written into both
+engines' settings rather than left to QuickFIX's default, and the recovery
+scenario asserts a ResendRequest actually crossed the wire
+(`recovery.resend_requested`). With the flag set the gap is negotiated through
+Logon tag 789 and no ResendRequest is ever emitted, so the scenario would
+finish green without the mechanism it exists to demonstrate ever running.
+Relying on a default for that is relying on nobody changing it.
+
+## C7 — Closed: the broker's `toApp` cannot refuse a resend
+
+Implemented in M0.4, demonstrated in M0.5. `BrokerEngine::toApp` copies what
+it is given, records a `PossDupFlag=Y` sighting, and returns. It throws
+nothing, so `Session::resend` never converts a stored ExecutionReport into a
+SequenceReset-GapFill. The M0.5 recovery evidence shows the replayed
+`35=8 34=3 43=Y 122=...` arriving intact, and a separate assertion rules out a
+gap fill carrying the lost sequence number.
+
+## C9 — Closed: manual MsgType dispatch
+
+Implemented in M0.4. Both engines read `MsgType(35)` from the header and
+dispatch on it; `FIX::MessageCracker` is not used. Only `35=8` is modelled on
+the client side and only `35=D` on the broker side, and anything else is
+recorded as an explicit fixture error rather than silently ignored -- which is
+how a test that drifts off the fixture fails instead of quietly measuring
+something else.
+
+## C11 — Closed: every check says what kind it is
+
+Implemented in M0.6. An experiment's checks carry a `CheckKind`:
+
+- `evidence` -- something the run must have observed for its verdict to mean
+  anything. A failed evidence check is an **ERROR**.
+- `invariant` -- a business property of the system under test. A failed
+  invariant check is a **FAIL**.
+
+Missing evidence outranks a violated invariant, always. A run that could not
+establish what happened has not proved a violation however suggestive its
+numbers are, and reporting it as FAIL would be exactly the false positive §10
+is written to prevent. The kind of every check is recorded in `summary.json`
+alongside its verdict and the journal event ids behind it.
+
+## C12 — Closed: a rejected run is not a quiet run
+
+Implemented in M0.6 as the `protocol.nothing_was_rejected` check, applied to
+every scenario. A `Reject(35=3)` or `BusinessMessageReject(35=j)` means a
+message the experiment depends on was refused, and a run that ends in
+rejections can still look tidy from the ledgers' side: nothing was applied
+twice because nothing arrived at all.
+
+Limitation, stated rather than glossed: no M0 scenario can produce a
+rejection, so the check has no end-to-end positive control. What is tested is
+the input it reads -- an integration test pushes a `35=3` frame through a
+journalled relay and pins that the journal records it as `msg_type: "3"`,
+with a negative control that an ordinary report is not mistaken for one.
+
+## C22 — A GCC 16 false positive, worked around once
+
+GCC 16.2.1 at `-O2` reports `-Wfree-nonheap-object` for a `std::vector<std::string>`
+temporary built from a braced list and passed to a helper, inside one Catch2
+test. The deallocation it objects to is the vector's own destructor; the
+"nonzero offset" is an artefact of the inlining chain, and no such call exists.
+
+Clang does not report it. The warning stays enabled project-wide -- it catches
+real mistakes -- and the single site is written with a named local instead.
+Silencing a whole warning class to accommodate one false positive would cost
+more than it saves. Contrast C15, where the false positive was inside a
+third-party header and could not be rewritten.

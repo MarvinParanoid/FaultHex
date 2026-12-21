@@ -3,11 +3,13 @@
 Protocol-aware chaos engineering laboratory for FIX integrations and electronic
 trading systems.
 
-> **Status: M0.3 of an M0 engineering spike.** This is not a product, not a
+> **Status: M0.6 of an M0 engineering spike.** This is not a product, not a
 > release, and not a general-purpose tool for third-party counterparties. What
 > is implemented today is the build foundation, the streaming FIX 4.4 frame
-> decoder, the loopback TCP relay and the one-shot fault. The FIX fixtures and
-> the experiments described in the specification do not exist yet.
+> decoder, the loopback TCP relay, the one-shot fault, the two QuickFIX
+> fixtures, the run journal, and the three demo experiments behind
+> `faulthex demo`. Everything is synthetic and loopback-bound; there is no
+> external SUT mode and no scenario language.
 
 ## Security and environment constraints
 
@@ -126,11 +128,63 @@ curl -sSL "https://codeload.github.com/<owner>/<repo>/tar.gz/<full-commit-sha>" 
 ```bash
 faulthex --version   # build provenance, including every dependency pin
 faulthex --help
+faulthex demo <scenario> --out DIR [--client healthy|buggy] [--timeout SECONDS]
 ```
 
-Experiment subcommands (`demo baseline | recovery | duplicate`) arrive in later
-M0 steps. They are deliberately absent rather than stubbed, so an unimplemented
-command exits with a usage error instead of a misleading result.
+### Experiments
+
+| Scenario | What happens | Expected |
+|---|---|---|
+| `baseline` | an order is acknowledged and filled once; nothing is injected | PASS |
+| `recovery` | the fill is suppressed on the wire; QuickFIX's own resend recovers it | PASS |
+| `duplicate` | the same execution is reported twice as two application messages | PASS |
+| `duplicate --client buggy` | same, against a client that omits business deduplication | **FAIL** |
+
+```bash
+faulthex demo baseline  --out runs/baseline                   # 0  PASS
+faulthex demo recovery  --out runs/recovery                   # 0  PASS
+faulthex demo duplicate --out runs/healthy                    # 0  PASS
+faulthex demo duplicate --client buggy --out runs/buggy       # 1  FAIL
+```
+
+`--client buggy` is the negative control and is accepted only for `duplicate`:
+the buggy client differs from the healthy one *only* in business
+deduplication, which no other scenario exercises. It still derives its total
+from `LastQty(32)` rather than copying the reported `CumQty(14)` — a client
+that copied `CumQty` would arrive at the right answer by accident and the
+control would prove the opposite of what it claims.
+
+`--out` is required and refuses a directory that already holds something.
+Overwriting a previous run would destroy the evidence the tool exists to
+produce.
+
+### Artifacts
+
+Every run writes, into `--out`:
+
+```
+events.jsonl   every evidence event in order, with ids and connection ids
+wire.c2b.fix   raw bytes, client -> broker, byte for byte as they crossed
+wire.b2c.fix   raw bytes, broker -> client
+manifest.json  what was run, against which pinned dependencies
+summary.json   the verdict, and every check behind it
+quickfix/      both engines' own FileStore and FileLog
+```
+
+`events.jsonl` distinguishes the stages a frame passes through, because
+conflating any two of them produces a confident claim nobody checked:
+`frame_observed`, `fault_decision`, `fault_injected`, `frame_enqueued`,
+`frame_forwarded`, `frame_write_failed` (with how many of how many bytes went
+out), `frame_abandoned`, `connection_close`. A completed local write is not
+evidence that the peer application received anything; only the client's ledger
+is.
+
+Each `frame_observed` event carries the offset and length of the frame in its
+raw stream file, so any claim can be checked against the original bytes.
+
+The terminal line, `summary.json`'s `status` and the exit code are one verdict
+rendered three times. A failure to write the artifact changes the verdict
+rather than being noted beside it.
 
 ### Exit codes
 
@@ -154,6 +208,8 @@ src/wire/     streaming FIX 4.4 frame decoder and the loopback TCP relay
 src/chaos/    the one-shot fault predicate
 src/model/    broker and client ledgers -- pure domain, no FIX, no sockets
 src/fixtures/ the QuickFIX acceptor and initiator, and FIX44 <-> domain mapping
+src/trace/    the run journal and the relay-to-journal adapter
+src/experiment/ the scenario runner and the pass/fail/error classification
 src/          library code and the CLI
 tests/        unit tests, plus integration tests over real loopback TCP
 ```
