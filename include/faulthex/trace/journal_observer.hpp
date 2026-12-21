@@ -11,6 +11,8 @@
 #include "faulthex/trace/journal.hpp"
 #include "faulthex/wire/proxy.hpp"
 
+#include <cstdint>
+
 #include <nlohmann/json_fwd.hpp>
 
 namespace faulthex::trace {
@@ -22,16 +24,37 @@ namespace faulthex::trace {
 
 [[nodiscard]] Stream stream_of(wire::Direction direction) noexcept;
 
-/// Records every relay event into a Journal, then forwards the call to an
-/// optional next observer.
+/// Receives each event as it is journalled, with the id it was given.
 ///
-/// Chaining matters for test discipline: the experiment's own assertions read
-/// a separate in-memory observer, so a journal that silently recorded nothing
-/// cannot make the assertions pass, and assertions that pass cannot by
-/// themselves vouch for the artifact.
+/// This is how a caller cites the exact artifact line that evidences a claim.
+/// It is handed the recorded context rather than the relay's arguments on
+/// purpose: a consumer that reads the journal's own content cannot assert
+/// something the artifact does not actually say.
+///
+/// Called on whatever thread recorded the event -- for relay events, the
+/// proxy's io thread. Implementations must not block and must not throw.
+class JournalListener {
+public:
+  JournalListener() = default;
+  JournalListener(const JournalListener &) = delete;
+  JournalListener &operator=(const JournalListener &) = delete;
+  JournalListener(JournalListener &&) = delete;
+  JournalListener &operator=(JournalListener &&) = delete;
+  virtual ~JournalListener() = default;
+
+  virtual void on_journal_event(
+      std::uint64_t event_id, std::string_view type, const nlohmann::json &context) = 0;
+};
+
+/// Records every relay event into a Journal and tells an optional listener
+/// what id each one got.
+///
+/// The listener seam matters for test discipline: an experiment that decides
+/// its verdict from the journalled events cannot pass on evidence that never
+/// reached the artifact.
 class JournalObserver final : public wire::ProxyObserver {
 public:
-  explicit JournalObserver(Journal &journal, wire::ProxyObserver *next = nullptr) noexcept;
+  explicit JournalObserver(Journal &journal, JournalListener *listener = nullptr) noexcept;
 
   void on_connection_open(wire::ConnectionId connection) override;
   void on_frame_observed(wire::ConnectionId, wire::Direction, const wire::Frame &) override;
@@ -52,8 +75,13 @@ public:
   void on_error(wire::ConnectionId, std::string_view detail) override;
 
 private:
+  /// Records one event and passes its id to the listener. The listener sees
+  /// the event before the next relay callback arrives, so ids stay in the
+  /// same order as the events they name.
+  void emit(std::string_view type, const nlohmann::json &context);
+
   Journal &journal_;
-  wire::ProxyObserver *next_;
+  JournalListener *listener_;
 };
 
 } // namespace faulthex::trace

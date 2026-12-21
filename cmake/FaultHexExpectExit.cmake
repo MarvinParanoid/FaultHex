@@ -14,6 +14,13 @@ if(NOT DEFINED FAULTHEX_COMMAND)
   message(FATAL_ERROR "FAULTHEX_COMMAND is required")
 endif()
 
+# A demo run refuses to reuse a non-empty directory, which is right for a real
+# run and wrong for a test that reruns. Removing it here, before the command,
+# keeps that refusal intact in the product.
+if(DEFINED FAULTHEX_CLEAN_DIR)
+  file(REMOVE_RECURSE "${FAULTHEX_CLEAN_DIR}")
+endif()
+
 execute_process(
   COMMAND ${FAULTHEX_COMMAND}
   RESULT_VARIABLE actual
@@ -25,4 +32,19 @@ if(NOT actual STREQUAL FAULTHEX_EXPECT_EXIT)
   message(STATUS "stdout:\n${out}")
   message(STATUS "stderr:\n${err}")
   message(FATAL_ERROR "expected exit ${FAULTHEX_EXPECT_EXIT}, got ${actual} from: ${FAULTHEX_COMMAND}")
+endif()
+
+# The exit code and the artifact must be the same verdict. Checking only the
+# code would let a run report PASS in the terminal and something else on disk.
+if(DEFINED FAULTHEX_EXPECT_STATUS)
+  set(summary "${FAULTHEX_CLEAN_DIR}/summary.json")
+  if(NOT EXISTS "${summary}")
+    message(STATUS "stdout:\n${out}")
+    message(FATAL_ERROR "no summary.json was written to ${FAULTHEX_CLEAN_DIR}")
+  endif()
+  file(READ "${summary}" summary_text)
+  string(JSON status GET "${summary_text}" "status")
+  if(NOT status STREQUAL FAULTHEX_EXPECT_STATUS)
+    message(FATAL_ERROR "summary.json says '${status}', expected '${FAULTHEX_EXPECT_STATUS}'")
+  endif()
 endif()

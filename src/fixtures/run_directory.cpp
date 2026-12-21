@@ -1,6 +1,8 @@
 #include "faulthex/fixtures/run_directory.hpp"
 
 #include <atomic>
+#include <initializer_list>
+#include <utility>
 #include <chrono>
 #include <format>
 #include <stdexcept>
@@ -23,6 +25,26 @@ std::filesystem::path RunDirectory::temporary_parent() {
   return std::filesystem::temp_directory_path() / "faulthex-tests";
 }
 
+namespace {
+
+/// Creates the store/log tree, refusing to reuse a non-empty directory.
+/// Deleting whatever happened to be there is not this fixture's call to make.
+void populate(
+    const std::filesystem::path &root, const std::initializer_list<std::filesystem::path> &dirs) {
+  if (std::filesystem::exists(root) && !std::filesystem::is_empty(root)) {
+    throw std::runtime_error(std::format("{} exists and is not empty", root.string()));
+  }
+  std::error_code ec;
+  for (const auto &dir : dirs) {
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+      throw std::runtime_error(std::format("cannot create {}: {}", dir.string(), ec.message()));
+    }
+  }
+}
+
+} // namespace
+
 RunDirectory::RunDirectory(
     const std::filesystem::path &parent, std::string run_name, OnDestroy on_destroy)
     : root_(parent / std::format("{}-{}-{}", run_name, ::getpid(), next_sequence())),
@@ -32,19 +54,12 @@ RunDirectory::RunDirectory(
   if (ec) {
     throw std::runtime_error(std::format("cannot create {}: {}", parent.string(), ec.message()));
   }
+  populate(root_, {client_store(), client_log(), broker_store(), broker_log()});
+}
 
-  // Refuse to reuse a non-empty directory. Deleting whatever happened to be
-  // there is not this fixture's call to make.
-  if (std::filesystem::exists(root_) && !std::filesystem::is_empty(root_)) {
-    throw std::runtime_error(std::format("{} exists and is not empty", root_.string()));
-  }
-
-  for (const auto &dir : {client_store(), client_log(), broker_store(), broker_log()}) {
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-      throw std::runtime_error(std::format("cannot create {}: {}", dir.string(), ec.message()));
-    }
-  }
+RunDirectory::RunDirectory(ExactPath, std::filesystem::path root, OnDestroy on_destroy)
+    : root_(std::move(root)), on_destroy_(on_destroy) {
+  populate(root_, {client_store(), client_log(), broker_store(), broker_log()});
 }
 
 RunDirectory::~RunDirectory() {

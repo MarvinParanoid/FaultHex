@@ -1,0 +1,74 @@
+#pragma once
+
+// The experiment's view of its own journal.
+//
+// Checks are evaluated against the events that were recorded, not against
+// the live objects that produced them. That is deliberate: a check that reads
+// the artifact's content cannot pass on evidence the artifact never received,
+// so "the test passed" and "the evidence exists" stop being separate claims.
+
+#include "faulthex/trace/journal.hpp"
+#include "faulthex/trace/journal_observer.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace faulthex::experiment {
+
+class Evidence final : public trace::JournalListener {
+public:
+  struct Record {
+    std::uint64_t id{};
+    std::string type;
+    nlohmann::json context;
+  };
+
+  explicit Evidence(trace::Journal &journal) noexcept : journal_(journal) {}
+
+  /// Records an experiment-level event -- something the runner knows that the
+  /// relay cannot see, such as an execution reaching the client's ledger.
+  std::uint64_t note(std::string_view type, nlohmann::json context);
+
+  void on_journal_event(
+      std::uint64_t id, std::string_view type, const nlohmann::json &context) override;
+
+  /// Blocks until a predicate over the recorded events holds, or the deadline
+  /// passes. The predicate is handed the records with the lock already held.
+  template <typename Pred>
+  [[nodiscard]] bool wait_until(Pred pred, std::chrono::steady_clock::time_point deadline) const {
+    std::unique_lock lock(mutex_);
+    return condition_.wait_until(lock, deadline, [&] { return pred(records_); });
+  }
+
+  [[nodiscard]] std::vector<Record> records() const {
+    const std::lock_guard lock(mutex_);
+    return records_;
+  }
+
+private:
+  void store(std::uint64_t id, std::string_view type, const nlohmann::json &context);
+
+  trace::Journal &journal_;
+  mutable std::mutex mutex_;
+  mutable std::condition_variable condition_;
+  std::vector<Record> records_;
+};
+
+/// Reading helpers over recorded events. They never throw on a missing or
+/// mistyped field; an event that does not carry what is asked for simply does
+/// not match, which keeps a malformed journal from being read as a pass.
+[[nodiscard]] bool is_type(const Evidence::Record &record, std::string_view type) noexcept;
+[[nodiscard]] std::string text(const nlohmann::json &object, std::string_view key);
+[[nodiscard]] std::uint64_t number(const nlohmann::json &object, std::string_view key);
+[[nodiscard]] bool flag(const nlohmann::json &object, std::string_view key);
+/// The "frame" sub-object of a frame event, or an empty object.
+[[nodiscard]] const nlohmann::json &frame_of(const Evidence::Record &record);
+
+} // namespace faulthex::experiment

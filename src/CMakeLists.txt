@@ -31,6 +31,10 @@ target_compile_definitions(faulthex_build_info PRIVATE
   FAULTHEX_FIX44_DICTIONARY="${FAULTHEX_FIX44_XML}"
 )
 
+# After faulthex::build_info: the experiment stamps every manifest with the
+# same provenance `--version` reports.
+add_subdirectory(experiment)
+
 add_executable(faulthex cli/main.cpp)
 faulthex_add_target_defaults(faulthex)
-target_link_libraries(faulthex PRIVATE faulthex::build_info)
+target_link_libraries(faulthex PRIVATE faulthex::build_info faulthex::experiment)

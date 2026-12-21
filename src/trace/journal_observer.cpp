@@ -55,16 +55,20 @@ Stream stream_of(wire::Direction direction) noexcept {
                                                       : Stream::broker_to_client;
 }
 
-JournalObserver::JournalObserver(Journal &journal, wire::ProxyObserver *next) noexcept
-    : journal_(journal), next_(next) {}
+JournalObserver::JournalObserver(Journal &journal, JournalListener *listener) noexcept
+    : journal_(journal), listener_(listener) {}
+
+void JournalObserver::emit(std::string_view type, const nlohmann::json &context) {
+  const std::uint64_t id = journal_.record(type, context);
+  if (listener_ != nullptr) {
+    listener_->on_journal_event(id, type, context);
+  }
+}
 
 void JournalObserver::on_connection_open(wire::ConnectionId connection) {
   nlohmann::json context;
   context["connection"] = static_cast<std::uint64_t>(connection);
-  journal_.record("connection_open", context);
-  if (next_ != nullptr) {
-    next_->on_connection_open(connection);
-  }
+  emit("connection_open", context);
 }
 
 void JournalObserver::on_frame_observed(wire::ConnectionId connection, wire::Direction direction,
@@ -77,40 +81,28 @@ void JournalObserver::on_frame_observed(wire::ConnectionId connection, wire::Dir
   context["wire"] = {{"stream", to_string(stream_of(direction))},
                      {"offset", span.offset},
                      {"length", span.length}};
-  journal_.record("frame_observed", context);
-  if (next_ != nullptr) {
-    next_->on_frame_observed(connection, direction, frame);
-  }
+  emit("frame_observed", context);
 }
 
 void JournalObserver::on_fault_decision(wire::ConnectionId connection, wire::Direction direction,
                                         const wire::FrameMeta &meta, wire::Decision decision) {
   nlohmann::json context = base(connection, direction, meta);
   context["decision"] = wire::to_string(decision);
-  journal_.record("fault_decision", context);
-  if (next_ != nullptr) {
-    next_->on_fault_decision(connection, direction, meta, decision);
-  }
+  emit("fault_decision", context);
 }
 
 void JournalObserver::on_fault_injected(wire::ConnectionId connection, wire::Direction direction,
                                         const wire::FrameMeta &meta, std::string_view bytes) {
   nlohmann::json context = base(connection, direction, meta);
   context["suppressed_bytes"] = bytes.size();
-  journal_.record("fault_injected", context);
-  if (next_ != nullptr) {
-    next_->on_fault_injected(connection, direction, meta, bytes);
-  }
+  emit("fault_injected", context);
 }
 
 void JournalObserver::on_frame_enqueued(wire::ConnectionId connection, wire::Direction direction,
                                         const wire::FrameMeta &meta, std::size_t bytes) {
   nlohmann::json context = base(connection, direction, meta);
   context["bytes"] = bytes;
-  journal_.record("frame_enqueued", context);
-  if (next_ != nullptr) {
-    next_->on_frame_enqueued(connection, direction, meta, bytes);
-  }
+  emit("frame_enqueued", context);
 }
 
 void JournalObserver::on_frame_forwarded(wire::ConnectionId connection, wire::Direction direction,
@@ -120,10 +112,7 @@ void JournalObserver::on_frame_forwarded(wire::ConnectionId connection, wire::Di
   // "written" names what actually happened: the local write completed. It is
   // not a claim that the peer application received anything.
   context["written"] = bytes;
-  journal_.record("frame_forwarded", context);
-  if (next_ != nullptr) {
-    next_->on_frame_forwarded(connection, direction, meta, bytes);
-  }
+  emit("frame_forwarded", context);
 }
 
 void JournalObserver::on_frame_write_failed(wire::ConnectionId connection,
@@ -137,10 +126,7 @@ void JournalObserver::on_frame_write_failed(wire::ConnectionId connection,
   // The distinction C21 exists for: a frame that went out in part is not a
   // suppressed frame, and the peer's socket holds the difference.
   context["partial"] = written > 0 && written < expected;
-  journal_.record("frame_write_failed", context);
-  if (next_ != nullptr) {
-    next_->on_frame_write_failed(connection, direction, meta, written, expected, reason);
-  }
+  emit("frame_write_failed", context);
 }
 
 void JournalObserver::on_frame_abandoned(wire::ConnectionId connection, wire::Direction direction,
@@ -148,10 +134,7 @@ void JournalObserver::on_frame_abandoned(wire::ConnectionId connection, wire::Di
   nlohmann::json context = base(connection, direction, meta);
   context["bytes"] = bytes;
   context["written"] = 0;
-  journal_.record("frame_abandoned", context);
-  if (next_ != nullptr) {
-    next_->on_frame_abandoned(connection, direction, meta, bytes);
-  }
+  emit("frame_abandoned", context);
 }
 
 void JournalObserver::on_connection_close(wire::ConnectionId connection, wire::CloseReason reason,
@@ -160,20 +143,14 @@ void JournalObserver::on_connection_close(wire::ConnectionId connection, wire::C
   context["connection"] = static_cast<std::uint64_t>(connection);
   context["reason"] = wire::to_string(reason);
   context["detail"] = detail;
-  journal_.record("connection_close", context);
-  if (next_ != nullptr) {
-    next_->on_connection_close(connection, reason, detail);
-  }
+  emit("connection_close", context);
 }
 
 void JournalObserver::on_error(wire::ConnectionId connection, std::string_view detail) {
   nlohmann::json context;
   context["connection"] = static_cast<std::uint64_t>(connection);
   context["detail"] = detail;
-  journal_.record("proxy_error", context);
-  if (next_ != nullptr) {
-    next_->on_error(connection, detail);
-  }
+  emit("proxy_error", context);
 }
 
 } // namespace faulthex::trace

@@ -7,6 +7,7 @@
 // inherits another's store. Reusing a store would make a recovery look like a
 // success that the previous run had already paid for.
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -23,6 +24,10 @@ class RunDirectory {
 public:
   enum class OnDestroy : std::uint8_t { keep, remove };
 
+  /// Tag for "this exact path, no generated suffix", which is what a
+  /// caller-supplied --out directory has to be.
+  struct ExactPath {};
+
   /// Creates a uniquely named directory under `parent`. Fails loudly if the
   /// path exists and is not empty -- overwriting someone's data to make a test
   /// pass is never the right trade.
@@ -30,6 +35,11 @@ public:
       const std::filesystem::path &parent,
       std::string run_name,
       OnDestroy on_destroy = OnDestroy::keep);
+
+  /// Uses `root` verbatim. Same refusal to reuse a non-empty directory: an
+  /// experiment that overwrote somebody's previous artifacts would destroy
+  /// the evidence it exists to produce.
+  RunDirectory(ExactPath, std::filesystem::path root, OnDestroy on_destroy = OnDestroy::keep);
 
   ~RunDirectory();
 
