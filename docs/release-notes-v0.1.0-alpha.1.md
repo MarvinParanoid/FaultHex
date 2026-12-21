@@ -138,10 +138,40 @@ avoids it, and the dependency is not patched. Details and an upstream plan:
 
 **C23 — CI builds on the compiler floor, not the development toolchain.**
 Development is on GCC 16.2.1 and Clang 23.1.7. GitHub's `ubuntu-24.04` image
-carries neither, so CI builds with GCC 14 and Clang 18 — the floor CMake
+carries neither, so CI builds with GCC 14 and Clang 19 — the floor CMake
 enforces. CI proves the project builds and passes *on the floor*; the newer
 toolchains are covered by local runs only. Warning gates are not relaxed for
 CI.
+
+This workflow ran for the first time when the repository was published, and it
+earned its place immediately. It found three things:
+
+- the stated Clang floor of 18 was wrong — libstdc++ switches `<expected>` off
+  unless the compiler reports `__cpp_concepts` as `202002L`, which Clang did
+  not do until 19;
+- a dangling pointer in `Journal::finish()`, which GCC 14 diagnoses and GCC
+  16, Clang and both sanitizer builds do not;
+- the UndefinedBehaviorSanitizer gate had been narrower than its name. The
+  `vptr` check is in the `undefined` group on Clang 19 and not on the Clang 23
+  used for development, so it had never run. Naming it explicitly surfaced
+  **QF-02** (below).
+
+The first two are fixed in this release. The build now proves its toolchain by
+compiling a program that uses `std::expected`, `std::format` and `std::print`
+before it builds anything else, because a version number cannot see a compiler
+paired with an older standard library. Details in `docs/M0-deviations.md`
+under C23.
+
+**QF-02 — QuickFIX accesses objects through types they do not have.** Two
+sites, `Session.cpp:664` and `fix44/Message.h:70`, both on the path every FIX
+session takes, both undefined behaviour, neither with a FaultHex frame above
+it. They are excluded from the `vptr` check by
+`tests/data/ubsan-ignorelist.txt` — that check only, that dependency only,
+with the exclusion's scope verified in both directions: a deliberate violation
+in third-party code is not reported, one in FaultHex's own code still is.
+Nothing is hidden and nothing is fixed; the defects are upstream's, and like
+QF-01 they block an external pilot. See
+`docs/upstream/QF-02-quickfix-type-confusion.md`.
 
 **C24 — known issues carried forward.** Ten findings from the M0.7 control
 review were deliberately not fixed, each with a reason, a priority and a
@@ -176,7 +206,7 @@ corporate pilot.
 |---|---|
 | GCC 16.2.1 — build + CTest | 0 warnings · 144/144 |
 | Clang 23.1.7 — build + CTest | 0 warnings · 144/144 |
-| Clang ASan+UBSan — CTest | 144/144, no sanitizer reports, no suppressions |
+| Clang ASan+UBSan (incl. `vptr`) — CTest | 144/144, no sanitizer reports; one exclusion, `vptr` only, QuickFIX only (QF-02) |
 | Whole-binary runs (each binary as one process) | unit 75 cases / 20 589 assertions · integration 51 cases |
 | ThreadSanitizer — unit binary | 75 cases / 20 589 assertions, **0 warnings** |
 | ThreadSanitizer — integration binary | 50 cases pass; 119 races, all inside QuickFIX (QF-01) |

@@ -1,0 +1,36 @@
+# UndefinedBehaviorSanitizer ignorelist.
+#
+# POLICY: identical to tests/data/lsan.supp. This file may only exclude code
+# inside pinned third-party dependencies. Excluding FaultHex's own code to turn
+# a gate green is prohibited (spec section 10). Every entry must name the
+# upstream component, the check, and the reason, and must be cross-referenced
+# from docs/M0-deviations.md.
+#
+# The section header restricts every entry below it to the vptr check alone.
+# AddressSanitizer and the rest of UndefinedBehaviorSanitizer still instrument
+# the excluded files, so this narrows one check in one dependency rather than
+# switching anything off.
+#
+# Scope was verified both ways before this file was adopted: with these
+# patterns in place, a deliberate vptr violation in a third-party file is not
+# reported, and a deliberate vptr violation in a first-party file still is.
+# The match is on the file the code is written in, so it covers a dependency's
+# headers when they are included into our own translation units -- which is
+# where one of the two reports below comes from.
+
+[vptr]
+
+# QuickFIX v1.16.0 -- QF-02. Two type-confusion sites, both reachable from an
+# ordinary session:
+#
+#   src/C++/Session.cpp:664          a member call through a FIX::UInt64Field
+#                                    reference bound to a FIX::FieldBase object
+#   include/quickfix/fix44/Message.h:70
+#                                    a downcast of FIX::Header to a nested
+#                                    Header the object was never created as
+#
+# Both are undefined behaviour in the dependency, not in FaultHex: no FaultHex
+# frame appears above them. FaultHex cannot avoid them -- they are on the path
+# every FIX session takes -- and the pin is not patched. Details and an
+# upstream plan: docs/upstream/QF-02-quickfix-type-confusion.md.
+src:*quickfix-src/*

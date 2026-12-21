@@ -43,7 +43,7 @@ C14 and C15.
 | C20 | C | §5.2 | A throwing observer or predicate is a diagnosable close, and a throwing predicate fails closed | **done (M0.3R)** |
 | C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
 | C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
-| C23 | L | §10 | CI builds on GCC 14 / Clang 18, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
+| C23 | L | §10 | CI builds on GCC 14 / Clang 19, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
 
 ---
 
@@ -473,24 +473,98 @@ third-party header and could not be rewritten.
 ## C23 — CI builds on the floor, not on the development toolchain
 
 FaultHex is developed against GCC 16.2.1 and Clang 23.1.7. GitHub's
-`ubuntu-24.04` image carries neither and can install neither, so the workflow
-builds with the newest it can get: GCC 14 and Clang 18.
+`ubuntu-24.04` image carries neither, so the workflow builds on the floor
+`CMakeLists.txt` states: **GCC 14 and Clang 19**.
 
-That is the floor `CMakeLists.txt` now states, and the floor is set by
-`<print>`, which libstdc++ gained in GCC 14. A toolchain below it fails at
-configure time with one sentence instead of several hundred lines of template
-diagnostics from the first missing header.
+What CI proves is that the project builds and passes **on the floor**. It does
+not prove anything about GCC 16 or Clang 23; those are covered only by local
+runs, and the M0.7 report says which results came from where. Warning gates
+are not relaxed for CI -- `FAULTHEX_WERROR=ON` is passed explicitly in every
+job -- so a warning only the older compiler emits fails the build rather than
+being waved through.
 
-What CI therefore proves is that the project builds and passes **on the
-floor**. It does not prove anything about GCC 16 or Clang 23; those are
-covered only by local runs, and the M0.7 report says which results came from
-where. Warning gates are not relaxed for CI -- `FAULTHEX_WERROR=ON` is passed
-explicitly in every job -- so a warning that only GCC 14 emits will fail the
-build rather than being waved through.
+### What running it the first time cost, and found
 
-Known consequence, stated rather than discovered later: the workflow has
-never executed, because publication is not yet authorised. Its first run will
-be its first test.
+Until the repository was published this workflow had never executed. The first
+run was red in all four jobs, and none of them had failed for the reason the
+job was testing.
+
+`CMakePresets.json` pins `CMAKE_CXX_COMPILER` to the unversioned `g++` and
+`clang++`, and a preset cache variable outranks `CC` and `CXX` from the
+environment, so the compiler each job installed was never used. On
+`ubuntu-24.04` the unversioned names are **gcc 13.2.0** and **clang 18.1.3**,
+both below the floor. Each job now names its compiler on the command line --
+the one place that outranks a preset -- and then asserts against
+`CMakeCache.txt` that CMake resolved the one it asked for. A job that cannot
+say which compiler it used cannot support a claim about a floor.
+
+With the right compilers, two real defects surfaced:
+
+- **The stated Clang floor of 18 was wrong.** libstdc++ guards `<expected>`
+  with `(__cplusplus >= 202100L) && (__cpp_concepts >= 202002L)`, and Clang
+  reported `__cpp_concepts` as `201907L` until 19. Under Clang 18 the header
+  is found, is included, and declares nothing. The floor is now 19. The macro
+  is **not** redefined to work around this: a feature-test macro that lies
+  hides an incompatibility instead of stating it.
+
+- **A dangling pointer in `Journal::finish()`**, reported by GCC 14 as
+  `-Wdangling-pointer`. Selecting between two `std::initializer_list` prvalues
+  in the range of a range-based `for` extends the lifetime of the list object
+  but not of the backing array it points into; the loop body then read through
+  pointers into a destroyed temporary. GCC 16 and Clang do not diagnose it,
+  which is why it passed every local gate, both sanitizer builds included --
+  in practice the stack slot still held the right values. Fixed by giving the
+  pointers a named array with automatic storage duration. No runtime test is
+  relied on to catch it, for the same reason it went unnoticed; the GCC 14
+  build is the gate.
+
+- **The sanitizer gate was narrower than its name.** The preset asks for
+  `-fsanitize=address,undefined`. On Clang 19 the `undefined` group contains
+  the `vptr` check; on the Clang 23 development runs it does not. Verified on
+  the development machine with a deliberate bad downcast: under
+  `-fsanitize=undefined` it is not reported and the binary contains no `vptr`
+  handlers at all, while under `-fsanitize=vptr` it is. Every local "ASan+UBSan,
+  zero reports" was therefore true of the checks being performed and quieter
+  than it sounded. The preset now names `vptr` explicitly, so the gate no
+  longer changes meaning with the compiler. Enabling it surfaced **QF-02**,
+  two type-confusion sites inside QuickFIX; see C25.
+
+A version comparison alone could not have caught the Clang problem: it cannot
+see a compiler paired with a standard library older than itself, which was the
+actual failure mode. Configuration therefore compiles a program using
+`std::expected`, `std::format` and `std::print` before building anything, and
+stops with a diagnosis naming the compiler, its path and the standard. The
+probe was checked both ways -- it compiles at C++23 and fails at C++17 -- so a
+pass means something.
+
+There is now one sanitizer exclusion, where before there were none:
+`tests/data/ubsan-ignorelist.txt` excludes `*quickfix-src/*` from the `vptr`
+check alone, under the policy already governing `tests/data/lsan.supp`. Its
+scope was checked in both directions -- a deliberate violation in third-party
+code is not reported, one in first-party code still is -- and QF-02 records
+what it does not do. `tests/data/lsan.supp` remains empty.
+
+### Combinations actually verified
+
+| toolchain | standard library | where | result |
+|---|---|---|---|
+| GCC 14.2.0 | libstdc++ 14 | CI, `ubuntu-24.04` | builds, 144/144, both whole-binary gates, demo exit codes |
+| Clang 19 | libstdc++ 14 (from `g++-14`) | CI, `ubuntu-24.04` | builds, 144/144, both whole-binary gates, demo exit codes |
+| Clang 19 + ASan/UBSan | libstdc++ 14, `libclang-rt-19-dev` | CI, `ubuntu-24.04` | builds, 144/144, no sanitizer reports |
+| GCC 16.2.1 | libstdc++ 16 | local | builds, 144/144 |
+| Clang 23.1.7 | libstdc++ 16 | local | builds, 144/144, ASan+UBSan clean |
+
+Known **not** to work, and refused at configure time: Clang ≤ 18 against
+libstdc++, and GCC ≤ 13. The sanitizer runtimes are a separate Ubuntu package
+(`libclang-rt-19-dev`); without it the configure probe fails rather than the
+link, which is the earlier and clearer of the two.
+
+That prediction has now been paid. This section recorded, before publication,
+that the workflow had never executed and that its first run would be its first
+test. It was, it was red four times over, and it found a real bug in shipped
+code that every local gate had passed. The cost of a CI gate that has never
+run is not that it might be broken; it is that nothing it was supposed to
+prove has been proved.
 
 
 ## C24 — What the M0.7 control review found and did not fix
@@ -581,6 +655,14 @@ wall clock. The help text said "the whole run" and now says what it means.
 > **Tracked as QF-01** in `docs/upstream/QF-01-quickfix-thread-safety.md`,
 > with the reproducer plan and an estimate of the upstream fix. QF-01 is a
 > blocking item before any external corporate pilot.
+>
+> **A second, unrelated defect class in the same dependency is tracked as
+> QF-02** in `docs/upstream/QF-02-quickfix-type-confusion.md`: two sites where
+> QuickFIX accesses an object through a type it does not have, found by
+> UndefinedBehaviorSanitizer's `vptr` check on the first CI run. QF-02 is
+> blocking on the same terms. The same section records that the check had
+> never run locally, because `vptr` left the `undefined` group between Clang
+> 19 and Clang 23 — so a gate reported as clean had not been performing it.
 
 
 ThreadSanitizer reports 119 data races in the integration binary. Every one

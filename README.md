@@ -81,8 +81,20 @@ everything into a scenario and decides what the result means.
 
 ## Quick start
 
-Requirements: Linux x86_64, GCC ≥ 14 or Clang ≥ 18 with C++23, CMake ≥ 3.25,
-Ninja. Network access at **configure time only**, to fetch pinned dependencies;
+Requirements: Linux x86_64, CMake ≥ 3.25, Ninja, and one of
+
+- **GCC ≥ 14** — the floor is `<print>`, which libstdc++ gained in 14;
+- **Clang ≥ 19** with a **libstdc++ from GCC ≥ 14**. Clang on Linux compiles
+  against libstdc++, which switches `<expected>` off unless the compiler
+  reports `__cpp_concepts` as `202002L` or higher — Clang said `201907L` until
+  19. Installing a newer Clang alone is not enough if the GCC it picks up is
+  older.
+
+Configuration compiles a short program using `std::expected`, `std::format`
+and `std::print` before it builds anything, so an unusable pairing stops there
+with a diagnosis rather than failing later inside a header.
+
+Network access at **configure time only**, to fetch pinned dependencies;
 nothing is downloaded while tests run.
 
 ```bash

@@ -63,8 +63,13 @@ listening socket that outlives the run.
 
 - **TSan cannot gate the integration binary.** A real race in FaultHex code
   would still be findable, but it would have to be picked out of 119 upstream
-  reports. No suppression file is written: suppressing someone else's bug is
-  not a clean run, and a suppression that is never revisited becomes a lie.
+  reports. No ThreadSanitizer suppression file is written: suppressing
+  someone else's bug is not a clean run, and a suppression that is never
+  revisited becomes a lie. (A narrow exclusion was later adopted for one
+  UndefinedBehaviorSanitizer check, for the reasons set out in
+  [QF-02](QF-02-quickfix-type-confusion.md). It is a different sanitizer, a
+  different defect class, and it is scoped to one check in one dependency with
+  its reach verified in both directions. TSan here is untouched.)
 - **A run can die with a signal instead of an exit code.** The crash is in
   `shut_down()`, before `summary.json` is written, so there is no artifact to
   mislead anyone and no exit code claiming a verdict. A crashed run looks
