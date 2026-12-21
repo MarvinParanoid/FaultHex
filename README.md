@@ -139,6 +139,11 @@ faulthex 0.0.1 | scenario baseline | client healthy | timeout 60s
   [ok] invariant broker.executes_once                     executions=1 executed_qty=40 exec_ids=1
   [ok] invariant client.counts_execution_once             applied=1 executed_qty=40 leaves_qty=60 received_reports=1 unique_exec_ids=1
   [ok] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=40 leaves=60
+  [ok] invariant ledgers.order_identity_agrees            broker CLIENT-ORDER-001/BROKER-001 TEST qty 100 | client CLIENT-ORDER-001/BROKER-001 TEST qty 100
+  [ok] invariant ledgers.order_status_agrees              broker PartiallyFilled | client PartiallyFilled
+  [ok] invariant ledgers.execution_ids_agree              broker [TRADE-001] | client [TRADE-001]
+  [ok] invariant client.reported_cum_qty_agrees           the broker's last claimed CumQty was 40; the client accumulated 40 from LastQty
+  [ok] invariant client.accounting_is_self_consistent     applied=1 distinct execution ids=1
   [ok] evidence  protocol.nothing_was_rejected            rejections observed: 0
   [ok] evidence  evidence.complete                        37 events kept
   [ok] evidence  engines.reported_no_errors               broker errors=0 client errors=0
@@ -171,11 +176,30 @@ c2b  35=2|7=3|16=0|…                  ResendRequest, sent by the client's engi
 b2c  35=8|34=3|43=Y|122=…|17=TRADE-001|150=F|14=40|32=40|…        the replay
 ```
 
-The verdict rests on each link separately — the fault fired, not one byte of
-the original was written, the session really reconnected, the engine asked for
-the range covering the gap, the replay carried `PossDupFlag`, the client
-applied it exactly once — because "the two ledgers agree" on its own is worth
-nothing. Ledgers also agree when the fault never fired.
+The verdict is a chain, and each link is established against the one before
+it — because "the two ledgers agree" is worth nothing on its own. Ledgers also
+agree when the fault never fired, when the client reconnected for an unrelated
+reason, and when the replay the relay decoded was never written to anyone.
+
+```console
+  [ok] evidence  fault.suppressed_the_original            fault_injected events for TRADE-001: 1
+  [ok] evidence  fault.nothing_was_written                connection=1 seq=3 forwarded_b2c=4 partial_writes=0
+  [ok] evidence  session.reconnected                      connection 1 closed: fault_injected; reconnected as 2
+  [ok] evidence  recovery.resend_requested                ResendRequests: 1 (conn 2 [3,0]); gap at seq 3 on connection 2
+  [ok] evidence  recovery.replay_is_well_formed           ExecutionReport(TRADE-001) frames observed b2c: 2; retransmission after the request on connection 2: seq 3
+  [ok] evidence  recovery.replay_was_delivered            ExecutionReport(TRADE-001) frames forwarded b2c: 1; the retransmission was written downstream
+  [ok] evidence  recovery.native_replay                   requested=2 sent=3 resent=1 replayed_seq=3 lost_seq=3
+  [ok] evidence  transport.only_expected_disruption       observed=9 forwarded=8 suppressed=1 abandoned=0 write_failed=0 errors=0 closes=[fault_injected]
+```
+
+The fault took frame 3 on connection 1; connection 1 closed *after that*, and
+the close says `fault_injected`; a *different* connection opened after that
+close; the `ResendRequest` covering sequence 3 was seen on *that* connection,
+*after* it opened; the retransmission arrived on it *after* the request; and
+it was written downstream, not merely decoded. Only orderings the network
+already guarantees are asserted — a client cannot ask for a gap on a
+connection that does not exist yet, and a broker cannot answer a request it
+has not received.
 
 ### duplicate — a business duplicate, which is a different thing
 
@@ -209,15 +233,18 @@ the engine, not the ledger arithmetic.
 
 ```console
 $ faulthex demo duplicate --out runs/healthy ; echo "exit=$?"
-  [ok] invariant client.counts_execution_once   applied=1 executed_qty=40 leaves_qty=60 received_reports=2 unique_exec_ids=1
+  [ok] invariant client.counts_execution_once             applied=1 executed_qty=40 leaves_qty=60 received_reports=2 unique_exec_ids=1
+  [ok] invariant client.reported_cum_qty_agrees           the broker's last claimed CumQty was 40; the client accumulated 40 from LastQty
+  [ok] invariant client.accounting_is_self_consistent     applied=1 distinct execution ids=1
 PASS: duplicate: every invariant held
 exit=0
 
 $ faulthex demo duplicate --client buggy --out runs/buggy ; echo "exit=$?"
-  [XX] invariant client.counts_execution_once   applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
-FAIL: duplicate: invariant client.counts_execution_once does not hold -- expected
-that the client application counted the execution exactly once; observed
-applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
+  [XX] invariant client.counts_execution_once             applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
+  [XX] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=80 leaves=20
+  [XX] invariant client.reported_cum_qty_agrees           the broker's last claimed CumQty was 40; the client accumulated 80 from LastQty
+  [XX] invariant client.accounting_is_self_consistent     applied=2 distinct execution ids=1
+FAIL: duplicate: invariant client.counts_execution_once does not hold -- expected that the client application counted the execution exactly once; observed applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
 exit=1
 ```
 

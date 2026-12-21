@@ -5,6 +5,24 @@
 // They do not share a base class, a mutex or a field. The whole point of the
 // experiment is that broker truth and client truth can disagree, so anything
 // that made them agree by construction would make the oracle worthless.
+//
+// Three rules hold on both sides, and the checks in the experiment lean on
+// all three:
+//
+//   * Nothing moves until a report is accepted. A report that is refused, or
+//     recognised as a repeat of one already accepted, leaves the snapshot
+//     exactly as it was -- the delivery counter below excepted, which is
+//     about the wire and not about the position.
+//   * An identity, once spent, means one thing. The broker will not issue two
+//     reports under one ExecID; the client will not accept two different
+//     stories under one.
+//   * The position only moves forward. A report that describes an older state
+//     of the order -- a late acknowledgement, above all -- does not roll it
+//     back.
+//
+// The fixture models *partial* fills. A fill that would close the order is
+// refused by both ledgers, because OrdStatus here has no Filled to put it in.
+// See deviation C26.
 
 #include "faulthex/model/order.hpp"
 
@@ -52,13 +70,22 @@ struct ClientSnapshot {
   /// Executions applied to the quantity. For a correct client this equals
   /// unique_exec_ids.size(); for the buggy one it deliberately does not.
   std::size_t applied_execution_count{};
-  /// Trade reports delivered by the engine, duplicates included. A wire-level
-  /// count, kept separate so "received twice" and "applied twice" stay
-  /// distinguishable.
+  /// Trade reports delivered by the engine for this order: all of them,
+  /// duplicates and reports the ledger went on to refuse included. A
+  /// wire-level count, moved before any judgement about the report, and kept
+  /// separate so that "received twice", "applied twice" and "refused twice"
+  /// stay three different things. No business total ever reads it.
   std::size_t received_trade_report_count{};
   std::vector<std::string> unique_exec_ids;
   OrdStatus order_status{OrdStatus::PendingNew};
   /// The running total the counterparty claimed, never used as our own.
+  ///
+  /// Specifically: the CumQty of the last report this ledger *accepted*. A
+  /// refused report does not move it, a repeat does not move it, and a late
+  /// acknowledgement arriving after an execution does not move it either --
+  /// all three would otherwise replace a current claim with a stale or
+  /// invented one, and `client.reported_cum_qty_agrees` compares this against
+  /// the client's own LastQty sum.
   Quantity last_reported_cum_qty{};
 
   /// Compared whole, so that "the refusal changed nothing" is one
@@ -119,6 +146,11 @@ private:
   BrokerSnapshot state_;
   /// Every report this broker has issued, by execution identity, so a
   /// reissue repeats what was actually said rather than rebuilding it.
+  ///
+  /// It is also the register of spent identities, and the only one: both the
+  /// acknowledgement and the executions live here, and an identity already in
+  /// it cannot be spent again. `unique_exec_ids` in the snapshot is the trade
+  /// subset of it, written in the same commit block under the same lock.
   std::map<std::string, ExecutionReport> issued_;
 };
 
@@ -170,8 +202,15 @@ private:
   mutable std::mutex mutex_;
   ClientMode mode_;
   ClientSnapshot state_;
-  /// Every execution identity seen, with the content it carried, so a second
-  /// report that disagrees is an error rather than a silent skip.
+  /// Every execution identity this ledger *accepted*, with the content it
+  /// carried, so a second report that disagrees is an error rather than a
+  /// silent skip.
+  ///
+  /// Accepted, and not merely seen: a report that was refused never spent its
+  /// identity, so a corrected report sent under the same ExecID is a first
+  /// acceptance rather than a conflict. Remembering refused identities would
+  /// let one malformed message permanently bar the correct execution behind
+  /// it, which is a violation this harness would have manufactured itself.
   std::map<std::string, ExecutionReport> seen_;
 };
 

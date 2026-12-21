@@ -44,6 +44,7 @@ C14 and C15.
 | C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
 | C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
 | C23 | L | §10 | CI builds on GCC 14 / Clang 19, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
+| C26 | L | §6, §9 | The fixture models partial fills only; a fill that would close the order is refused by both ledgers | **accepted (M0.8)** |
 
 ---
 
@@ -717,3 +718,64 @@ dependency, and dependency pins are not changed without agreement.
   crashed.
 - Anything built on this engine inherits the defect. It belongs in any
   pre-pilot assessment, and upstream should be told.
+
+## C26 — The fixture models partial fills, and says so
+
+Raised by the M0.8 review as FH-R04.
+
+`OrdStatus` in this model has three values: `PendingNew`, `New`,
+`PartiallyFilled`. There is no `Filled`, because §6 asks for one synthetic
+order and one partial fill, and nothing in M0 needs an order to complete.
+
+Until M0.8 `BrokerLedger::record_trade` set `PartiallyFilled` unconditionally,
+so a fill of the whole order went out as `LastQty 100, CumQty 100, LeavesQty
+0, OrdStatus PartiallyFilled` -- a report that contradicts itself. Worse for a
+tool whose job is comparing two sides: both ledgers would have agreed about
+it, because both would have been wrong the same way, and the new
+`ledgers.order_status_agrees` would have compared two identical lies.
+
+**What the model does now.** A fill that would take the executed total to the
+ordered quantity is refused, with `LedgerErrorKind::unsupported_fill`, before
+any state moves. Both ledgers do it: the broker will not produce such a
+report, and the client will not account for one. Of 100 ordered, 99 is a
+partial fill and 100 is refused; the boundary moves as executions accumulate,
+so consecutive partials work right up to the last unit.
+
+**Why not add `Filled`.** It is not one enumerator. It is a new `OrdStatus` on
+the wire, in the FIX 4.4 mapping both ways, in both ledgers, in the status
+invariant and in the oracle -- and it would need its own scenarios to be worth
+anything. That is M1 work. The alternative chosen here costs one error kind
+and states a real limit of the fixture rather than hiding it behind a status
+that does not mean what it says.
+
+**The limit, stated.** FaultHex M0 cannot express a completed order. Any
+experiment that needs one -- a fill-or-kill, a closing execution, an order
+whose lifecycle ends -- is out of scope until `Filled` is modelled properly.
+
+## C27 — What the M0.8 review found, and what it did not change
+
+The external review of `fc3e5ee` raised seven findings. Six were confirmed
+against the source and fixed (FH-R01 … FH-R07, one of them -- FH-R05 -- an
+insufficiency rather than a defect); the property tests written for M0.8 then
+found a seventh case of FH-R01 that the review had not described. The full
+account is in `docs/M0.8-review.md`.
+
+Three things are deliberately not changed, and are recorded here so that they
+are limitations rather than oversights.
+
+**The `leaves == original - executed` identity is not a run check.** Both
+ledgers compute `leaves_qty` by subtracting, so on a run it is arithmetic
+rather than evidence and cannot fail. It is pinned as a property of the ledger
+types in the unit tests, where it can.
+
+**A frame whose `poss_dup` field is absent reads as an original.** The journal
+always writes the field and the fault predicate requires it to be clear, so no
+M0 path produces one; but `flag()` cannot tell "absent" from "false", and this
+is the one place where that collapse fails open rather than closed. The
+equivalent risk for numbers was already closed by `integer_at` (M0.7).
+
+**`unique_exec_ids` still duplicates part of `issued_` in the broker.** After
+FH-R03 the two cannot diverge -- both are written in one commit block under
+one lock, and `issued_` alone decides whether an identity may be spent -- but
+the broker does still hold the trade identities twice. Collapsing them is a
+refactor M0.8 did not need and did not do.

@@ -1,4 +1,4 @@
-# M1.0 backlog — carried from the M0.7 control review
+# M1.0 backlog — carried from the M0.7 and M0.8 control reviews
 
 Everything the M0.7 review found that could produce a wrong verdict, a
 terminate or a record that disagrees with what happened was fixed in M0.7,
@@ -170,7 +170,51 @@ emptiness. *Closed when:* the case is a CLI test asserting 64.
 
 ---
 
+## B-11 · P2 · `flag()` cannot tell an absent field from a false one
+
+*Source:* M0.8 re-audit, deviation C27. *Where:*
+`src/experiment/evidence.cpp`, `flag()`.
+
+`integer_at` was added in M0.7 because `number()` reads an absent tag as 0 and
+FIX writes an open-ended `EndSeqNo` as 0, so a check could pass without having
+seen a range. The boolean reader has the same shape and no such counterpart: a
+frame carrying no `poss_dup` field reads as a frame that is not a
+retransmission.
+
+Every direction this is used in fails closed except one. `recovery.replay_is_
+well_formed` *requires* the flag, so an absent field fails the check.
+`fault.suppressed_the_original` requires the flag to be *clear*, so an absent
+field would let a retransmission be taken for an original — guarded today only
+by the fact that the fault predicate must already have fired on that frame,
+and by the journal always writing the field.
+
+Deferred because no M0 path produces a frame without it, and closing it means
+deciding what an absent boolean should mean for every reader, not just this
+one. *Closed when* a `boolean_at` returning `std::optional<bool>` exists and
+every site that reads a flag states which way it fails.
+
+## B-12 · P2 · The model cannot express a completed order
+
+*Source:* deviation C26, raised as FH-R04. *Where:*
+`include/faulthex/model/order.hpp`, `OrdStatus`.
+
+`OrdStatus` has `PendingNew`, `New` and `PartiallyFilled`. A fill that would
+close the order is refused by both ledgers rather than reported under a status
+that does not mean what it says — honest, and a real limit: no M0 experiment
+can involve an order whose lifecycle ends.
+
+Deferred because `Filled` is not one enumerator. It is a status on the wire, a
+mapping in both directions, a branch in both ledgers, a case in the status
+invariant, and scenarios that make it worth having. *Closed when* an order can
+be filled completely, the FIX 4.4 mapping round-trips `39=2`, and at least one
+scenario exercises it end to end.
+
 ## Not in this backlog
+
+**QF-02** — two UBSan `vptr` type-confusion sites inside QuickFIX. Upstream
+work like QF-01, with its own file,
+`docs/upstream/QF-02-quickfix-type-confusion.md`, and **blocking** for the
+same reason. M0.8 did not touch the dependency.
 
 **QF-01** — QuickFIX's own thread safety, including the use-after-free that
 crashed a run. It is upstream work, not FaultHex work, and it has its own file:
