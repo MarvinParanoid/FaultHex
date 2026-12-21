@@ -87,6 +87,13 @@ public:
         flush_timer_(down_.socket.get_executor()) {}
 
   void start(std::uint16_t upstream_port) {
+    // Hold ourselves alive across this whole function. on_connection_open runs
+    // below, and an observer is allowed to end the pair from inside it -- a
+    // stop() drops Impl::active, which is the only owning reference at this
+    // point, while this frame is still running. Without this guard that was a
+    // use-after-free on the very next line.
+    const auto self = shared_from_this();
+
     // Reset the shared gauges: they describe the live pair, and a new pair
     // starts with empty decoders and empty queues. Without this a reader would
     // see the previous connection's residue and could conclude that incomplete
@@ -94,6 +101,9 @@ public:
     publish_stats();
     observer_.on_connection_open(id_);
     telemetry_.connections_opened.fetch_add(1, std::memory_order_acq_rel);
+    if (closed_) {
+      return; // the callback stopped the proxy or otherwise ended the pair
+    }
 
     const tcp::endpoint upstream{asio::ip::make_address("127.0.0.1"), upstream_port};
     up_.socket.async_connect(upstream, [self = shared_from_this()](const std::error_code &ec) {
@@ -539,6 +549,9 @@ struct Proxy::Impl {
   }
 
   void do_accept() {
+    if (!acceptor.is_open()) {
+      return; // shutdown closed the listener; no further pairs are accepted
+    }
     acceptor.async_accept([this](const std::error_code &ec, tcp::socket socket) {
       if (ec == asio::error::operation_aborted) {
         return;
