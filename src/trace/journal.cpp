@@ -92,33 +92,31 @@ struct Journal::Impl {
 
   /// Appends to the queue if there is room. Returns false when the journal has
   /// given up, which is latched as a failure rather than dropped.
-  bool enqueue(Item item) noexcept {
-    try {
-      const std::lock_guard lock(mutex);
-      if (queue.size() >= limits.max_queued_items) {
-        fail(std::format(
-            "journal queue reached {} items; the writer cannot keep up and evidence would be lost",
-            limits.max_queued_items));
-        return false;
-      }
-      const std::uint64_t size = item.payload.size();
-      if (accepted_bytes + size > limits.max_bytes) {
-        fail(std::format(
-            "artifact budget of {} bytes exceeded; refusing to truncate silently",
-            limits.max_bytes));
-        return false;
-      }
-      accepted_bytes += size;
-      queue.push_back(std::move(item));
-      work.notify_one();
-      return true;
-    } catch (const std::exception &e) {
-      fail_locked(std::format("journal enqueue failed: {}", e.what()));
-      return false;
-    } catch (...) {
-      fail_locked("journal enqueue failed");
+  ///
+  /// `mutex` must already be held. Callers that reserve something first -- an
+  /// event id, a wire offset -- queue through this, under the same acquisition
+  /// that reserved it, so the order on disk is the order the reservations were
+  /// handed out. Reserving and queueing under separate acquisitions let a
+  /// preempted thread write an older id, or an earlier offset's bytes, after a
+  /// newer one.
+  bool enqueue_locked(Item item) {
+    if (queue.size() >= limits.max_queued_items) {
+      fail(std::format(
+          "journal queue reached {} items; the writer cannot keep up and evidence would be lost",
+          limits.max_queued_items));
       return false;
     }
+    const std::uint64_t size = item.payload.size();
+    if (accepted_bytes + size > limits.max_bytes) {
+      fail(std::format(
+          "artifact budget of {} bytes exceeded; refusing to truncate silently",
+          limits.max_bytes));
+      return false;
+    }
+    accepted_bytes += size;
+    queue.push_back(std::move(item));
+    work.notify_one();
+    return true;
   }
 
   void drain() {
@@ -192,47 +190,64 @@ Journal::~Journal() {
 
 std::uint64_t Journal::record(std::string_view type, const nlohmann::json &context) noexcept {
   std::uint64_t id = 0;
-  std::string line;
   try {
+    // Read the clock before the lock: it touches nothing shared, and holding
+    // the mutex for it would serialise threads on a syscall.
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - impl_->started);
-    {
-      const std::lock_guard lock(impl_->mutex);
-      id = impl_->next_event_id++;
-      impl_->events += 1;
-    }
+    auto stamp = utc_now();
+
+    // One acquisition for the id and the line both. Serialising under the
+    // mutex costs microseconds on a few hundred bytes; doing it between two
+    // acquisitions cost the file its order.
+    const std::lock_guard lock(impl_->mutex);
+    id = impl_->next_event_id++;
+    impl_->events += 1;
+
     nlohmann::json event;
     event["event_id"] = id;
     event["elapsed_ms"] = elapsed.count();
-    event["utc"] = utc_now();
+    event["utc"] = std::move(stamp);
     event["type"] = type;
     event["context"] = context;
-    line = event.dump();
+    std::string line = event.dump();
     line.push_back('\n');
+    impl_->enqueue_locked(Item{.kind = Item::Kind::event, .payload = std::move(line)});
   } catch (const std::exception &e) {
-    impl_->fail_locked(std::format("journal could not serialise {}: {}", type, e.what()));
-    return id;
+    // The lock_guard above has already unwound, so latching is safe here.
+    impl_->fail_locked(std::format("journal could not record {}: {}", type, e.what()));
   } catch (...) {
-    impl_->fail_locked(std::format("journal could not serialise {}", type));
-    return id;
+    impl_->fail_locked(std::format("journal could not record {}", type));
   }
-  impl_->enqueue(Item{.kind = Item::Kind::event, .payload = std::move(line)});
   return id;
 }
 
 Span Journal::append_wire(Stream stream, std::string_view bytes) noexcept {
   const bool c2b = stream == Stream::client_to_broker;
   Span span{};
-  {
+  try {
+    // Copied before the lock. This function is noexcept, so an allocation
+    // failure here has to become a latched journal failure rather than a
+    // terminate -- and copying outside the mutex keeps the hold short.
+    std::string payload{bytes};
+
+    // The offset is reserved and the bytes are queued under one acquisition.
+    // Split across two, two threads could reserve 0 and N and queue in the
+    // opposite order, and then every span in events.jsonl would name the
+    // wrong bytes -- quietly, with failed() still false.
     const std::lock_guard lock(impl_->mutex);
     std::uint64_t &offset = c2b ? impl_->offset_c2b : impl_->offset_b2c;
     span.offset = offset;
     span.length = bytes.size();
     offset += bytes.size();
+    impl_->enqueue_locked(Item{
+        .kind = c2b ? Item::Kind::wire_c2b : Item::Kind::wire_b2c,
+        .payload = std::move(payload)});
+  } catch (const std::exception &e) {
+    impl_->fail_locked(std::format("journal could not record {} wire bytes: {}", bytes.size(), e.what()));
+  } catch (...) {
+    impl_->fail_locked("journal could not record wire bytes");
   }
-  impl_->enqueue(Item{
-      .kind = c2b ? Item::Kind::wire_c2b : Item::Kind::wire_b2c,
-      .payload = std::string{bytes}});
   return span;
 }
 

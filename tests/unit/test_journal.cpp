@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <random>
 #include <set>
@@ -558,4 +559,112 @@ TEST_CASE("an externally raised failure is latched like any other", "[journal]")
   const auto finished = journal.finish();
   REQUIRE_FALSE(finished.has_value());
   CHECK(finished.error() == "the evidence outgrew its bound");
+}
+
+// The order on disk is the order the ids were handed out.
+//
+// The regression behind this: `record` allocated the id under the mutex,
+// released it to serialise the JSON, and took it again to queue the line. A
+// thread preempted between those two acquisitions wrote an older id after a
+// newer one. Ids stayed unique and nothing was lost, so no verdict was wrong,
+// but the artifact contradicted its own documentation -- and an auditor who
+// reads events.jsonl top to bottom is reading the record of what happened.
+TEST_CASE("events reach the file in the order their ids were handed out", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+
+  constexpr int kThreads = 8;
+  constexpr int kPerThread = 400;
+  {
+    Journal journal(directory);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&journal, t] {
+        for (int i = 0; i < kPerThread; ++i) {
+          nlohmann::json context;
+          context["thread"] = t;
+          context["index"] = i;
+          // Padding makes serialisation take long enough that a split between
+          // allocating the id and queueing the line is actually hit.
+          context["padding"] = std::string(256, 'x');
+          journal.record("sample", context);
+        }
+      });
+    }
+    for (auto &thread : threads) {
+      thread.join();
+    }
+    REQUIRE(journal.finish().has_value());
+    REQUIRE_FALSE(journal.failed());
+  }
+
+  const auto events = read_events(directory);
+  REQUIRE(events.size() == kThreads * kPerThread);
+  std::uint64_t expected = 1;
+  for (std::size_t line = 0; line < events.size(); ++line) {
+    const auto id = events[line].at("event_id").get<std::uint64_t>();
+    INFO("line " << line + 1 << " carries event_id " << id << ", expected " << expected);
+    REQUIRE(id == expected);
+    ++expected;
+  }
+}
+
+// A reserved wire offset names the bytes that were reserved with it.
+//
+// Same regression, and the dangerous half: `append_wire` reserved the offset
+// under the mutex and queued the payload under a later one. Two threads could
+// reserve 0 and N and then queue in the opposite order, so the writer put the
+// second frame's bytes at offset 0 and the first frame's at offset N. Every
+// span in events.jsonl would then point at the wrong bytes -- silently, with
+// failed() still false. That is evidence that lies, which is the one failure
+// this project cannot tolerate.
+TEST_CASE("a wire span names the bytes it was reserved for, under contention", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+
+  constexpr int kThreads = 8;
+  constexpr int kPerThread = 200;
+  // Every payload is distinct, so a span pointing at the wrong bytes cannot
+  // be mistaken for a correct one. The earlier concurrency test writes the
+  // same two bytes from every thread, which is why it never caught this.
+  std::vector<std::vector<std::pair<Span, std::string>>> written(kThreads);
+  {
+    Journal journal(directory);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&journal, &written, t] {
+        for (int i = 0; i < kPerThread; ++i) {
+          // Varying lengths too: equal-sized payloads would let a swap of two
+          // spans still land on a plausible boundary.
+          const std::string payload =
+              std::format("<t{}:{}:{}>", t, i, std::string(static_cast<std::size_t>(i % 17), 'z'));
+          const Span span = journal.append_wire(Stream::client_to_broker, payload);
+          written[static_cast<std::size_t>(t)].emplace_back(span, payload);
+        }
+      });
+    }
+    for (auto &thread : threads) {
+      thread.join();
+    }
+    REQUIRE(journal.finish().has_value());
+    REQUIRE_FALSE(journal.failed());
+  }
+
+  const auto bytes = read_file(directory / "wire.c2b.fix");
+  std::size_t total = 0;
+  for (const auto &per_thread : written) {
+    REQUIRE(per_thread.size() == kPerThread);
+    for (const auto &[span, payload] : per_thread) {
+      REQUIRE(span.length == payload.size());
+      REQUIRE(span.offset + span.length <= bytes.size());
+      INFO("span at " << span.offset << " length " << span.length);
+      REQUIRE(bytes.substr(span.offset, span.length) == payload);
+      total += payload.size();
+    }
+  }
+  // And the spans account for the file exactly: nothing unclaimed, nothing
+  // claimed twice.
+  REQUIRE(total == bytes.size());
 }
