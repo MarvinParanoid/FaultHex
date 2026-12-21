@@ -169,12 +169,21 @@ public:
 
   /// Binds 127.0.0.1:0, starts accepting, launches the io thread and returns
   /// the OS-assigned port. Throws on bind or listen failure.
+  ///
+  /// A proxy runs once. Starting one that is already started, or one that has
+  /// been stopped, throws std::logic_error rather than returning a port for a
+  /// proxy that would accept nothing. A start() that threw is not retryable
+  /// either: stop() it and construct a new proxy. (It binds port 0, so the
+  /// bind collision that would make a retry worth having cannot arise.)
   [[nodiscard]] std::uint16_t start();
 
   /// Idempotent. Safe to call from any thread EXCEPT the proxy's own io
   /// thread, and safe before or after a failed start(). Concurrent external
   /// callers are serialised, so every one of them returns only once teardown
   /// has actually completed.
+  ///
+  /// Before start() it is a no-op and leaves the proxy startable; after
+  /// start() it is final.
   ///
   /// Calling it from the io thread -- i.e. from an observer or predicate
   /// callback -- is unsupported. It is detected rather than deadlocking: the

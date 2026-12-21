@@ -1182,3 +1182,78 @@ TEST_CASE("close reasons have distinct names", "[proxy][unit]") {
   }
   CHECK(names.size() == all.size());
 }
+
+// A proxy runs once, and says so.
+//
+// The regression behind this: stop() latched a "joined" flag on every path,
+// including the one where start() had never run -- which the header documents
+// as safe. A start() after that bound a socket, returned a real port and set
+// running() true, but its io_context had already been stopped, so the loop
+// exited at once: the proxy accepted nothing and reported no error. The next
+// stop() returned early without joining, and ~Proxy then destroyed a joinable
+// std::thread, aborting the process.
+TEST_CASE("a proxy runs once, and refuses the starts that would be lies",
+          "[proxy][integration][lifecycle]") {
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+
+  SECTION("stop before start leaves the proxy working, not merely startable") {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    REQUIRE_NOTHROW(proxy.stop());
+
+    const auto port = proxy.start();
+    REQUIRE(port != 0);
+
+    // The point of the test. A returned port proves nothing: the broken
+    // version got this far and then sat deaf. The proxy has to actually
+    // accept a connection, link it upstream and carry a frame.
+    BlockingPeer client{io};
+    client.connect(port);
+    // Waited for before accepting upstream, so a proxy that never accepts
+    // fails this test in bounded time instead of hanging in accept().
+    REQUIRE(observer.wait_for([&] { return observer.opened.size() == 1; }));
+    const auto broker = upstream.accept();
+
+    const auto frame = heartbeat_frame(1);
+    client.write(frame);
+    CHECK(broker->read_exactly(frame.size()) == frame);
+    REQUIRE(observer.wait_forwarded(1));
+
+    client.close();
+    proxy.stop();
+    CHECK(proxy.counters().connections_opened == 1);
+    CHECK(proxy.counters().frames_forwarded == 1);
+  }
+
+  SECTION("starting twice is refused rather than overwriting the io thread") {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    const auto port = proxy.start();
+    REQUIRE(port != 0);
+    REQUIRE_THROWS_AS(proxy.start(), std::logic_error);
+    // The first start is untouched by the refusal.
+    CHECK(proxy.bound_port() == port);
+    CHECK(proxy.running());
+    proxy.stop();
+  }
+
+  SECTION("a stopped proxy refuses to start again") {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    REQUIRE(proxy.start() != 0);
+    proxy.stop();
+    REQUIRE_THROWS_AS(proxy.start(), std::logic_error);
+    // And stop() after the refusal is still safe, as is the destructor that
+    // follows it -- this is where the broken version aborted.
+    REQUIRE_NOTHROW(proxy.stop());
+  }
+
+  SECTION("any number of stops before a start spend nothing") {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    REQUIRE_NOTHROW(proxy.stop());
+    REQUIRE_NOTHROW(proxy.stop());
+    REQUIRE(proxy.start() != 0);
+    proxy.stop();
+  }
+
+  upstream.close();
+}

@@ -20,6 +20,7 @@
 #include <format>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -646,6 +647,10 @@ struct Proxy::Impl {
   std::shared_ptr<Connection> active;
 
   std::mutex stop_mutex;
+  /// Guarded by stop_mutex. `started` says start() has begun its work, so
+  /// stop() knows whether there is anything to tear down; `joined` says a
+  /// stop() has completed, so start() knows the proxy is spent.
+  bool started{false};
   bool joined{false};
   std::atomic<bool> io_shutdown_done{false};
 
@@ -705,6 +710,24 @@ Proxy::~Proxy() { stop(); }
 
 std::uint16_t Proxy::start() {
   Impl &impl = *impl_;
+  {
+    // A proxy runs once. Starting a second time would overwrite a joinable
+    // std::thread (which terminates the process), and starting after a stop
+    // would hand back a port for an io_context that has already stopped --
+    // a proxy that binds, reports a port, accepts nothing and reports no
+    // error. Both are refused here, where the caller can see why.
+    const std::lock_guard<std::mutex> lock(impl.stop_mutex);
+    if (impl.joined) {
+      throw std::logic_error(
+          "Proxy::start(): this proxy has already been stopped. A stopped proxy cannot be "
+          "restarted -- construct a new one.");
+    }
+    if (impl.started) {
+      throw std::logic_error("Proxy::start(): this proxy is already started.");
+    }
+    impl.started = true;
+  }
+
   const tcp::endpoint listen_endpoint{asio::ip::make_address("127.0.0.1"), 0};
   impl.acceptor.open(listen_endpoint.protocol());
   impl.acceptor.set_option(tcp::acceptor::reuse_address(true));
@@ -762,6 +785,14 @@ void Proxy::stop() noexcept {
   // rather than returning while teardown is still in flight.
   const std::lock_guard<std::mutex> lock(impl.stop_mutex);
   if (impl.joined) {
+    return;
+  }
+  if (!impl.started) {
+    // Nothing was ever bound, posted or spawned, so there is nothing to tear
+    // down -- and nothing to spend. Stopping before starting is documented as
+    // safe, which has to mean the proxy is still startable afterwards; if this
+    // released the work guard and stopped the io_context, a later start() would
+    // return a port for a loop that exits immediately.
     return;
   }
 
