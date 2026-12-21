@@ -41,6 +41,7 @@ C14 and C15.
 | C18 | C | §5.1 | Frames decoded before a decode error in the same read are still forwarded | **done (M0.3)** |
 | C19 | C | §5.2 | The flush that precedes a close is bounded by a deadline | **done (M0.3R)** |
 | C20 | C | §5.2 | A throwing observer or predicate is a diagnosable close, and a throwing predicate fails closed | **done (M0.3R)** |
+| C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **deferred to M0.6** |
 
 ---
 
@@ -336,3 +337,36 @@ sanctioned, which is the false-positive PASS §9 forbids.
 Calling `stop()` from inside a callback remains unsupported and is reported
 separately: the io thread cannot join itself. The listener and connections are
 closed inline and the join is left to a call from another thread.
+
+## C21 — A partially written frame has no honest label yet
+
+Raised by the M0.5 review. The relay's evidence model has three outcomes for
+a frame: observed, forwarded, suppressed. A write that fails part-way is none
+of them.
+
+What happens today is sound as far as it goes. `on_frame_forwarded` is
+emitted only from a completed `async_write`, so a frame whose write failed is
+never claimed as delivered, and the pair closes with `io_error`. Since M0.5
+the close detail says how far the write got:
+
+```
+io_error: write b2c: Broken pipe after 96 of 221 bytes
+```
+
+That is enough to stop a wrong conclusion, and not enough to support a right
+one. "Not forwarded" is the same signal the suppressed frame produces, and
+the two are not the same thing at all: the suppressed frame was never
+enqueued and not one byte of it was written, while a truncated frame put
+real bytes on the peer's socket. A reader of the counters alone cannot tell
+them apart.
+
+This does not affect the M0.5 result. The fault path never enqueues the
+target frame, so its suppression does not depend on any write outcome, and
+that is asserted directly: at the instant `on_fault_injected` fires the
+sink queue is empty and the forwarded count has not moved.
+
+**Requirement for M0.6**, where the journal is built: a frame must carry an
+explicit delivery outcome rather than the absence of a forwarded event --
+at least `delivered`, `suppressed`, and `truncated` with the byte count.
+Deliberately not implemented now: inventing a third event in M0.5 would
+duplicate what the journal has to model properly in M0.6.

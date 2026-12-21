@@ -141,6 +141,7 @@ std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport
   if (!session) {
     return std::unexpected("no session has been created");
   }
+  with_lock([this] { return counters_.app_messages_requested += 1; });
   auto message = to_fix(report);
   // A false return means the message was not handed to the session at all.
   // The specification is explicit that this is an ERROR, not a fault that
@@ -192,10 +193,56 @@ void BrokerEngine::onLogout(const FIX::SessionID &) {
 
 void BrokerEngine::toAdmin(FIX::Message &, const FIX::SessionID &) {}
 
-void BrokerEngine::toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
+void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
+  // QuickFIX routes retransmissions through toApp as well as original sends,
+  // and sets PossDupFlag(true) and OrigSendingTime on the way past
+  // (Session::resend). This fixture never sets either, so a message arriving
+  // here with 43=Y was retransmitted by the engine from its own store. That
+  // is evidence of a native resend taken inside the engine, owing nothing to
+  // what the relay saw on the wire.
+  const auto &header = message.getHeader();
+  const bool poss_dup =
+      header.isSetField(FIX::FIELD::PossDupFlag) && header.getField(FIX::FIELD::PossDupFlag) == "Y";
+
+  ResentMessage record;
+  if (poss_dup) {
+    record.msg_type = header.getField(FIX::FIELD::MsgType);
+    record.seq_num = 0;
+    if (header.isSetField(FIX::FIELD::MsgSeqNum)) {
+      if (const auto parsed = parse_quantity(header.getField(FIX::FIELD::MsgSeqNum)); parsed) {
+        record.seq_num = static_cast<std::uint64_t>(*parsed);
+      }
+    }
+    if (header.isSetField(FIX::FIELD::OrigSendingTime)) {
+      record.orig_sending_time = header.getField(FIX::FIELD::OrigSendingTime);
+    }
+    if (header.isSetField(FIX::FIELD::SendingTime)) {
+      record.sending_time = header.getField(FIX::FIELD::SendingTime);
+    }
+    if (message.isSetField(FIX::FIELD::ExecID)) {
+      record.exec_id = message.getField(FIX::FIELD::ExecID);
+    }
+  }
+
   const std::lock_guard lock(mutex_);
   counters_.app_messages_out += 1;
+  if (poss_dup) {
+    counters_.app_messages_resent += 1;
+    resent_.push_back(std::move(record));
+  }
   condition_.notify_all();
+}
+
+std::vector<ResentMessage> BrokerEngine::resent() const {
+  return with_lock([this] { return resent_; });
+}
+
+bool BrokerEngine::wait_resent(std::size_t count, std::chrono::milliseconds timeout) const {
+  return wait_for([&] { return resent_.size() >= count; }, timeout);
+}
+
+bool BrokerEngine::wait_logons(std::size_t count, std::chrono::milliseconds timeout) const {
+  return wait_for([&] { return counters_.logons >= count; }, timeout);
 }
 
 void BrokerEngine::fromAdmin(const FIX::Message &, const FIX::SessionID &)
@@ -282,6 +329,10 @@ bool ClientEngine::wait_logon(std::chrono::milliseconds timeout) const {
   return wait_for([this] { return counters_.logons > 0; }, timeout);
 }
 
+bool ClientEngine::wait_logons(std::size_t count, std::chrono::milliseconds timeout) const {
+  return wait_for([&] { return counters_.logons >= count; }, timeout);
+}
+
 bool ClientEngine::wait_applied(std::size_t count, std::chrono::milliseconds timeout) const {
   // Reads the ledger, not a callback counter: "the engine delivered it" and
   // "the application recorded it" are different claims.
@@ -330,6 +381,7 @@ void ClientEngine::toAdmin(FIX::Message &, const FIX::SessionID &) {}
 void ClientEngine::toApp(FIX::Message &, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
   const std::lock_guard lock(mutex_);
   counters_.app_messages_out += 1;
+  counters_.app_messages_requested += 1;
   condition_.notify_all();
 }
 

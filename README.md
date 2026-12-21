@@ -148,7 +148,7 @@ what happened is never reported as a pass, and never as a business failure.
 
 ```
 cmake/        pinned dependency manifest, strict flags, test helpers
-docs/         ADRs and the record of deviations from the specification
+docs/         ADRs, the deviation record, and the observed FIX exchange
 include/      public headers for FaultHex's own targets
 src/wire/     streaming FIX 4.4 frame decoder and the loopback TCP relay
 src/chaos/    the one-shot fault predicate
@@ -163,6 +163,9 @@ tests/        unit tests, plus integration tests over real loopback TCP
 - `docs/M0-deviations.md` — every departure from the M0 specification, with
   justification. The specification itself is owner-maintained and lives outside
   this repository; it is kept unchanged and is not a project artifact.
+- `docs/protocol-notes.md` — the FIX 4.4 exchange actually observed, including
+  the native retransmission, and why a session replay and a duplicate
+  application report are not the same thing
 - `docs/adr/0001-m0-dependencies.md` — toolchain and dependency decisions
 
 ## Licence

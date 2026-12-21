@@ -38,8 +38,27 @@ struct EngineCounters {
   std::size_t logons{};
   std::size_t logouts{};
   std::size_t app_messages_in{};
+  /// Every application message the engine handed to the transport, including
+  /// ones it retransmitted from its own store.
   std::size_t app_messages_out{};
+  /// Application messages this fixture asked the engine to send. The gap
+  /// between this and app_messages_out is what the engine did on its own.
+  std::size_t app_messages_requested{};
+  /// Outbound application messages carrying PossDupFlag=Y. The fixture never
+  /// sets that flag, so every one of these came from QuickFIX's own resend
+  /// path -- engine-side evidence of a native retransmission, independent of
+  /// anything the relay observed.
+  std::size_t app_messages_resent{};
   std::size_t admin_messages_in{};
+};
+
+/// An outbound application message the engine retransmitted by itself.
+struct ResentMessage {
+  std::uint64_t seq_num{};
+  std::string msg_type;
+  std::optional<std::string> exec_id;
+  std::optional<std::string> orig_sending_time; ///< 122
+  std::optional<std::string> sending_time;      ///< 52
 };
 
 /// Blocks until a predicate over fixture state holds, or the deadline passes.
@@ -105,6 +124,13 @@ public:
   [[nodiscard]] EngineCounters counters() const;
   [[nodiscard]] std::vector<std::string> errors() const;
   [[nodiscard]] std::optional<model::NewOrder> received_order() const;
+  /// Messages QuickFIX retransmitted from its own store. Nothing in this
+  /// fixture can produce one.
+  [[nodiscard]] std::vector<ResentMessage> resent() const;
+  [[nodiscard]] bool wait_resent(std::size_t count, std::chrono::milliseconds timeout) const;
+  /// Blocks until this engine has logged on `count` times. A reconnect is a
+  /// second logon, so this is how a test waits for one.
+  [[nodiscard]] bool wait_logons(std::size_t count, std::chrono::milliseconds timeout) const;
 
   // FIX::Application
   void onCreate(const FIX::SessionID &) override;
@@ -130,6 +156,7 @@ private:
   std::unique_ptr<Impl> impl_;
   EngineCounters counters_;
   std::vector<std::string> errors_;
+  std::vector<ResentMessage> resent_;
   std::optional<FIX::SessionID> session_;
   std::optional<model::NewOrder> order_;
 };
@@ -179,6 +206,7 @@ public:
   [[nodiscard]] EngineCounters counters() const;
   [[nodiscard]] std::vector<std::string> errors() const;
   [[nodiscard]] std::vector<model::ApplyOutcome> outcomes() const;
+  [[nodiscard]] bool wait_logons(std::size_t count, std::chrono::milliseconds timeout) const;
 
   // FIX::Application
   void onCreate(const FIX::SessionID &) override;

@@ -414,7 +414,18 @@ private:
       return;
     }
     if (ec) {
-      close_now(CloseReason::io_error, std::format("write {}: {}", to_string(direction), ec.message()));
+      // Say how much of the frame went out. A failed write is reported as
+      // neither delivered nor suppressed -- on_frame_forwarded is not emitted
+      // -- but "not forwarded" must not be read as "the peer saw none of it".
+      // See docs/M0-deviations.md C21 for what a full account would need.
+      close_now(
+          CloseReason::io_error,
+          std::format(
+              "write {}: {} after {} of {} bytes",
+              to_string(direction),
+              ec.message(),
+              written,
+              dst.out.empty() ? 0U : dst.out.front().bytes.size()));
       return;
     }
 

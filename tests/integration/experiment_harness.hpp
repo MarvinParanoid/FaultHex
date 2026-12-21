@@ -17,7 +17,11 @@
 
 #include <chrono>
 #include <filesystem>
+#include <algorithm>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <vector>
 #include <string>
 
 namespace faulthex::test {
@@ -47,51 +51,210 @@ inline constexpr auto kEventTimeout = 20s;
   };
 }
 
-/// Counts what the relay saw, so a test can distinguish observed from
-/// forwarded without reimplementing the distinction.
+/// Everything the relay saw, kept as evidence.
+///
+/// Deliberately not the M0.6 journal: no files, no schema, no event ids. It
+/// exists so a test can state what crossed the wire and in what order, and
+/// tell apart the four things the specification insists must not be
+/// conflated -- a frame observed, a decision taken, a frame suppressed, and a
+/// local write completed. A completed write is still not evidence that the
+/// peer application received anything; only the client's ledger is.
 class RelayObserver : public wire::ProxyObserver {
 public:
-  void on_connection_open(wire::ConnectionId) override { opened_ += 1; }
-  void on_frame_observed(wire::ConnectionId, wire::Direction d, const wire::Frame &) override {
-    (d == wire::Direction::ClientToBroker ? observed_c2b_ : observed_b2c_) += 1;
+  struct Seen {
+    wire::ConnectionId connection{};
+    wire::Direction direction{};
+    wire::FrameMeta meta;
+    std::string bytes; ///< exactly what arrived, byte for byte
+  };
+  struct Written {
+    wire::ConnectionId connection{};
+    wire::Direction direction{};
+    std::string msg_type;
+    std::uint64_t seq_num{};
+  };
+  struct Closed {
+    wire::ConnectionId connection{};
+    wire::CloseReason reason{};
+    std::string detail;
+  };
+
+  void on_connection_open(wire::ConnectionId id) override {
+    const std::lock_guard lock(mutex_);
+    opened_.push_back(id);
+    timeline_.push_back("open");
+    condition_.notify_all();
   }
+
+  void on_frame_observed(wire::ConnectionId id, wire::Direction d, const wire::Frame &f) override {
+    const std::lock_guard lock(mutex_);
+    observed_.push_back(Seen{.connection = id, .direction = d, .meta = f.meta, .bytes = f.bytes});
+    timeline_.push_back("observed");
+    condition_.notify_all();
+  }
+
+  void on_fault_decision(
+      wire::ConnectionId, wire::Direction, const wire::FrameMeta &, wire::Decision decision) override {
+    const std::lock_guard lock(mutex_);
+    decisions_ += 1;
+    if (decision == wire::Decision::DropAndDisconnect) {
+      timeline_.push_back("decided:drop");
+    }
+    condition_.notify_all();
+  }
+
+  void on_fault_injected(
+      wire::ConnectionId id, wire::Direction d, const wire::FrameMeta &m,
+      std::string_view bytes) override {
+    const std::lock_guard lock(mutex_);
+    injected_.push_back(Seen{.connection = id, .direction = d, .meta = m, .bytes = std::string{bytes}});
+    timeline_.push_back("injected");
+    condition_.notify_all();
+  }
+
   void on_frame_forwarded(
-      wire::ConnectionId, wire::Direction d, const wire::FrameMeta &, std::size_t) override {
-    (d == wire::Direction::ClientToBroker ? forwarded_c2b_ : forwarded_b2c_) += 1;
+      wire::ConnectionId id, wire::Direction d, const wire::FrameMeta &m, std::size_t) override {
+    const std::lock_guard lock(mutex_);
+    forwarded_.push_back(
+        Written{.connection = id, .direction = d, .msg_type = m.msg_type, .seq_num = m.seq_num});
+    condition_.notify_all();
   }
-  void on_connection_close(wire::ConnectionId, wire::CloseReason reason, std::string_view detail) override {
-    closed_ += 1;
-    last_close_reason_ = reason;
-    last_close_detail_ = std::string{detail};
+
+  void on_connection_close(
+      wire::ConnectionId id, wire::CloseReason reason, std::string_view detail) override {
+    const std::lock_guard lock(mutex_);
+    closed_.push_back(Closed{.connection = id, .reason = reason, .detail = std::string{detail}});
+    timeline_.push_back("close");
+    condition_.notify_all();
   }
+
   void on_error(wire::ConnectionId, std::string_view message) override {
     const std::lock_guard lock(mutex_);
     errors_.emplace_back(message);
+    condition_.notify_all();
   }
 
-  [[nodiscard]] std::size_t opened() const noexcept { return opened_.load(); }
-  [[nodiscard]] std::size_t closed() const noexcept { return closed_.load(); }
-  [[nodiscard]] std::size_t observed_c2b() const noexcept { return observed_c2b_.load(); }
-  [[nodiscard]] std::size_t observed_b2c() const noexcept { return observed_b2c_.load(); }
-  [[nodiscard]] std::size_t forwarded_c2b() const noexcept { return forwarded_c2b_.load(); }
-  [[nodiscard]] std::size_t forwarded_b2c() const noexcept { return forwarded_b2c_.load(); }
-  [[nodiscard]] std::vector<std::string> errors() const {
-    const std::lock_guard lock(mutex_);
-    return errors_;
+  /// What a waiting predicate is allowed to look at.
+  ///
+  /// The predicate runs with the trace's lock already held, so it is handed
+  /// the recorded state directly instead of calling the public accessors --
+  /// every one of those takes the same non-recursive lock, and a predicate
+  /// that called one would deadlock. That is not hypothetical: it is what
+  /// this type did until it was fixed, and because the deadlocked thread was
+  /// holding the lock the relay's io thread blocked in its next callback and
+  /// the whole session appeared to break. Passing the state in makes the
+  /// mistake impossible to write.
+  struct View {
+    const std::vector<wire::ConnectionId> &opened;
+    const std::vector<Seen> &observed;
+    const std::vector<Seen> &injected;
+    const std::vector<Written> &forwarded;
+    const std::vector<Closed> &closed;
+
+    [[nodiscard]] std::size_t count(wire::Direction d, std::string_view msg_type) const {
+      return static_cast<std::size_t>(std::ranges::count_if(observed, [&](const Seen &s) {
+        return s.direction == d && s.meta.msg_type == msg_type;
+      }));
+    }
+  };
+
+  template <typename Pred>
+  [[nodiscard]] bool wait_for(Pred pred, std::chrono::milliseconds timeout) const {
+    std::unique_lock lock(mutex_);
+    return condition_.wait_for(lock, timeout, [&] {
+      return pred(View{
+          .opened = opened_,
+          .observed = observed_,
+          .injected = injected_,
+          .forwarded = forwarded_,
+          .closed = closed_});
+    });
   }
+
+  template <typename Fn>
+  auto with_lock(Fn fn) const {
+    const std::lock_guard lock(mutex_);
+    return fn();
+  }
+
+  [[nodiscard]] bool wait_injected(std::size_t n, std::chrono::milliseconds t) const {
+    return wait_for([&](const View &v) { return v.injected.size() >= n; }, t);
+  }
+  [[nodiscard]] bool wait_connections(std::size_t n, std::chrono::milliseconds t) const {
+    return wait_for([&](const View &v) { return v.opened.size() >= n; }, t);
+  }
+  [[nodiscard]] bool wait_closed(std::size_t n, std::chrono::milliseconds t) const {
+    return wait_for([&](const View &v) { return v.closed.size() >= n; }, t);
+  }
+
+  [[nodiscard]] std::size_t opened() const { return with_lock([&] { return opened_.size(); }); }
+  [[nodiscard]] std::size_t closed() const { return with_lock([&] { return closed_.size(); }); }
+  [[nodiscard]] std::vector<Seen> observed() const { return with_lock([&] { return observed_; }); }
+  [[nodiscard]] std::vector<Seen> injected() const { return with_lock([&] { return injected_; }); }
+  [[nodiscard]] std::vector<Written> forwarded() const { return with_lock([&] { return forwarded_; }); }
+  [[nodiscard]] std::vector<Closed> closes() const { return with_lock([&] { return closed_; }); }
+  [[nodiscard]] std::vector<std::string> timeline() const { return with_lock([&] { return timeline_; }); }
+  [[nodiscard]] std::vector<std::string> errors() const { return with_lock([&] { return errors_; }); }
+
+  [[nodiscard]] std::size_t count(wire::Direction d, std::string_view msg_type) const {
+    return with_lock([&] {
+      return static_cast<std::size_t>(std::ranges::count_if(observed_, [&](const Seen &s) {
+        return s.direction == d && s.meta.msg_type == msg_type;
+      }));
+    });
+  }
+
+  /// Observed frames of one type in one direction, in arrival order.
+  [[nodiscard]] std::vector<Seen> frames(wire::Direction d, std::string_view msg_type) const {
+    return with_lock([&] {
+      std::vector<Seen> out;
+      for (const Seen &s : observed_) {
+        if (s.direction == d && s.meta.msg_type == msg_type) {
+          out.push_back(s);
+        }
+      }
+      return out;
+    });
+  }
+
+  [[nodiscard]] std::size_t observed_c2b() const { return count_direction(wire::Direction::ClientToBroker); }
+  [[nodiscard]] std::size_t observed_b2c() const { return count_direction(wire::Direction::BrokerToClient); }
+  [[nodiscard]] std::size_t forwarded_c2b() const { return count_written(wire::Direction::ClientToBroker); }
+  [[nodiscard]] std::size_t forwarded_b2c() const { return count_written(wire::Direction::BrokerToClient); }
 
 private:
-  std::atomic<std::size_t> opened_{0};
-  std::atomic<std::size_t> closed_{0};
-  std::atomic<std::size_t> observed_c2b_{0};
-  std::atomic<std::size_t> observed_b2c_{0};
-  std::atomic<std::size_t> forwarded_c2b_{0};
-  std::atomic<std::size_t> forwarded_b2c_{0};
-  std::atomic<wire::CloseReason> last_close_reason_{wire::CloseReason::shutdown};
-  std::string last_close_detail_;
+  [[nodiscard]] std::size_t count_direction(wire::Direction d) const {
+    return with_lock([&] {
+      return static_cast<std::size_t>(
+          std::ranges::count_if(observed_, [&](const Seen &s) { return s.direction == d; }));
+    });
+  }
+  [[nodiscard]] std::size_t count_written(wire::Direction d) const {
+    return with_lock([&] {
+      return static_cast<std::size_t>(
+          std::ranges::count_if(forwarded_, [&](const Written &w) { return w.direction == d; }));
+    });
+  }
+
   mutable std::mutex mutex_;
+  mutable std::condition_variable condition_;
+  std::vector<wire::ConnectionId> opened_;
+  std::vector<Seen> observed_;
+  std::vector<Seen> injected_;
+  std::vector<Written> forwarded_;
+  std::vector<Closed> closed_;
+  std::vector<std::string> timeline_;
   std::vector<std::string> errors_;
+  std::size_t decisions_{};
 };
+
+/// Renders a raw FIX frame for a failure message. SOH is unreadable in a test
+/// report; the bytes themselves are never altered, only this view of them.
+[[nodiscard]] inline std::string readable(std::string_view frame) {
+  std::string out{frame};
+  std::ranges::replace(out, '\x01', '|');
+  return out;
+}
 
 /// Broker, relay and client, started in dependency order and torn down in
 /// reverse: producers stop before the things they call into.
