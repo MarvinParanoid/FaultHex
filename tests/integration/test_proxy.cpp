@@ -7,8 +7,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <numeric>
 #include <set>
+#include <thread>
 
 using namespace faulthex::test;
 using faulthex::chaos::FaultSpec;
@@ -623,6 +625,73 @@ TEST_CASE("a pair closes exactly once however many causes pile up", "[proxy][int
     CHECK(fx.observer.closed[0].reason == CloseReason::fault_injected);
     return 0;
   });
+}
+
+TEST_CASE("concurrent stop() from several external threads is serialised", "[proxy][integration][lifecycle]") {
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+  Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+  auto broker = upstream.accept();
+  REQUIRE(observer.wait_for([&] { return !observer.opened.empty(); }));
+
+  // Every caller must return only once teardown has actually completed, not
+  // while it is still in flight.
+  std::atomic<int> returned{0};
+  std::vector<std::thread> stoppers;
+  stoppers.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    stoppers.emplace_back([&] {
+      proxy.stop();
+      CHECK_FALSE(proxy.running());
+      ++returned;
+    });
+  }
+  for (auto &t : stoppers) {
+    t.join();
+  }
+  CHECK(returned == 8);
+  CHECK_FALSE(proxy.running());
+  CHECK(proxy.counters().connections_closed == 1);
+  upstream.close();
+}
+
+TEST_CASE("stop() from inside a callback is reported, not a deadlock", "[proxy][integration][lifecycle]") {
+  // Unsupported context. Before this was handled it hung forever: the io
+  // thread waited for a handler only it could run, then tried to join itself.
+  struct SelfStopping final : RecordingObserver {
+    Proxy *proxy = nullptr;
+    void on_connection_open(faulthex::wire::ConnectionId id) override {
+      RecordingObserver::on_connection_open(id);
+      proxy->stop(); // from the io thread
+    }
+  };
+
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  SelfStopping observer;
+  Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+  observer.proxy = &proxy;
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+
+  // The misuse is reported and the sockets are closed.
+  REQUIRE(observer.wait_for([&] {
+    return std::ranges::any_of(observer.errors, [](const std::string &e) {
+      return e.find("called from the io thread") != std::string::npos;
+    });
+  }));
+
+  // And a stop() from a supported thread still completes the join.
+  proxy.stop();
+  CHECK_FALSE(proxy.running());
+  upstream.close();
 }
 
 TEST_CASE("stop is idempotent and leaves no listener behind", "[proxy][integration][lifecycle]") {

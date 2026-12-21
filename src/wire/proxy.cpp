@@ -491,7 +491,18 @@ struct Proxy::Impl {
   std::shared_ptr<Connection> active;
 
   std::mutex stop_mutex;
-  bool stopped{false};
+  bool joined{false};
+  std::atomic<bool> io_shutdown_done{false};
+
+  /// Reports through the observer without ever letting an exception escape:
+  /// this runs on teardown paths where throwing would abort the process.
+  void notify_error(std::string_view message) noexcept {
+    try {
+      observer.on_error(ConnectionId{0}, message);
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+      // A throwing observer cannot be reported to that same observer.
+    }
+  }
 
   void do_accept() {
     acceptor.async_accept([this](const std::error_code &ec, tcp::socket socket) {
@@ -562,24 +573,50 @@ std::uint16_t Proxy::start() {
 
 void Proxy::stop() noexcept {
   Impl &impl = *impl_;
-  const std::lock_guard<std::mutex> lock(impl.stop_mutex);
-  if (impl.stopped) {
+
+  // Calling stop() from the io thread -- that is, from inside an observer or
+  // predicate callback -- is not supported: this thread cannot wait for a
+  // handler only it can run, and cannot join itself. Before this check it
+  // deadlocked outright. Now the part that is safe here is done inline and the
+  // misuse is reported, leaving the join to a call from another thread (the
+  // destructor's, if nothing else).
+  if (impl.io.get_executor().running_in_this_thread()) {
+    if (!impl.io_shutdown_done.exchange(true)) {
+      impl.shutdown_on_io_thread();
+      impl.work_guard.reset();
+    }
+    impl.notify_error(
+        "Proxy::stop() called from the io thread (an observer or predicate callback). "
+        "The listener and connections were closed inline; the io thread cannot join "
+        "itself, so stop() must still be called from another thread.");
     return;
   }
-  impl.stopped = true;
+
+  // Serialised, so concurrent external callers all observe a completed stop
+  // rather than returning while teardown is still in flight.
+  const std::lock_guard<std::mutex> lock(impl.stop_mutex);
+  if (impl.joined) {
+    return;
+  }
 
   if (impl.thread.joinable()) {
-    // The work guard keeps the loop alive, so this post is guaranteed to run.
-    // A bounded wait still guards against an io thread that has already died.
-    std::promise<void> done;
-    std::future<void> ready = done.get_future();
-    asio::post(impl.io, [&impl, &done] {
-      impl.shutdown_on_io_thread();
-      done.set_value();
-    });
-    static_cast<void>(ready.wait_for(std::chrono::seconds(5)));
-  } else {
-    // start() never ran, or it threw: tear down inline.
+    if (!impl.io_shutdown_done.load(std::memory_order_acquire)) {
+      // The work guard keeps the loop alive, so this post is guaranteed to run.
+      // The bounded wait still guards against an io thread that has died.
+      std::promise<void> done;
+      std::future<void> ready = done.get_future();
+      asio::post(impl.io, [&impl, &done] {
+        if (!impl.io_shutdown_done.exchange(true)) {
+          impl.shutdown_on_io_thread();
+        }
+        done.set_value();
+      });
+      if (ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        impl.notify_error("Proxy::stop(): the io thread did not acknowledge shutdown within 5s");
+      }
+    }
+  } else if (!impl.io_shutdown_done.exchange(true)) {
+    // start() never ran, or threw: tear down inline.
     impl.shutdown_on_io_thread();
   }
 
@@ -591,6 +628,7 @@ void Proxy::stop() noexcept {
   }
   impl.io.stop();
   impl.running.store(false, std::memory_order_release);
+  impl.joined = true;
 }
 
 Proxy::Counters Proxy::counters() const noexcept {

@@ -39,7 +39,7 @@ inline constexpr auto kWait = 10s;
 
 /// Records every proxy event and lets tests block until a predicate over the
 /// recorded history becomes true.
-class RecordingObserver final : public wire::ProxyObserver {
+class RecordingObserver : public wire::ProxyObserver {
 public:
   struct Observed {
     wire::ConnectionId id{};

@@ -62,7 +62,15 @@ struct ProxyConfig {
 /// plus an independent read of the downstream socket establishes.
 ///
 /// Every callback runs on the proxy's single io thread. Implementations must
-/// not block and must not call back into Proxy::stop().
+/// not block, must not throw, and must not call Proxy::stop().
+///
+/// A callback that throws is caught at the call site: the connection is closed
+/// with CloseReason::callback_error and the io loop survives. The experiment
+/// then has an explicit error rather than a silent result.
+///
+/// A callback that calls Proxy::stop() is reported through on_error and the
+/// listener and connections are closed, but the io thread cannot join itself,
+/// so stop() must still be called from another thread.
 class ProxyObserver {
 public:
   ProxyObserver() = default;
@@ -121,7 +129,16 @@ public:
   /// the OS-assigned port. Throws on bind or listen failure.
   [[nodiscard]] std::uint16_t start();
 
-  /// Idempotent and safe from any thread, including after a failed start.
+  /// Idempotent. Safe to call from any thread EXCEPT the proxy's own io
+  /// thread, and safe before or after a failed start(). Concurrent external
+  /// callers are serialised, so every one of them returns only once teardown
+  /// has actually completed.
+  ///
+  /// Calling it from the io thread -- i.e. from an observer or predicate
+  /// callback -- is unsupported. It is detected rather than deadlocking: the
+  /// listener and connections are closed inline and the misuse is reported
+  /// through ProxyObserver::on_error, but the join is left to a later call
+  /// from another thread.
   void stop() noexcept;
 
   struct Counters {
