@@ -85,8 +85,20 @@ jobs:
             -DCMAKE_C_COMPILER=${{ matrix.cc }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
 
+      # The log of a failed run is readable only to someone with admin rights on
+      # the repository, while annotations are public. Surfacing the first
+      # diagnostics as an annotation is what makes a red run diagnosable from
+      # outside. It changes nothing about whether the build passes.
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }}
+        run: |
+          set -o pipefail
+          if ! cmake --build --preset ${{ matrix.preset }} 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            msg=$(grep -E 'error:|Error [0-9]|FAILED:' "$RUNNER_TEMP/build.log" \
+                  | head -n 25 | head -c 3000 \
+                  | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=build failed on ${{ matrix.cxx }}::$msg"
+            exit 1
+          fi
 
       - name: Test (CTest)
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
@@ -138,7 +150,15 @@ jobs:
       # source overrides.
       - name: Configure, build, test
         run: |
-          cmake --preset gcc -DFAULTHEX_WERROR=ON \
-            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
-          cmake --build --preset gcc
-          ctest --preset gcc --output-on-failure
+          set -o pipefail
+          if ! { cmake --preset gcc -DFAULTHEX_WERROR=ON \
+                   -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+                 && cmake --build --preset gcc \
+                 && ctest --preset gcc --output-on-failure; } 2>&1 \
+                 | tee "$RUNNER_TEMP/clean.log"; then
+            msg=$(grep -E 'error:|Error [0-9]|FAILED:|CMake Error' "$RUNNER_TEMP/clean.log" \
+                  | head -n 25 | head -c 3000 \
+                  | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=clean checkout failed on g++-14::$msg"
+            exit 1
+          fi
