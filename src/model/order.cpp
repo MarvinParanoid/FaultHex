@@ -93,6 +93,7 @@ std::string_view to_string(LedgerErrorKind kind) noexcept {
   case LedgerErrorKind::duplicate_order:        return "duplicate_order";
   case LedgerErrorKind::unknown_order:          return "unknown_order";
   case LedgerErrorKind::unsupported_report:     return "unsupported_report";
+  case LedgerErrorKind::unsupported_fill:       return "unsupported_fill";
   case LedgerErrorKind::conflicting_execution:  return "conflicting_execution";
   case LedgerErrorKind::quantity_out_of_bounds: return "quantity_out_of_bounds";
   case LedgerErrorKind::no_execution:           return "no_execution";

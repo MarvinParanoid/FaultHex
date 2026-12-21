@@ -109,6 +109,7 @@ enum class LedgerErrorKind : std::uint8_t {
   duplicate_order,        ///< the fixture already holds an order
   unknown_order,          ///< a report arrived for an order never sent
   unsupported_report,     ///< an ExecType the fixture does not model
+  unsupported_fill,       ///< a fill that would close the order; see OrdStatus
   conflicting_execution,  ///< same ExecID, different business content
   quantity_out_of_bounds, ///< negative, overflowing, or more than was ordered
   no_execution,           ///< asked about an execution that was never recorded

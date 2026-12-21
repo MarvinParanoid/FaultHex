@@ -146,6 +146,18 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
         LedgerErrorKind::quantity_out_of_bounds,
         std::format("executing {} would exceed the ordered {}", *executed, state_.original_qty));
   }
+  if (*executed == state_.original_qty) {
+    // The order would be closed, and `OrdStatus` has no Filled. Reporting it
+    // as PartiallyFilled with LeavesQty 0 is a report that contradicts
+    // itself, and an oracle comparing statuses would then be comparing two
+    // identical lies. The fixture models one partial fill (C26); a fill it
+    // cannot describe is refused before anything moves.
+    return fail(
+        LedgerErrorKind::unsupported_fill,
+        std::format(
+            "executing {} would close the ordered {}; this fixture models partial fills only",
+            *executed, state_.original_qty));
+  }
 
   const Quantity leaves = state_.original_qty - *executed;
   const ExecutionReport trade{
@@ -313,6 +325,15 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
         std::format(
             "applying {} would take the executed total to {}, over the ordered {}",
             *report.last_qty, *executed, state_.original_qty));
+  }
+  if (*executed == state_.original_qty) {
+    // The mirror of the broker's refusal: `OrdStatus` has no Filled, so an
+    // order closed by this report has no state to be put in (C26).
+    return fail(
+        LedgerErrorKind::unsupported_fill,
+        std::format(
+            "applying {} would close the ordered {}; this client models partial fills only",
+            *report.last_qty, state_.original_qty));
   }
   const auto leaves = checked_add(state_.original_qty, -*executed);
   if (!leaves) {
