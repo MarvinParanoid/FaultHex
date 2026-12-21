@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -82,6 +83,13 @@ private:
 [[nodiscard]] bool is_type(const Evidence::Record &record, std::string_view type) noexcept;
 [[nodiscard]] std::string text(const nlohmann::json &object, std::string_view key);
 [[nodiscard]] std::uint64_t number(const nlohmann::json &object, std::string_view key);
+/// The value of an integer field, or nothing when the field is absent or is
+/// not a non-negative integer. `number` collapses both of those onto 0, which
+/// is fine for a count and wrong for a field whose 0 means something -- FIX
+/// writes an open-ended EndSeqNo as 0, and a check cannot tell that apart
+/// from a tag the frame never carried.
+[[nodiscard]] std::optional<std::uint64_t> integer_at(
+    const nlohmann::json &object, std::string_view key);
 [[nodiscard]] bool flag(const nlohmann::json &object, std::string_view key);
 /// The "frame" sub-object of a frame event, or an empty object.
 [[nodiscard]] const nlohmann::json &frame_of(const Evidence::Record &record);

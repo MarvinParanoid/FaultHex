@@ -218,14 +218,32 @@ public:
   /// calls it before reading the journal, and the destructor calls it again
   /// on the error paths that never got that far.
   void shut_down() noexcept {
+    // The engine stops are not noexcept: they go through QuickFIX's own
+    // teardown, which flushes and closes its store and log and throws
+    // FIX::IOException when that fails. A throw escaping here would be a
+    // terminate -- no checklist, no summary, no exit code anyone can read --
+    // on exactly the runs where the disk is the problem. Latching it into the
+    // journal makes it an ERROR instead, which is what it is.
+    //
+    // ~Topology calls this too, so it also runs while unwinding from run()'s
+    // catch handler; a throw from there would terminate just as hard.
+    const auto quietly = [this](auto stop, const char *what) noexcept {
+      try {
+        stop();
+      } catch (const std::exception &e) {
+        journal_.fail(std::format("the {} could not be stopped cleanly: {}", what, e.what()));
+      } catch (...) {
+        journal_.fail(std::format("the {} could not be stopped cleanly", what));
+      }
+    };
     if (client_) {
-      client_->stop();
+      quietly([this] { client_->stop(); }, "client engine");
     }
     if (broker_) {
-      broker_->stop();
+      quietly([this] { broker_->stop(); }, "broker engine");
     }
     if (proxy_) {
-      proxy_->stop();
+      proxy_->stop(); // already noexcept
     }
   }
 
@@ -541,16 +559,29 @@ void build_recovery_checks(
 
   // 4. The gap was detected by the client's engine, not by the harness.
   const auto requests = frames(records, "frame_observed", "c2b", "2");
+  std::string range_observed = "no ResendRequest";
   const bool covers_the_gap = !requests.empty() && [&] {
     const auto &first = frame_of(*requests.front());
-    const auto begin = number(first, "begin_seq_no");
-    const auto end = number(first, "end_seq_no");
-    return begin <= lost_seq && (end == 0 || end >= lost_seq);
+    // Both tags have to be there. `number` reads an absent field as 0, and a
+    // ResendRequest carrying neither would then read as "from the beginning,
+    // open ended" -- a check that passes without having seen a range at all.
+    const auto begin = integer_at(first, "begin_seq_no");
+    const auto end = integer_at(first, "end_seq_no");
+    range_observed = std::format(
+        "BeginSeqNo={} EndSeqNo={}", begin ? std::to_string(*begin) : "absent",
+        end ? std::to_string(*end) : "absent");
+    if (!begin || !end) {
+      return false;
+    }
+    // EndSeqNo 0 is FIX's open-ended range, which does cover the gap.
+    return *begin <= lost_seq && (*end == 0 || *end >= lost_seq);
   }();
   checks.evidence(
       "recovery.resend_requested",
-      "the client's FIX engine asked for the gap; nothing in the fixture sends admin messages",
-      covers_the_gap, std::format("ResendRequest frames: {}", requests.size()), ids(requests));
+      "the client's FIX engine asked for a range covering the gap; nothing in the fixture "
+      "sends admin messages",
+      covers_the_gap, std::format("ResendRequest frames: {}, {}", requests.size(), range_observed),
+      ids(requests));
 
   // 5. The broker's engine replayed it from its own store.
   const auto replayed = std::ranges::find_if(resent, [](const fixtures::ResentMessage &message) {

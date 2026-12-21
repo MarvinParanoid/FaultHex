@@ -7,7 +7,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <memory>
+#include <thread>
+#include <vector>
 
 using faulthex::chaos::FaultSpec;
 using faulthex::chaos::OneShotFault;
@@ -206,4 +209,56 @@ TEST_CASE("the predicate adapter preserves semantics", "[chaos][fault]") {
   CHECK(predicate(Direction::BrokerToClient, target_meta()) == Decision::Forward);
   CHECK(fault->hits() == 1);
   CHECK(fault->evaluations() == 3);
+}
+
+// "Exactly once" has to be a property of the fault, not of the topology.
+//
+// evaluate() used to check `hits_ < max_hits` and then fetch_add. Two threads
+// could both pass that check at max_hits - 1, both match, and both suppress a
+// frame. M0 runs one io thread so the race is unreachable today, but the class
+// documents its state as atomic for cross-thread readers, and a second relay
+// or a second connection would make the race real -- in the one place where
+// firing twice silently invalidates the experiment.
+TEST_CASE("a one-shot fault fires once under contention, not once per thread", "[fault]") {
+  constexpr std::size_t kThreads = 16;
+  constexpr int kRounds = 200;
+
+  // Many rounds, because this is a race: a single round would pass on a
+  // broken implementation most of the time.
+  std::size_t total_fired = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    OneShotFault fault{target_spec()};
+    fault.arm();
+    const auto frame = target_meta();
+
+    std::atomic<std::size_t> fired{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&] {
+        // Released together, so the threads reach evaluate() at the same time
+        // instead of in a queue.
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        if (fault.evaluate(Direction::BrokerToClient, frame) == Decision::DropAndDisconnect) {
+          fired.fetch_add(1, std::memory_order_acq_rel);
+        }
+      });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto &thread : threads) {
+      thread.join();
+    }
+
+    const std::size_t count = fired.load(std::memory_order_acquire);
+    INFO("round " << round << " fired " << count << " times");
+    REQUIRE(count == 1);
+    // The fault's own counter has to agree with what the callers were told.
+    REQUIRE(fault.hits() == 1);
+    REQUIRE(fault.fired());
+    total_fired += count;
+  }
+  REQUIRE(total_fired == kRounds);
 }

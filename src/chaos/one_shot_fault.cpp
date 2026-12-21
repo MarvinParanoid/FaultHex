@@ -43,8 +43,21 @@ Decision OneShotFault::evaluate(wire::Direction direction, const wire::FrameMeta
   if (!matches(direction, meta)) {
     return Decision::Forward;
   }
-  hits_.fetch_add(1, std::memory_order_acq_rel);
-  return Decision::DropAndDisconnect;
+  // Claim the hit with a compare-exchange rather than a load-then-add. Two
+  // threads could both pass the load above at max_hits - 1, both match, and
+  // both suppress: "exactly once" is the whole contract of this class, and a
+  // check-then-increment does not provide it. Only one io thread calls this
+  // today, so the race is not reachable in M0; the guarantee belongs to the
+  // class, not to the topology that happens to use it.
+  std::size_t claimed = hits_.load(std::memory_order_acquire);
+  while (claimed < spec_.max_hits) {
+    if (hits_.compare_exchange_weak(
+            claimed, claimed + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return Decision::DropAndDisconnect;
+    }
+  }
+  // Another thread took the last hit between the check and the claim.
+  return Decision::Forward;
 }
 
 wire::FaultPredicate OneShotFault::as_predicate() noexcept {

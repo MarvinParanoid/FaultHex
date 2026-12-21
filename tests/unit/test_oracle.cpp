@@ -18,6 +18,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <optional>
 
 #include <nlohmann/json.hpp>
 
@@ -203,4 +204,33 @@ TEST_CASE("a window with no marker id in it keeps nothing it should not", "[orac
   // excluded, which costs the run its evidence checks -- an ERROR, never a
   // pass on an empty window.
   CHECK(faulthex::experiment::before(records, 0).empty());
+}
+
+// Absent is not zero.
+//
+// The recovery oracle checks that the client's ResendRequest covers the lost
+// sequence number: BeginSeqNo <= lost, and EndSeqNo either covers it or is 0,
+// which FIX uses for an open-ended range. It read both with `number`, which
+// returns 0 for a field that is not there -- so a ResendRequest carrying
+// neither tag read as "from the beginning, open ended" and the check passed
+// without having seen a range at all.
+TEST_CASE("an integer field tells absent apart from zero", "[oracle][m0.7]") {
+  const nlohmann::json frame{
+      {"begin_seq_no", 3}, {"end_seq_no", 0}, {"text", "7"}, {"negative", -4}, {"nothing", nullptr}};
+
+  CHECK(faulthex::experiment::integer_at(frame, "begin_seq_no") == std::optional<std::uint64_t>{3});
+  // Present and zero: FIX's open-ended EndSeqNo, which the oracle must honour.
+  CHECK(faulthex::experiment::integer_at(frame, "end_seq_no") == std::optional<std::uint64_t>{0});
+  // Absent, which the oracle must refuse.
+  CHECK_FALSE(faulthex::experiment::integer_at(frame, "missing").has_value());
+  // Neither a string nor null nor a negative number is a sequence number.
+  CHECK_FALSE(faulthex::experiment::integer_at(frame, "text").has_value());
+  CHECK_FALSE(faulthex::experiment::integer_at(frame, "nothing").has_value());
+  CHECK_FALSE(faulthex::experiment::integer_at(frame, "negative").has_value());
+
+  // And the difference from `number`, which is the bug: it collapses the last
+  // four cases onto the same value the first one legitimately has.
+  CHECK(faulthex::experiment::number(frame, "end_seq_no") == 0);
+  CHECK(faulthex::experiment::number(frame, "missing") == 0);
+  CHECK(faulthex::experiment::number(frame, "negative") == 0);
 }

@@ -68,6 +68,17 @@ std::uint64_t number(const nlohmann::json &object, std::string_view key) {
   return found->get<std::uint64_t>();
 }
 
+std::optional<std::uint64_t> integer_at(const nlohmann::json &object, std::string_view key) {
+  const auto found = object.find(key);
+  if (found == object.end() || !found->is_number_integer()) {
+    return std::nullopt;
+  }
+  if (!found->is_number_unsigned() && found->get<std::int64_t>() < 0) {
+    return std::nullopt;
+  }
+  return found->get<std::uint64_t>();
+}
+
 bool flag(const nlohmann::json &object, std::string_view key) {
   const auto found = object.find(key);
   return found != object.end() && found->is_boolean() && found->get<bool>();
