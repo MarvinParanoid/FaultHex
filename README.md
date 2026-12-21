@@ -77,6 +77,27 @@ ctest --preset clang-asan-ubsan
 The first configure of each build directory downloads ~22 MB and takes roughly
 40 s. Subsequent configures reuse the populated tree.
 
+### Running each test binary whole
+
+`ctest` runs every case in its own process, which hides anything that leaks
+between cases -- shared state, a thread left running, a gauge read before the
+io thread has ordered it. One genuinely flaky relay test failed 22 runs out of
+25 this way while passing under CTest every time. So a second gate runs each
+binary as a single process, which is also how the cases share an io thread and
+a scheduler:
+
+```bash
+./build/gcc/tests/unit/faulthex_unit_tests
+./build/gcc/tests/integration/faulthex_integration_tests
+```
+
+Both gates are required, under every preset. Catch2 randomises case order per
+run, so repeating the whole-binary run is worthwhile.
+
+Note when filtering by name: Catch2 splits its command-line filter on commas,
+so a test whose name contains one needs the parts quoted separately or a
+wildcard.
+
 ### Faster local iteration
 
 To reuse an already-populated dependency tree instead of re-downloading per

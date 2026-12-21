@@ -290,6 +290,69 @@ TEST_CASE("observation, decision and forwarding are distinct events", "[proxy][i
   });
 }
 
+TEST_CASE("the fault event marks exclusion, not a finished disconnect", "[proxy][integration][fault]") {
+  // on_fault_injected has to mean one specific thing: the frame is already out
+  // of the transmission path for good. It must not mean "the predicate
+  // matched, and a write chain may yet lose the race", and it must not be read
+  // as proof that the disconnect has completed -- that is what
+  // on_connection_close reports, strictly later.
+  struct ProbingObserver final : RecordingObserver {
+    Proxy *proxy = nullptr;
+    std::size_t pending_at_injection = 999;
+    std::uint64_t forwarded_at_injection = 999;
+    bool already_closed_at_injection = true;
+
+    void on_fault_injected(
+        faulthex::wire::ConnectionId id, Direction d, const faulthex::wire::FrameMeta &m,
+        std::string_view bytes) override {
+      // Sampled on the io thread, synchronously with the event itself.
+      pending_at_injection = proxy->stats(d).pending_bytes;
+      forwarded_at_injection = proxy->counters().frames_forwarded;
+      already_closed_at_injection = !closed.empty();
+      RecordingObserver::on_fault_injected(id, d, m, bytes);
+    }
+  };
+
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  ProbingObserver observer;
+  Proxy proxy{ProxyConfig{}, upstream.port(), fault.as_predicate(), observer};
+  observer.proxy = &proxy;
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+  auto broker = upstream.accept();
+
+  // Drain a normal frame first, so the queue is provably empty for a reason
+  // other than nothing ever having been sent.
+  const std::string ack = ack_frame(2);
+  broker->write(ack);
+  CHECK(client.read_exactly(ack.size()) == ack);
+  REQUIRE(observer.wait_forwarded(1));
+
+  broker->write(trade_frame(3, "TRADE-001"));
+  REQUIRE(observer.wait_injected(1));
+
+  // At the instant the fault was reported: nothing of the suppressed frame was
+  // queued for the downstream socket, and the forwarded count had not moved.
+  CHECK(observer.pending_at_injection == 0);
+  CHECK(observer.forwarded_at_injection == 1);
+
+  // And the pair was still open: the fault event is not disconnect evidence.
+  CHECK_FALSE(observer.already_closed_at_injection);
+
+  REQUIRE(observer.wait_closed(1));
+  CHECK(observer.closed.front().reason == CloseReason::fault_injected);
+  CHECK(proxy.counters().frames_forwarded == 1);
+
+  proxy.stop();
+  client.close();
+  upstream.close();
+}
+
 TEST_CASE("non-matching frames pass through untouched", "[proxy][integration][fault]") {
   OneShotFault fault{trade_spec()};
   fault.arm();

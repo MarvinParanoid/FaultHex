@@ -39,6 +39,8 @@ C14 and C15.
 | C16 | C | §5.2 | EOF from either side ends the pair after flushing; no half-open relaying | **done (M0.3)** |
 | C17 | C | §5.2 | A second connection supersedes the active pair instead of being refused | **done (M0.3)** |
 | C18 | C | §5.1 | Frames decoded before a decode error in the same read are still forwarded | **done (M0.3)** |
+| C19 | C | §5.2 | The flush that precedes a close is bounded by a deadline | **done (M0.3R)** |
+| C20 | C | §5.2 | A throwing observer or predicate is a diagnosable close, and a throwing predicate fails closed | **done (M0.3R)** |
 
 ---
 
@@ -219,6 +221,15 @@ The new connection is accepted, the previous pair is closed with
 `CloseReason::replaced`, and the replacement is reported. The event makes an
 unexpected overlap visible instead of silent, which a refusal would not.
 
+Scope. This is a policy for M0's controlled topology, where the only client is
+the reference client the harness starts. It is **not** an admission policy. In
+M1's external SUT mode the relay faces a connection it does not control, and
+unconditional supersession would let any arriving connection displace a running
+experiment. A separate admission and replacement policy is required before that
+mode exists -- which peer may replace an active pair, and what happens to a
+connection that may not. Not implemented in M0, and nothing here should be read
+as a decision about it.
+
 ## C18 — Valid frames preceding a decode error are still forwarded
 
 §5.1 requires a diagnosable close on malformed input but does not say what
@@ -230,3 +241,59 @@ them retroactively would make the relay misreport what crossed it, and the
 wire trace would then disagree with what the peer actually received. Fault
 injection is different and deliberately so: the suppressed frame is never
 enqueued in the first place, so flushing cannot leak it.
+
+"Forwarded" here means one thing only, and the distinction matters for reading
+any M0.3 result: **decoded is not enqueued, and enqueued is not forwarded.**
+`on_frame_forwarded` and `frames_forwarded` are emitted from a completed
+`async_write` and from nowhere else. A frame that was decoded, accepted and
+queued but never written -- because the pair closed first, or because the flush
+deadline of C19 expired -- is counted as observed and never as forwarded. And a
+completed write is still only a completed *local* write: it is not evidence that
+the peer application received, parsed or acted on the message.
+
+## C19 — The flush before a close is bounded
+
+§5.2 requires queued data to be flushed before a close but sets no bound on
+the flush. Without one there is none: a peer that stops reading holds the pair
+open for as long as it likes. A probe queued 3 MB toward such a peer, sent EOF
+from the other side, and the pair was still open ten seconds later. Teardown
+was bounded only by someone calling `Proxy::stop()`, which in an experiment
+reads as a hang with no diagnosis.
+
+`ProxyConfig::flush_timeout` (default 5 s) bounds it. On expiry the remaining
+bytes are abandoned and the pair closes, keeping its original `CloseReason` --
+the EOF, fault or decode error is still *why* it ended -- with the truncation
+recorded in the close detail and in a matching `on_error`:
+
+```
+peer_eof: b2c reached EOF (flush truncated, 2160423 bytes undelivered)
+```
+
+Undelivered frames are not reported as forwarded; see C18.
+
+`stop()` during a stalled flush does not wait for the deadline. It closes at
+once, which is the whole point of having both mechanisms.
+
+## C20 — A throwing callback is a diagnosable close
+
+§5.3 does not say what happens when an observer or predicate callback throws.
+Measured, before this was handled: the exception unwound out of
+`io_context::run()`, the io thread died, the listener and both sockets stayed
+open, `running()` went false, and the next `stop()` sat out its full 5 s
+acknowledgement deadline before giving up. No result, only a hang.
+
+The contract is now explicit. Callbacks run on the single io thread, must not
+block, and must not call `Proxy::stop()`. A callback that throws does not
+corrupt the relay: the pair closes with `CloseReason::callback_error` carrying
+what was thrown, an `on_error` reports it, and the io loop survives so the
+listener keeps working. `on_connection_close` and `on_error` are terminal --
+a throw from one is swallowed, since there is nothing left to report it to.
+
+A throwing **predicate fails closed**: it has decided nothing, so the frame is
+not forwarded, and neither `on_fault_decision` nor `on_fault_injected` is
+emitted for it. Forwarding it would record a delivery no fault engine
+sanctioned, which is the false-positive PASS §9 forbids.
+
+Calling `stop()` from inside a callback remains unsupported and is reported
+separately: the io thread cannot join itself. The listener and connections are
+closed inline and the join is left to a call from another thread.
