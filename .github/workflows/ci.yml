@@ -45,12 +45,12 @@ jobs:
             cxx: g++-14
           - name: clang
             preset: clang
-            packages: clang-18
+            packages: clang-18 g++-14
             cc: clang-18
             cxx: clang++-18
           - name: clang-asan-ubsan
             preset: clang-asan-ubsan
-            packages: clang-18
+            packages: clang-18 g++-14
             cc: clang-18
             cxx: clang++-18
 
@@ -74,11 +74,16 @@ jobs:
           path: build/${{ matrix.preset }}/_deps
           key: deps-${{ matrix.preset }}-${{ hashFiles('cmake/FaultHexDependencies.cmake') }}
 
+      # The preset pins CMAKE_CXX_COMPILER to the unversioned g++ / clang++, and
+      # a preset cache variable takes precedence over CC and CXX from the
+      # environment. On ubuntu-24.04 the unversioned names are older than the
+      # floor CMakeLists states, so the compiler has to be named here, on the
+      # command line, which is the one place that outranks the preset.
       - name: Configure
-        env:
-          CC: ${{ matrix.cc }}
-          CXX: ${{ matrix.cxx }}
-        run: cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON
+        run: |
+          cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
@@ -132,10 +137,8 @@ jobs:
       # project builds from nothing, with no scratchpad and no FETCHCONTENT
       # source overrides.
       - name: Configure, build, test
-        env:
-          CC: gcc-14
-          CXX: g++-14
         run: |
-          cmake --preset gcc -DFAULTHEX_WERROR=ON
+          cmake --preset gcc -DFAULTHEX_WERROR=ON \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
           cmake --build --preset gcc
           ctest --preset gcc --output-on-failure
