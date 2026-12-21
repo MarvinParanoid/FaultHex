@@ -1,4 +1,5 @@
 add_subdirectory(unit)
+add_subdirectory(integration)
 
 # CLI contract checks run against the real binary, not a library call, so the
 # exit-code mapping is verified end to end. Exact codes are asserted -- never

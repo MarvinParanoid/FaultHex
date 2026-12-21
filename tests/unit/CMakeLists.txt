@@ -3,11 +3,13 @@ include(Catch)
 add_executable(faulthex_unit_tests
   test_smoke.cpp
   test_framer.cpp
+  test_fault.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)
 target_link_libraries(faulthex_unit_tests PRIVATE
   faulthex::build_info
   faulthex::wire
+  faulthex::chaos
   faulthex::quickfix
   Catch2::Catch2WithMain
 )

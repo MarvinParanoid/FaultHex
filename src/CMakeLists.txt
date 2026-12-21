@@ -5,6 +5,7 @@ add_library(faulthex::public_headers ALIAS faulthex_public_headers)
 target_include_directories(faulthex_public_headers INTERFACE "${PROJECT_SOURCE_DIR}/include")
 
 add_subdirectory(wire)
+add_subdirectory(chaos)
 
 # Build provenance. QuickFIX publishes no version macro, so the pinned commit
 # recorded by the dependency manifest is the authoritative identifier.

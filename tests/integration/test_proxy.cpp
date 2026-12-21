@@ -1,0 +1,756 @@
+// M0.3 -- bidirectional TCP relay and one-shot fault, over real loopback TCP.
+
+#include "proxy_harness.hpp"
+
+#include "faulthex/chaos/one_shot_fault.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <numeric>
+#include <set>
+
+using namespace faulthex::test;
+using faulthex::chaos::FaultSpec;
+using faulthex::chaos::OneShotFault;
+using faulthex::wire::CloseReason;
+using faulthex::wire::Decision;
+using faulthex::wire::Direction;
+using faulthex::wire::Proxy;
+using faulthex::wire::ProxyConfig;
+
+namespace {
+
+/// A started proxy with a real upstream server behind it, torn down in reverse
+/// order on scope exit.
+struct Fixture {
+  explicit Fixture(ProxyConfig config = {}, faulthex::wire::FaultPredicate predicate = {})
+      : upstream(io),
+        proxy(std::move(config), upstream.port(), std::move(predicate), observer) {
+    port = proxy.start();
+    REQUIRE(port != 0);
+  }
+
+  ~Fixture() {
+    proxy.stop();
+    upstream.close();
+  }
+
+  Fixture(const Fixture &) = delete;
+  Fixture &operator=(const Fixture &) = delete;
+
+  /// Connects a client and returns both ends once the relay has linked them.
+  std::pair<std::unique_ptr<BlockingPeer>, std::unique_ptr<BlockingPeer>> link() {
+    auto client = std::make_unique<BlockingPeer>(io);
+    client->connect(port);
+    auto broker = upstream.accept();
+    return {std::move(client), std::move(broker)};
+  }
+
+  asio::io_context io;
+  UpstreamServer upstream;
+  RecordingObserver observer;
+  Proxy proxy;
+  std::uint16_t port{};
+};
+
+FaultSpec trade_spec() {
+  return FaultSpec{
+      .id = "drop-first-partial-fill",
+      .direction = Direction::BrokerToClient,
+      .msg_type = "8",
+      .exec_type = "F",
+      .exec_id = "TRADE-001",
+      .cum_qty = 40,
+      .require_not_poss_dup = true,
+      .max_hits = 1,
+  };
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Wire integrity
+// ---------------------------------------------------------------------------
+
+TEST_CASE("frames relay byte for byte in both directions", "[proxy][integration]") {
+  Fixture fx;
+  auto [client, broker] = fx.link();
+
+  const std::string c2b = heartbeat_frame(1);
+  client->write(c2b);
+  CHECK(broker->read_exactly(c2b.size()) == c2b);
+
+  const std::string b2c = trade_frame();
+  broker->write(b2c);
+  CHECK(client->read_exactly(b2c.size()) == b2c);
+
+  REQUIRE(fx.observer.wait_forwarded(2));
+  const auto counters = fx.proxy.counters();
+  CHECK(counters.frames_observed == 2);
+  CHECK(counters.frames_forwarded == 2);
+  CHECK(counters.faults_injected == 0);
+
+  fx.observer.with_lock([&] {
+    REQUIRE(fx.observer.forwarded.size() == 2);
+    CHECK(fx.observer.forwarded[0].direction == Direction::ClientToBroker);
+    CHECK(fx.observer.forwarded[1].direction == Direction::BrokerToClient);
+    return 0;
+  });
+}
+
+TEST_CASE("fragmented reads and coalesced frames both relay intact", "[proxy][integration]") {
+  Fixture fx;
+  auto [client, broker] = fx.link();
+
+  SECTION("a single frame split across many writes") {
+    const std::string frame = trade_frame();
+    for (const char c : frame) {
+      broker->write(std::string_view{&c, 1});
+    }
+    CHECK(client->read_exactly(frame.size()) == frame);
+  }
+
+  SECTION("several frames coalesced into one write") {
+    std::string batch;
+    for (std::uint64_t i = 1; i <= 8; ++i) {
+      batch += heartbeat_frame(i, "BROKER", "CLIENT");
+    }
+    broker->write(batch);
+    CHECK(client->read_exactly(batch.size()) == batch);
+
+    REQUIRE(fx.observer.wait_forwarded(8));
+    fx.observer.with_lock([&] {
+      REQUIRE(fx.observer.forwarded.size() == 8);
+      for (std::size_t i = 0; i < 8; ++i) {
+        CHECK(fx.observer.forwarded[i].seq_num == i + 1);
+      }
+      return 0;
+    });
+  }
+
+  SECTION("a large burst survives partial writes in both directions") {
+    std::string up_batch;
+    std::string down_batch;
+    for (std::uint64_t i = 1; i <= 200; ++i) {
+      up_batch += heartbeat_frame(i, "CLIENT", "BROKER");
+      down_batch += trade_frame(i);
+    }
+    std::thread writer([&] { broker->write(down_batch); });
+    client->write(up_batch);
+    const std::string got_down = client->read_exactly(down_batch.size());
+    const std::string got_up = broker->read_exactly(up_batch.size());
+    writer.join();
+    CHECK(got_down == down_batch);
+    CHECK(got_up == up_batch);
+  }
+}
+
+TEST_CASE("valid frames before a corrupt frame in one read are still delivered", "[proxy][integration]") {
+  // Defined behaviour: frames decoded before the error are complete, valid and
+  // already committed, so they are flushed; the pair then closes reporting the
+  // decode failure. The alternative -- retroactively discarding good data --
+  // would make the relay lie about what crossed it.
+  Fixture fx;
+  auto [client, broker] = fx.link();
+
+  const std::string good_a = heartbeat_frame(1, "BROKER", "CLIENT");
+  const std::string good_b = heartbeat_frame(2, "BROKER", "CLIENT");
+  std::string corrupt = trade_frame(3);
+  corrupt[corrupt.size() - 2] = corrupt[corrupt.size() - 2] == '0' ? '1' : '0'; // break the checksum
+
+  broker->write(good_a + good_b + corrupt);
+
+  const std::string delivered = client->read_until_eof();
+  CHECK(delivered == good_a + good_b);
+
+  REQUIRE(fx.observer.wait_closed(1));
+  fx.observer.with_lock([&] {
+    REQUIRE(fx.observer.closed.size() == 1);
+    CHECK(fx.observer.closed[0].reason == CloseReason::framing_error);
+    CHECK(fx.observer.closed[0].detail.find("checksum_mismatch") != std::string::npos);
+    CHECK(fx.observer.forwarded.size() == 2);
+    return 0;
+  });
+}
+
+TEST_CASE("an incomplete frame is never forwarded", "[proxy][integration]") {
+  Fixture fx;
+  auto [client, broker] = fx.link();
+
+  const std::string frame = trade_frame();
+  const std::string partial = frame.substr(0, frame.size() - 3);
+  broker->write(partial);
+
+  // Wait for the relay to have actually read those bytes. Reading a frame back
+  // on the OTHER direction does not order this one: the two sockets are
+  // independent, and asserting on the gauge without this wait races the io
+  // thread. (It did: the whole-binary run failed here 22 times in 25.)
+  REQUIRE(fx.observer.wait_for([&] {
+    return fx.proxy.stats(Direction::BrokerToClient).buffered_bytes == partial.size();
+  }));
+
+  // Positive control: a complete frame on the same pair does cross promptly,
+  // so the absence below is about the partial frame, not a dead relay.
+  const std::string probe = heartbeat_frame(9, "CLIENT", "BROKER");
+  client->write(probe);
+  CHECK(broker->read_exactly(probe.size()) == probe);
+  REQUIRE(fx.observer.wait_forwarded(1));
+
+  // Nothing of the partial frame reached the client.
+  CHECK(fx.proxy.stats(Direction::BrokerToClient).buffered_bytes == partial.size());
+  CHECK(fx.proxy.counters().frames_forwarded == 1);
+  CHECK(fx.proxy.counters().frames_observed == 1);
+
+  broker->close();
+  REQUIRE(fx.observer.wait_closed(1));
+  REQUIRE(fx.observer.wait_for([&] { return !fx.observer.errors.empty(); }));
+  fx.observer.with_lock([&] {
+    CHECK(fx.observer.errors[0].find("do not form a complete frame") != std::string::npos);
+    return 0;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Fault semantics
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the suppressed frame never reaches the downstream socket", "[proxy][integration][fault]") {
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  Fixture fx{ProxyConfig{}, fault.as_predicate()};
+  auto [client, broker] = fx.link();
+
+  // Positive control: the ACK crosses normally, so a later absence cannot be
+  // blamed on a relay that was never working.
+  const std::string ack = ack_frame(2);
+  broker->write(ack);
+  CHECK(client->read_exactly(ack.size()) == ack);
+
+  const std::string trade = trade_frame(3, "TRADE-001");
+  broker->write(trade);
+
+  REQUIRE(fx.observer.wait_injected(1));
+
+  // Independent evidence: drain the client socket to EOF and inspect every byte
+  // that ever arrived. Not a prefix of the suppressed frame may appear.
+  const std::string everything = ack + client->read_until_eof();
+  CHECK(everything == ack);
+  CHECK(everything.find("TRADE-001") == std::string::npos);
+  CHECK(everything.find(trade) == std::string::npos);
+  CHECK(everything.find(trade.substr(0, 16)) == std::string::npos);
+
+  REQUIRE(fx.observer.wait_closed(1));
+  fx.observer.with_lock([&] {
+    REQUIRE(fx.observer.injected.size() == 1);
+    CHECK(fx.observer.injected[0].exec_id == "TRADE-001");
+    CHECK(fx.observer.injected[0].bytes == trade); // retained as evidence
+    CHECK(fx.observer.closed[0].reason == CloseReason::fault_injected);
+
+    // The suppressed frame was observed and decided, but never forwarded.
+    const auto forwarded_trade = std::ranges::count_if(
+        fx.observer.forwarded, [](const auto &f) { return f.seq_num == 3; });
+    CHECK(forwarded_trade == 0);
+    const auto observed_trade = std::ranges::count_if(
+        fx.observer.observed, [](const auto &o) { return o.seq_num == 3; });
+    CHECK(observed_trade == 1);
+    return 0;
+  });
+
+  CHECK(fx.proxy.counters().faults_injected == 1);
+  CHECK(fault.hits() == 1);
+}
+
+TEST_CASE("observation, decision and forwarding are distinct events", "[proxy][integration][fault]") {
+  // A predicate match is not proof the suppression held, and a completed write
+  // is not proof of application receipt. The relay must report all three
+  // separately so an experiment can tell them apart.
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  Fixture fx{ProxyConfig{}, fault.as_predicate()};
+  auto [client, broker] = fx.link();
+
+  broker->write(ack_frame(2));
+  REQUIRE(fx.observer.wait_forwarded(1));
+  broker->write(trade_frame(3));
+  REQUIRE(fx.observer.wait_injected(1));
+  REQUIRE(fx.observer.wait_closed(1));
+
+  fx.observer.with_lock([&] {
+    CHECK(fx.observer.observed.size() == 2);  // both frames seen
+    CHECK(fx.observer.decided.size() == 2);   // both decided
+    CHECK(fx.observer.forwarded.size() == 1); // only the ACK written out
+    CHECK(fx.observer.injected.size() == 1);
+    CHECK(fx.observer.decided[0].decision == Decision::Forward);
+    CHECK(fx.observer.decided[1].decision == Decision::DropAndDisconnect);
+    return 0;
+  });
+}
+
+TEST_CASE("non-matching frames pass through untouched", "[proxy][integration][fault]") {
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  Fixture fx{ProxyConfig{}, fault.as_predicate()};
+  auto [client, broker] = fx.link();
+
+  // Right direction and MsgType, wrong ExecID -- and the same frame travelling
+  // the other way, which the direction clause must reject.
+  const std::string other = trade_frame(3, "TRADE-999");
+  broker->write(other);
+  CHECK(client->read_exactly(other.size()) == other);
+
+  const std::string upstream_copy = trade_frame(4, "TRADE-001");
+  client->write(upstream_copy);
+  CHECK(broker->read_exactly(upstream_copy.size()) == upstream_copy);
+
+  // The peer can read the bytes before our write-completion handler runs, so
+  // wait on the forwarding events rather than inferring them from the read.
+  REQUIRE(fx.observer.wait_forwarded(2));
+  CHECK_FALSE(fault.fired());
+  CHECK(fx.proxy.counters().faults_injected == 0);
+  CHECK(fx.proxy.counters().frames_forwarded == 2);
+}
+
+TEST_CASE("fired state survives reconnection and is not re-armed", "[proxy][integration][fault]") {
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  Fixture fx{ProxyConfig{}, fault.as_predicate()};
+
+  {
+    auto [client, broker] = fx.link();
+    broker->write(trade_frame(3));
+    REQUIRE(fx.observer.wait_injected(1));
+    REQUIRE(fx.observer.wait_closed(1));
+    CHECK(client->read_until_eof().empty());
+  }
+
+  // Reconnect: a brand-new pair, same experiment, same fault object.
+  auto [client2, broker2] = fx.link();
+  REQUIRE(fx.observer.wait_for([&] { return fx.observer.opened.size() >= 2; }));
+
+  const std::string replay = trade_frame(3);
+  broker2->write(replay);
+  CHECK(client2->read_exactly(replay.size()) == replay);
+
+  CHECK(fault.hits() == 1);
+  CHECK(fx.proxy.counters().faults_injected == 1);
+  CHECK(fx.proxy.counters().connections_opened == 2);
+}
+
+TEST_CASE("a new connection does not inherit incomplete bytes", "[proxy][integration][fault]") {
+  Fixture fx;
+  const std::string frame = trade_frame(3);
+
+  {
+    auto [client, broker] = fx.link();
+    broker->write(frame.substr(0, 20)); // half a frame, then drop the connection
+    REQUIRE(fx.observer.wait_for([&] {
+      return fx.proxy.stats(Direction::BrokerToClient).buffered_bytes == 20;
+    }));
+    broker->close();
+    client->close();
+    REQUIRE(fx.observer.wait_closed(1));
+  }
+
+  auto [client2, broker2] = fx.link();
+  REQUIRE(fx.observer.wait_for([&] { return fx.observer.opened.size() >= 2; }));
+  CHECK(fx.proxy.stats(Direction::BrokerToClient).buffered_bytes == 0);
+
+  // If the stale 20 bytes had carried over, this frame would decode as garbage.
+  broker2->write(frame);
+  CHECK(client2->read_exactly(frame.size()) == frame);
+  fx.observer.with_lock([&] {
+    CHECK(fx.observer.closed.size() == 1);
+    return 0;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Backpressure
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a stalled reader bounds memory instead of growing the queue", "[proxy][integration][backpressure]") {
+  ProxyConfig config;
+  config.pause_read_above_bytes = 16 * 1024;
+  config.resume_read_below_bytes = 4 * 1024;
+  config.max_pending_bytes = 256 * 1024;
+  Fixture fx{config};
+  auto [client, broker] = fx.link();
+
+  // The client never reads. The relay must stop pulling from the broker once
+  // the client-bound queue passes the pause mark.
+  const std::string frame = trade_frame(1);
+  std::string burst;
+  while (burst.size() < 4 * 1024 * 1024) {
+    burst += frame;
+  }
+
+  std::atomic<bool> writer_done{false};
+  std::thread writer([&] {
+    std::error_code ec;
+    std::size_t offset = 0;
+    while (offset < burst.size() && !ec) {
+      const std::size_t n = broker->socket().write_some(
+          asio::buffer(burst.data() + offset, std::min<std::size_t>(64 * 1024, burst.size() - offset)), ec);
+      offset += n;
+      if (fx.proxy.stats(Direction::BrokerToClient).pending_bytes >= config.pause_read_above_bytes) {
+        break; // backpressure engaged; stop feeding
+      }
+    }
+    writer_done = true;
+  });
+
+  // Memory stays bounded for the whole run.
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  std::size_t worst_pending = 0;
+  std::size_t worst_buffered = 0;
+  while (std::chrono::steady_clock::now() < deadline && !writer_done) {
+    const auto stats = fx.proxy.stats(Direction::BrokerToClient);
+    worst_pending = std::max(worst_pending, stats.pending_bytes);
+    worst_buffered = std::max(worst_buffered, stats.buffered_bytes);
+    REQUIRE(stats.pending_bytes <= config.max_pending_bytes);
+    REQUIRE(stats.buffered_bytes <= config.framer_limits.max_buffered_bytes);
+  }
+  writer.join();
+
+  INFO("worst pending " << worst_pending << ", worst buffered " << worst_buffered);
+  CHECK(worst_pending <= config.max_pending_bytes);
+
+  // No resource-limit close: backpressure, not failure.
+  fx.observer.with_lock([&] {
+    for (const auto &c : fx.observer.closed) {
+      CHECK(c.reason != CloseReason::resource_limit);
+    }
+    return 0;
+  });
+
+  // And the relay recovers: once the client drains, traffic flows again.
+  const std::string drained = client->read_exactly(frame.size() * 4);
+  CHECK(drained.starts_with(frame));
+}
+
+TEST_CASE("exceeding the hard pending ceiling is a diagnosable close", "[proxy][integration][backpressure]") {
+  // Backstop behaviour: with the pause mark above the hard ceiling, a stalled
+  // reader must produce an explicit resource_limit close rather than growth.
+  ProxyConfig config;
+  config.pause_read_above_bytes = 8 * 1024 * 1024; // deliberately never engages
+  config.resume_read_below_bytes = 1024;
+  config.max_pending_bytes = 64 * 1024;
+  Fixture fx{config};
+  auto [client, broker] = fx.link();
+
+  const std::string frame = trade_frame(1);
+  std::string burst;
+  while (burst.size() < 2 * 1024 * 1024) {
+    burst += frame;
+  }
+  std::thread writer([&] {
+    std::error_code ignored;
+    static_cast<void>(asio::write(broker->socket(), asio::buffer(burst), ignored));
+  });
+
+  REQUIRE(fx.observer.wait_closed(1));
+  fx.observer.with_lock([&] {
+    REQUIRE_FALSE(fx.observer.closed.empty());
+    CHECK(fx.observer.closed[0].reason == CloseReason::resource_limit);
+    CHECK(fx.observer.closed[0].detail.find("exceeds") != std::string::npos);
+    return 0;
+  });
+  client->close();
+  writer.join();
+}
+
+TEST_CASE("an idle relay does not spin", "[proxy][integration][backpressure]") {
+  Fixture fx;
+  auto [client, broker] = fx.link();
+  REQUIRE(fx.observer.wait_for([&] { return !fx.observer.opened.empty(); }));
+
+  // Nothing is sent. If the read loop busy-looped, these counters would move.
+  const auto before = fx.proxy.counters();
+  CHECK_FALSE(fx.observer.wait_for([&] { return !fx.observer.observed.empty(); }, 300ms));
+  const auto after = fx.proxy.counters();
+  CHECK(before.frames_observed == after.frames_observed);
+  CHECK(after.frames_observed == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle and shutdown
+// ---------------------------------------------------------------------------
+
+TEST_CASE("upstream connect failure is reported and the listener survives", "[proxy][integration][lifecycle]") {
+  asio::io_context io;
+  RecordingObserver observer;
+  std::uint16_t dead_port = 0;
+  {
+    // Bind and immediately release a port so nothing is listening on it.
+    asio::ip::tcp::acceptor probe(io, asio::ip::tcp::endpoint{asio::ip::make_address("127.0.0.1"), 0});
+    dead_port = probe.local_endpoint().port();
+  }
+
+  Proxy proxy{ProxyConfig{}, dead_port, {}, observer};
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+
+  REQUIRE(observer.wait_closed(1));
+  observer.with_lock([&] {
+    CHECK(observer.closed[0].reason == CloseReason::upstream_connect_failed);
+    return 0;
+  });
+
+  // Still accepting afterwards.
+  BlockingPeer again{io};
+  REQUIRE_NOTHROW(again.connect(port));
+  REQUIRE(observer.wait_for([&] { return observer.opened.size() >= 2; }));
+  proxy.stop();
+}
+
+TEST_CASE("EOF ends the pair after flushing, in either direction", "[proxy][integration][lifecycle]") {
+  // Documented policy: a FIX session is bidirectional, so EOF from either peer
+  // ends the pair. TCP cannot tell shutdown(SHUT_WR) from a full close, so
+  // waiting for a second EOF would hang whenever the first peer closed fully.
+  // Nothing already decoded is dropped, and the surviving peer sees a clean
+  // FIN rather than a reset.
+  Fixture fx;
+
+  SECTION("client EOF closes the pair and the broker sees a clean EOF") {
+    auto [client, broker] = fx.link();
+    const std::string frame = heartbeat_frame(1);
+    client->write(frame);
+    CHECK(broker->read_exactly(frame.size()) == frame);
+
+    client->close();
+    REQUIRE(fx.observer.wait_closed(1));
+    CHECK(broker->read_until_eof().empty()); // EOF, not a reset
+    fx.observer.with_lock([&] {
+      CHECK(fx.observer.closed[0].reason == CloseReason::peer_eof);
+      return 0;
+    });
+  }
+
+  SECTION("broker EOF closes the pair") {
+    auto [client, broker] = fx.link();
+    broker->shutdown_send();
+    REQUIRE(fx.observer.wait_closed(1));
+    fx.observer.with_lock([&] {
+      CHECK(fx.observer.closed[0].reason == CloseReason::peer_eof);
+      return 0;
+    });
+  }
+
+  SECTION("data written immediately before EOF is still delivered") {
+    auto [client, broker] = fx.link();
+    // One frame and the close, back to back: the frame must survive the race.
+    const std::string frame = trade_frame(5);
+    broker->write(frame);
+    broker->shutdown_send();
+
+    CHECK(client->read_until_eof() == frame);
+    REQUIRE(fx.observer.wait_closed(1));
+    fx.observer.with_lock([&] {
+      CHECK(fx.observer.forwarded.size() == 1);
+      CHECK(fx.observer.closed[0].reason == CloseReason::peer_eof);
+      return 0;
+    });
+  }
+
+  SECTION("several queued frames are all flushed before the close") {
+    auto [client, broker] = fx.link();
+    std::string batch;
+    for (std::uint64_t i = 1; i <= 50; ++i) {
+      batch += trade_frame(i);
+    }
+    broker->write(batch);
+    broker->shutdown_send();
+
+    CHECK(client->read_until_eof() == batch);
+    REQUIRE(fx.observer.wait_closed(1));
+    CHECK(fx.proxy.counters().frames_forwarded == 50);
+  }
+}
+
+TEST_CASE("an abrupt peer disconnect closes the pair once", "[proxy][integration][lifecycle]") {
+  Fixture fx;
+  auto [client, broker] = fx.link();
+
+  const std::string frame = heartbeat_frame(1);
+  client->write(frame);
+  CHECK(broker->read_exactly(frame.size()) == frame);
+
+  broker->socket().set_option(asio::socket_base::linger(true, 0)); // force RST
+  broker->close();
+
+  REQUIRE(fx.observer.wait_closed(1));
+  CHECK_FALSE(fx.observer.wait_closed(2, 300ms)); // exactly once
+  CHECK(fx.proxy.counters().connections_closed == 1);
+}
+
+TEST_CASE("a pair closes exactly once however many causes pile up", "[proxy][integration][lifecycle]") {
+  // The relay guards "close both sides exactly once" in two places, which
+  // makes the invariant invisible to any single-mutation experiment: remove
+  // either guard and the other still holds. So assert it directly, by driving
+  // three independent close causes at the same connection.
+  OneShotFault fault{trade_spec()};
+  fault.arm();
+  Fixture fx{ProxyConfig{}, fault.as_predicate()};
+  auto [client, broker] = fx.link();
+
+  // Cause 1: the fault.
+  broker->write(trade_frame(3));
+  REQUIRE(fx.observer.wait_injected(1));
+  REQUIRE(fx.observer.wait_closed(1));
+
+  // Cause 2: both peers drop their sockets.
+  broker->socket().set_option(asio::socket_base::linger(true, 0));
+  broker->close();
+  client->close();
+
+  // Cause 3: the proxy shuts down.
+  fx.proxy.stop();
+
+  const auto id = fx.observer.with_lock([&] { return fx.observer.closed.at(0).id; });
+  const auto closes_for_pair = fx.observer.with_lock([&] {
+    return std::ranges::count_if(fx.observer.closed, [&](const auto &c) { return c.id == id; });
+  });
+  CHECK(closes_for_pair == 1);
+  CHECK(fx.observer.with_lock([&] { return fx.observer.closed.size(); }) == 1);
+  CHECK(fx.proxy.counters().connections_closed == 1);
+  CHECK(fx.proxy.counters().connections_opened == 1);
+
+  // And the reason reported is the first real cause, not a later teardown.
+  fx.observer.with_lock([&] {
+    CHECK(fx.observer.closed[0].reason == CloseReason::fault_injected);
+    return 0;
+  });
+}
+
+TEST_CASE("stop is idempotent and leaves no listener behind", "[proxy][integration][lifecycle]") {
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+  std::uint16_t port = 0;
+  {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    port = proxy.start();
+    CHECK(proxy.running());
+
+    BlockingPeer client{io};
+    client.connect(port);
+    auto broker = upstream.accept();
+    const std::string frame = heartbeat_frame(1);
+    client.write(frame);
+    CHECK(broker->read_exactly(frame.size()) == frame);
+
+    proxy.stop();
+    proxy.stop(); // idempotent
+    proxy.stop();
+    CHECK_FALSE(proxy.running());
+  } // destructor stops again
+
+  // The port is free: a fresh acceptor can take it.
+  asio::ip::tcp::acceptor rebind(io);
+  rebind.open(asio::ip::tcp::v4());
+  rebind.set_option(asio::ip::tcp::acceptor::reuse_address(true));
+  std::error_code ec;
+  rebind.bind(asio::ip::tcp::endpoint{asio::ip::make_address("127.0.0.1"), port}, ec);
+  CHECK_FALSE(ec);
+  upstream.close();
+}
+
+TEST_CASE("stop during an in-flight transfer tears down cleanly", "[proxy][integration][lifecycle]") {
+  ProxyConfig config;
+  config.pause_read_above_bytes = 32 * 1024;
+  config.resume_read_below_bytes = 8 * 1024;
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+
+  Proxy proxy{config, upstream.port(), {}, observer};
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+  auto broker = upstream.accept();
+
+  // Flood a client that never reads, so reads, writes and backpressure are all
+  // live when stop() arrives.
+  std::atomic<bool> stop_writer{false};
+  std::thread writer([&] {
+    const std::string frame = trade_frame(1);
+    std::error_code ec;
+    while (!stop_writer && !ec) {
+      static_cast<void>(broker->socket().write_some(asio::buffer(frame), ec));
+    }
+  });
+
+  REQUIRE(observer.wait_observed(1));
+  proxy.stop();
+  CHECK_FALSE(proxy.running());
+
+  stop_writer = true;
+  client.close();
+  writer.join();
+
+  observer.with_lock([&] {
+    REQUIRE_FALSE(observer.closed.empty());
+    CHECK(observer.closed.back().reason == CloseReason::shutdown);
+    return 0;
+  });
+  upstream.close();
+}
+
+TEST_CASE("stop before any connection, and after a failed start, are safe", "[proxy][integration][lifecycle]") {
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+
+  SECTION("started but never connected") {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    CHECK(proxy.start() != 0);
+    proxy.stop();
+    CHECK(proxy.counters().connections_opened == 0);
+  }
+
+  SECTION("never started at all") {
+    Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+    CHECK(proxy.bound_port() == 0);
+    REQUIRE_NOTHROW(proxy.stop());
+    REQUIRE_NOTHROW(proxy.stop());
+  }
+  upstream.close();
+}
+
+TEST_CASE("a second connection supersedes the first and is reported", "[proxy][integration][lifecycle]") {
+  Fixture fx;
+  auto [client1, broker1] = fx.link();
+  REQUIRE(fx.observer.wait_for([&] { return fx.observer.opened.size() == 1; }));
+
+  auto [client2, broker2] = fx.link();
+  REQUIRE(fx.observer.wait_for([&] { return fx.observer.opened.size() == 2; }));
+  REQUIRE(fx.observer.wait_closed(1));
+
+  fx.observer.with_lock([&] {
+    CHECK(fx.observer.closed[0].reason == CloseReason::replaced);
+    return 0;
+  });
+
+  const std::string frame = trade_frame(7);
+  broker2->write(frame);
+  CHECK(client2->read_exactly(frame.size()) == frame);
+}
+
+TEST_CASE("close reasons have distinct names", "[proxy][unit]") {
+  const std::vector<CloseReason> all{
+      CloseReason::peer_eof,      CloseReason::fault_injected, CloseReason::framing_error,
+      CloseReason::resource_limit, CloseReason::io_error,      CloseReason::upstream_connect_failed,
+      CloseReason::replaced,      CloseReason::shutdown,
+  };
+  std::set<std::string_view> names;
+  for (const auto reason : all) {
+    const std::string_view name = faulthex::wire::to_string(reason);
+    CHECK(name != "unknown");
+    names.insert(name);
+  }
+  CHECK(names.size() == all.size());
+}

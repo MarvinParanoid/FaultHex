@@ -36,6 +36,9 @@ C14 and C15.
 |---|---|---|---|---|
 | C14 | C | §3 | Dependencies fetched as archives pinned by commit SHA **and** SHA-256, not git clones | **done (M0.1)** |
 | C15 | C | §10 | `-Wnull-dereference` excluded from the strict warning set | **done (M0.1)** |
+| C16 | C | §5.2 | EOF from either side ends the pair after flushing; no half-open relaying | **done (M0.3)** |
+| C17 | C | §5.2 | A second connection supersedes the active pair instead of being refused | **done (M0.3)** |
+| C18 | C | §5.1 | Frames decoded before a decode error in the same read are still forwarded | **done (M0.3)** |
 
 ---
 
@@ -180,3 +183,50 @@ See ADR 0001 §7. GCC raises it from the middle end after inlining, so `-isystem
 does not suppress it; at `-O2` it fires inside Asio's `scheduler.ipp` and at
 `-O0` it does not fire at all. Kept out of the strict set rather than silently
 disabled at the call site.
+
+
+## C16 — EOF ends the pair, after flushing
+
+§5.2 asks for half-close to be handled but does not say what "handled" means.
+The implementation ends the pair on EOF from either side, after writing out
+everything already decoded, and via `shutdown()` so the surviving peer sees a
+clean FIN rather than a reset.
+
+The reason is that TCP cannot distinguish `shutdown(SHUT_WR)` from a full
+`close()`: both deliver EOF to the reader, and the difference only shows up when
+a later write fails. Keeping the pair half-open therefore means waiting for a
+second EOF that a fully closed peer can never send. An early draft did exactly
+that and two lifecycle tests hung until their ten-second deadline — in an
+experiment that would have surfaced as a timeout, i.e. an ERROR with no
+diagnosis, which is precisely the outcome §9 says must be distinguishable from
+a real result.
+
+A FIX session is bidirectional in any case: once either peer stops sending, the
+session connection is over and the relay has nothing useful left to do for it.
+Nothing already decoded is lost; a test writes a frame and closes back-to-back
+and asserts the frame still arrives, and another queues fifty frames before the
+close and asserts all fifty do.
+
+## C17 — A second connection supersedes the active pair
+
+§5.2 says only one active pair is permitted in M0 but does not say what to do
+with a second connection. Refusing it would be the literal reading, and it is
+the wrong behaviour here: during the M0.5 reconnect the initiator may well
+connect before the relay has finished tearing down the previous pair, and a
+refusal would stall the recovery the experiment exists to demonstrate.
+
+The new connection is accepted, the previous pair is closed with
+`CloseReason::replaced`, and the replacement is reported. The event makes an
+unexpected overlap visible instead of silent, which a refusal would not.
+
+## C18 — Valid frames preceding a decode error are still forwarded
+
+§5.1 requires a diagnosable close on malformed input but does not say what
+happens to frames that were decoded from the *same* read before the bad bytes.
+
+They are forwarded, and the pair then closes reporting the decode failure.
+Those frames are complete, checksum-verified and already committed; discarding
+them retroactively would make the relay misreport what crossed it, and the
+wire trace would then disagree with what the peer actually received. Fault
+injection is different and deliberately so: the suppressed frame is never
+enqueued in the first place, so flushing cannot leak it.
