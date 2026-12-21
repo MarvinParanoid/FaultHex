@@ -1,0 +1,433 @@
+// The journal is evidence infrastructure, so these tests are about the two
+// ways evidence goes wrong: it is silently incomplete, or it is silently
+// lost. Every test here either pins an exact byte/id relationship or forces a
+// failure and insists the journal admits to it.
+
+#include "faulthex/trace/journal.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <fcntl.h>
+#include <csignal>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using faulthex::trace::Journal;
+using faulthex::trace::JournalLimits;
+using faulthex::trace::Span;
+using faulthex::trace::Stream;
+
+/// A directory that exists for one test and then does not.
+class Scratch {
+public:
+  Scratch() {
+    std::random_device device;
+    std::ostringstream name;
+    name << "faulthex-journal-" << std::hex << device() << device();
+    path_ = std::filesystem::temp_directory_path() / name.str();
+    std::filesystem::create_directories(path_);
+  }
+  ~Scratch() {
+    std::error_code ec;
+    std::filesystem::permissions(path_,
+                                 std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::add,
+                                 ec);
+    std::filesystem::remove_all(path_, ec);
+  }
+  Scratch(const Scratch &) = delete;
+  Scratch &operator=(const Scratch &) = delete;
+  Scratch(Scratch &&) = delete;
+  Scratch &operator=(Scratch &&) = delete;
+
+  [[nodiscard]] const std::filesystem::path &path() const noexcept { return path_; }
+
+private:
+  std::filesystem::path path_;
+};
+
+std::string read_file(const std::filesystem::path &path) {
+  std::ifstream file(path, std::ios::binary);
+  std::ostringstream buffer;
+  buffer << file.rdbuf();
+  return buffer.str();
+}
+
+std::vector<nlohmann::json> read_events(const std::filesystem::path &directory) {
+  std::vector<nlohmann::json> events;
+  std::ifstream file(directory / "events.jsonl");
+  std::string line;
+  while (std::getline(file, line)) {
+    if (!line.empty()) {
+      events.push_back(nlohmann::json::parse(line));
+    }
+  }
+  return events;
+}
+
+} // namespace
+
+TEST_CASE("every recorded event reaches the file as one line", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+
+  std::vector<std::uint64_t> ids;
+  {
+    Journal journal(directory);
+    REQUIRE_FALSE(journal.failed());
+    for (int i = 0; i < 100; ++i) {
+      nlohmann::json context;
+      context["index"] = i;
+      ids.push_back(journal.record("sample", context));
+    }
+    REQUIRE(journal.events_recorded() == 100);
+    const auto finished = journal.finish();
+    REQUIRE(finished.has_value());
+  }
+
+  const auto events = read_events(directory);
+  REQUIRE(events.size() == 100);
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    // Ids are the correlation handle the experiment cites, so the id the
+    // caller was handed must be the id on disk -- not merely some id.
+    REQUIRE(events[i].at("event_id").get<std::uint64_t>() == ids[i]);
+    REQUIRE(events[i].at("type").get<std::string>() == "sample");
+    REQUIRE(events[i].at("context").at("index").get<int>() == static_cast<int>(i));
+    REQUIRE(events[i].contains("elapsed_ms"));
+    // FIX-shaped UTC with milliseconds, so a journal line and a FIX log line
+    // can be lined up by eye: 20261221-08:15:30.123
+    const auto utc = events[i].at("utc").get<std::string>();
+    REQUIRE(utc.size() == 21);
+    REQUIRE(utc[8] == '-');
+    REQUIRE(utc[17] == '.');
+  }
+  REQUIRE(ids.front() == 1);
+  REQUIRE(ids.back() == 100);
+}
+
+TEST_CASE("a wire span names the exact bytes it was given", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+
+  const std::vector<std::string> to_broker{"8=FIX.4.4|A", "8=FIX.4.4|BB", "8=FIX.4.4|CCC"};
+  const std::vector<std::string> to_client{"8=FIX.4.4|zzzz", "8=FIX.4.4|y"};
+  std::vector<Span> broker_spans;
+  std::vector<Span> client_spans;
+  {
+    Journal journal(directory);
+    for (const auto &bytes : to_broker) {
+      broker_spans.push_back(journal.append_wire(Stream::client_to_broker, bytes));
+    }
+    for (const auto &bytes : to_client) {
+      client_spans.push_back(journal.append_wire(Stream::broker_to_client, bytes));
+    }
+    REQUIRE(journal.finish().has_value());
+  }
+
+  const auto c2b = read_file(directory / "wire.c2b.fix");
+  const auto b2c = read_file(directory / "wire.b2c.fix");
+
+  // The point of a span is that a reader can cut the original frame back out
+  // of the stream. Anything less exact is a pointer to roughly where the
+  // evidence might be.
+  for (std::size_t i = 0; i < to_broker.size(); ++i) {
+    REQUIRE(broker_spans[i].length == to_broker[i].size());
+    REQUIRE(c2b.substr(broker_spans[i].offset, broker_spans[i].length) == to_broker[i]);
+  }
+  for (std::size_t i = 0; i < to_client.size(); ++i) {
+    REQUIRE(client_spans[i].length == to_client[i].size());
+    REQUIRE(b2c.substr(client_spans[i].offset, client_spans[i].length) == to_client[i]);
+  }
+
+  // The two directions are separate files with separate offsets; one must not
+  // advance the other.
+  REQUIRE(broker_spans.front().offset == 0);
+  REQUIRE(client_spans.front().offset == 0);
+  REQUIRE(c2b.size() == 11 + 12 + 13);
+  REQUIRE(b2c.size() == 14 + 11);
+}
+
+TEST_CASE("concurrent writers lose nothing and share no id", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+
+  constexpr int kThreads = 8;
+  constexpr int kPerThread = 500;
+  std::vector<std::vector<std::uint64_t>> handed_out(kThreads);
+  {
+    Journal journal(directory);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&journal, &handed_out, t] {
+        for (int i = 0; i < kPerThread; ++i) {
+          nlohmann::json context;
+          context["thread"] = t;
+          context["index"] = i;
+          handed_out[static_cast<std::size_t>(t)].push_back(journal.record("sample", context));
+          // A frame's bytes and its event are recorded from the same thread in
+          // real use; exercise both paths against the same lock.
+          const Span span = journal.append_wire(
+              t % 2 == 0 ? Stream::client_to_broker : Stream::broker_to_client, "xy");
+          REQUIRE(span.length == 2);
+        }
+      });
+    }
+    for (auto &thread : threads) {
+      thread.join();
+    }
+    REQUIRE(journal.finish().has_value());
+    REQUIRE_FALSE(journal.failed());
+  }
+
+  std::set<std::uint64_t> unique;
+  for (const auto &per_thread : handed_out) {
+    REQUIRE(per_thread.size() == kPerThread);
+    for (const auto id : per_thread) {
+      REQUIRE(unique.insert(id).second);
+    }
+  }
+  REQUIRE(unique.size() == kThreads * kPerThread);
+  REQUIRE(*unique.begin() == 1);
+  REQUIRE(*unique.rbegin() == kThreads * kPerThread);
+
+  const auto events = read_events(directory);
+  REQUIRE(events.size() == kThreads * kPerThread);
+  std::set<std::uint64_t> on_disk;
+  for (const auto &event : events) {
+    on_disk.insert(event.at("event_id").get<std::uint64_t>());
+  }
+  REQUIRE(on_disk == unique);
+
+  // Half the threads wrote to each stream, two bytes a time.
+  REQUIRE(read_file(directory / "wire.c2b.fix").size() == (kThreads / 2) * kPerThread * 2);
+  REQUIRE(read_file(directory / "wire.b2c.fix").size() == (kThreads / 2) * kPerThread * 2);
+}
+
+TEST_CASE("the byte budget is an error, not a truncation", "[journal]") {
+  const Scratch scratch;
+
+  SECTION("a run inside the budget is clean") {
+    const auto directory = scratch.path() / "under";
+    Journal journal(directory, JournalLimits{.max_bytes = 64 * 1024, .max_queued_items = 65536});
+    for (int i = 0; i < 20; ++i) {
+      journal.record("sample", nlohmann::json{{"index", i}});
+    }
+    REQUIRE_FALSE(journal.failed());
+    REQUIRE(journal.finish().has_value());
+  }
+
+  SECTION("a run past the budget says so") {
+    const auto directory = scratch.path() / "over";
+    Journal journal(directory, JournalLimits{.max_bytes = 512, .max_queued_items = 65536});
+    for (int i = 0; i < 1000; ++i) {
+      journal.record("sample", nlohmann::json{{"index", i}});
+    }
+    REQUIRE(journal.failed());
+    const auto finished = journal.finish();
+    REQUIRE_FALSE(finished.has_value());
+    REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("budget"));
+    // Silence is the failure mode that matters: a truncated artifact that
+    // still reports success would let an experiment pass on evidence it
+    // never wrote.
+    REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("512"));
+  }
+}
+
+TEST_CASE("a directory that cannot be created is a failure, not an empty run", "[journal]") {
+  const Scratch scratch;
+  // A regular file where a directory would have to go. No disk needs filling
+  // and no permission trick is involved, so this behaves the same for any
+  // user, root included.
+  const auto blocker = scratch.path() / "blocker";
+  { std::ofstream file(blocker); file << "not a directory\n"; }
+
+  Journal journal(blocker / "run");
+  REQUIRE(journal.failed());
+  const auto finished = journal.finish();
+  REQUIRE_FALSE(finished.has_value());
+  REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("cannot create"));
+
+  // Recording into a journal that never opened must stay safe and must not
+  // retroactively look successful.
+  journal.record("sample", nlohmann::json::object());
+  REQUIRE(journal.failed());
+}
+
+TEST_CASE("write_json reports a failure instead of leaving a partial file", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+  Journal journal(directory);
+  REQUIRE_FALSE(journal.failed());
+
+  SECTION("a good write lands complete") {
+    nlohmann::json document;
+    document["status"] = "pass";
+    document["events"] = 3;
+    REQUIRE(journal.write_json("summary.json", document).has_value());
+
+    const auto parsed = nlohmann::json::parse(read_file(directory / "summary.json"));
+    REQUIRE(parsed.at("status").get<std::string>() == "pass");
+    REQUIRE(parsed.at("events").get<int>() == 3);
+    // Temp-and-rename: nothing half-written is left lying around to be read
+    // as a result.
+    REQUIRE_FALSE(std::filesystem::exists(directory / "summary.json.partial"));
+  }
+
+  SECTION("an unwritable destination is reported") {
+    nlohmann::json document;
+    document["status"] = "pass";
+    const auto result = journal.write_json("missing-subdir/summary.json", document);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("summary.json"));
+    REQUIRE_FALSE(std::filesystem::exists(directory / "missing-subdir/summary.json"));
+  }
+
+  REQUIRE(journal.finish().has_value());
+}
+
+TEST_CASE("finish is idempotent and keeps its verdict", "[journal]") {
+  const Scratch scratch;
+
+  SECTION("a healthy journal stays healthy") {
+    Journal journal(scratch.path() / "ok");
+    journal.record("sample", nlohmann::json::object());
+    REQUIRE(journal.finish().has_value());
+    REQUIRE(journal.finish().has_value());
+    REQUIRE_FALSE(journal.failed());
+  }
+
+  SECTION("a failed journal keeps failing") {
+    Journal journal(scratch.path() / "bad", JournalLimits{.max_bytes = 8, .max_queued_items = 4});
+    journal.record("sample", nlohmann::json{{"padding", std::string(64, 'x')}});
+    const auto first = journal.finish();
+    REQUIRE_FALSE(first.has_value());
+    const auto second = journal.finish();
+    REQUIRE_FALSE(second.has_value());
+    REQUIRE(first.error() == second.error());
+  }
+}
+
+TEST_CASE("a stalled writer blocks nobody and loses nothing quietly", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+  std::filesystem::create_directories(directory);
+
+  // A FIFO standing in for a disk that has stopped accepting writes. Nothing
+  // drains it, so once the pipe buffer fills the writer thread is stuck in
+  // write() -- a stalled sink, reproduced exactly and without touching the
+  // real filesystem's free space.
+  const auto fifo = directory / "events.jsonl";
+  REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+  const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+  REQUIRE(reader >= 0);
+
+  {
+    // The byte budget is set far out of reach so that the queue bound, not
+    // the budget, is what this test observes.
+    Journal journal(directory, JournalLimits{.max_bytes = 64 * 1024 * 1024,
+                                             .max_queued_items = 32});
+    REQUIRE_FALSE(journal.failed());
+
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20000; ++i) {
+      journal.record("sample", nlohmann::json{{"index", i}, {"padding", std::string(64, 'x')}});
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+
+    // The whole reason for the writer thread: a caller on the relay's io
+    // thread hands over an event and returns. If this ever becomes a wait on
+    // the sink, the relay stalls whenever the disk does.
+    REQUIRE(elapsed < std::chrono::seconds(10));
+    REQUIRE(journal.events_recorded() == 20000);
+
+    // With the sink stuck, 20000 events cannot have been written, and the
+    // journal must say so rather than report a short file as a complete one.
+    REQUIRE(journal.failed());
+    REQUIRE_THAT(journal.failure(), Catch::Matchers::ContainsSubstring("queue"));
+    REQUIRE_THAT(journal.failure(), Catch::Matchers::ContainsSubstring("32"));
+
+    // Let the writer finish so finish() can join it; the point was the stall,
+    // not a permanent hang.
+    std::atomic<bool> draining{true};
+    std::thread drain([&draining, reader] {
+      std::array<char, 4096> buffer{};
+      while (draining.load()) {
+        const auto read_bytes = ::read(reader, buffer.data(), buffer.size());
+        if (read_bytes < 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+    });
+
+    const auto finished = journal.finish();
+    draining = false;
+    drain.join();
+
+    REQUIRE_FALSE(finished.has_value());
+    REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("queue"));
+  }
+
+  ::close(reader);
+}
+
+TEST_CASE("a sink that fails mid-run is reported, not absorbed", "[journal]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+  std::filesystem::create_directories(directory);
+
+  // Same FIFO trick as the stalled writer, used the other way round: the
+  // reader goes away, so every subsequent write fails with EPIPE. A sink that
+  // starts refusing data part way through a run is the realistic disk failure
+  // -- and it must never be absorbed into a successful-looking artifact.
+  const auto fifo = directory / "events.jsonl";
+  REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+  const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+  REQUIRE(reader >= 0);
+
+  // EPIPE must come back as an error rather than killing the test process.
+  const auto previous = ::signal(SIGPIPE, SIG_IGN);
+
+  {
+    Journal journal(directory, JournalLimits{.max_bytes = 64 * 1024 * 1024,
+                                             .max_queued_items = 65536});
+    REQUIRE_FALSE(journal.failed());
+    ::close(reader);
+
+    // Comfortably more than a pipe buffer, so the stream cannot hold it all
+    // and a real write must be attempted.
+    for (int i = 0; i < 4000; ++i) {
+      journal.record("sample", nlohmann::json{{"index", i}, {"padding", std::string(64, 'x')}});
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!journal.failed() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(journal.failed());
+    REQUIRE_THAT(journal.failure(), Catch::Matchers::ContainsSubstring("writing"));
+
+    const auto finished = journal.finish();
+    REQUIRE_FALSE(finished.has_value());
+    REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("writing"));
+  }
+
+  ::signal(SIGPIPE, previous);
+}
