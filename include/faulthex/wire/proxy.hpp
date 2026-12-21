@@ -3,6 +3,7 @@
 #include "faulthex/wire/decision.hpp"
 #include "faulthex/wire/frame.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,6 +44,14 @@ struct ProxyConfig {
   /// backpressure working this is a backstop; reaching it is a resource_limit
   /// close with a diagnosable message, never silent growth.
   std::size_t max_pending_bytes = 256 * 1024;
+
+  /// Upper bound on the flush that precedes a close. A peer that has stopped
+  /// reading must not be able to hold a connection open indefinitely: without
+  /// this, EOF with a non-empty queue left the pair open for as long as the
+  /// peer refused to read, and teardown was bounded only by Proxy::stop().
+  /// On expiry the remaining bytes are abandoned and the close is reported
+  /// with its original reason plus how much went undelivered.
+  std::chrono::milliseconds flush_timeout{5000};
 };
 
 /// Observation seam.

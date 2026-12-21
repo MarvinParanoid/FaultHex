@@ -6,6 +6,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 
@@ -82,7 +83,8 @@ public:
         observer_(observer),
         telemetry_(telemetry),
         down_(std::move(downstream), config),
-        up_(tcp::socket{down_.socket.get_executor()}, config) {}
+        up_(tcp::socket{down_.socket.get_executor()}, config),
+        flush_timer_(down_.socket.get_executor()) {}
 
   void start(std::uint16_t upstream_port) {
     // Reset the shared gauges: they describe the live pair, and a new pair
@@ -400,6 +402,29 @@ private:
     if (!up_.out.empty() && !up_.writing) {
       start_write(Direction::ClientToBroker);
     }
+
+    if (down_.writing || up_.writing) {
+      // A peer that stops reading must not keep the pair alive for ever.
+      // Teardown is bounded by construction, not by someone calling stop().
+      flush_timer_.expires_after(config_.flush_timeout);
+      flush_timer_.async_wait([self = shared_from_this()](const std::error_code &ec) {
+        if (ec || self->closed_) {
+          return;
+        }
+        const std::size_t undelivered = self->down_.pending_bytes + self->up_.pending_bytes;
+        self->observer_.on_error(
+            self->id_,
+            std::format(
+                "flush truncated after {} ms with {} bytes undelivered",
+                self->config_.flush_timeout.count(),
+                undelivered));
+        self->detail_ += std::format(" (flush truncated, {} bytes undelivered)", undelivered);
+        // Keep the original reason: the EOF, fault or decode error is still
+        // why this pair ended; the truncation is how teardown finished.
+        self->discard_and_close();
+      });
+      return;
+    }
     maybe_finish_close();
   }
 
@@ -411,6 +436,13 @@ private:
     closing_ = true;
     reason_ = reason;
     detail_ = std::move(detail);
+    discard_and_close();
+  }
+
+  /// Abandons anything still queued and ends the pair. Queued frames that were
+  /// never written are NOT reported as forwarded -- on_frame_forwarded is only
+  /// ever emitted from a completed write.
+  void discard_and_close() {
     down_.out.clear();
     up_.out.clear();
     down_.pending_bytes = 0;
@@ -435,6 +467,7 @@ private:
       return; // exactly once
     }
     closed_ = true;
+    flush_timer_.cancel();
 
     std::error_code ignored;
     for (Side *side : {&down_, &up_}) {
@@ -456,6 +489,7 @@ private:
 
   Side down_;
   Side up_;
+  asio::steady_timer flush_timer_;
 
   bool closing_{false};
   bool closed_{false};

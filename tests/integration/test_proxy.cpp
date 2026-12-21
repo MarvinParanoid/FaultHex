@@ -462,6 +462,102 @@ TEST_CASE("exceeding the hard pending ceiling is a diagnosable close", "[proxy][
   writer.join();
 }
 
+TEST_CASE("teardown is bounded even when the peer stops reading", "[proxy][integration][lifecycle]") {
+  // Before the flush deadline existed, EOF with a non-empty queue left the
+  // pair open for as long as the peer refused to read: a probe held it open
+  // past ten seconds, and teardown was bounded only by someone calling stop().
+  ProxyConfig config;
+  config.pause_read_above_bytes = 8 * 1024 * 1024; // let a real queue build
+  config.max_pending_bytes = 16 * 1024 * 1024;
+  config.flush_timeout = 300ms;
+  Fixture fx{config};
+
+  auto [client, broker] = fx.link();
+  client->socket().set_option(asio::socket_base::receive_buffer_size(4096));
+
+  std::string batch;
+  for (std::uint64_t i = 1; i <= 40000; ++i) {
+    batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
+                         "58=" + std::string(400, 'x')});
+  }
+  std::thread feeder([&] {
+    std::error_code ignored;
+    asio::write(broker->socket(), asio::buffer(batch), ignored);
+  });
+
+  // Wait until a substantial queue has actually formed toward the stalled client.
+  REQUIRE(fx.observer.wait_for([&] {
+    return fx.proxy.stats(Direction::BrokerToClient).pending_bytes > 256 * 1024;
+  }));
+
+  const auto before = std::chrono::steady_clock::now();
+  broker->shutdown_send(); // EOF with the queue non-empty and the client not reading
+
+  REQUIRE(fx.observer.wait_closed(1, 5s));
+  const auto elapsed = std::chrono::steady_clock::now() - before;
+  CHECK(elapsed < 5s);
+
+  fx.observer.with_lock([&] {
+    // The original cause is preserved; the truncation is how teardown finished.
+    CHECK(fx.observer.closed[0].reason == CloseReason::peer_eof);
+    CHECK(fx.observer.closed[0].detail.find("flush truncated") != std::string::npos);
+    CHECK(std::ranges::any_of(fx.observer.errors, [](const std::string &e) {
+      return e.find("bytes undelivered") != std::string::npos;
+    }));
+
+    // Frames that were queued but never written must not be counted as
+    // forwarded: decoded and enqueued is not delivered.
+    CHECK(fx.observer.forwarded.size() < fx.observer.observed.size());
+    return 0;
+  });
+  CHECK(fx.proxy.counters().frames_forwarded < fx.proxy.counters().frames_observed);
+
+  client->close();
+  feeder.join();
+}
+
+TEST_CASE("stop() during a stalled flush returns promptly", "[proxy][integration][lifecycle]") {
+  ProxyConfig config;
+  config.pause_read_above_bytes = 8 * 1024 * 1024;
+  config.max_pending_bytes = 16 * 1024 * 1024;
+  config.flush_timeout = 60s; // deliberately long: stop() must not wait for it
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  RecordingObserver observer;
+  Proxy proxy{config, upstream.port(), {}, observer};
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+  client.socket().set_option(asio::socket_base::receive_buffer_size(4096));
+  auto broker = upstream.accept();
+
+  std::string batch;
+  for (std::uint64_t i = 1; i <= 40000; ++i) {
+    batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
+                         "58=" + std::string(400, 'x')});
+  }
+  std::thread feeder([&] {
+    std::error_code ignored;
+    asio::write(broker->socket(), asio::buffer(batch), ignored);
+  });
+  REQUIRE(observer.wait_for([&] {
+    return proxy.stats(Direction::BrokerToClient).pending_bytes > 256 * 1024;
+  }));
+  broker->shutdown_send();
+
+  const auto before = std::chrono::steady_clock::now();
+  proxy.stop();
+  const auto elapsed = std::chrono::steady_clock::now() - before;
+  INFO("stop() took " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
+  CHECK(elapsed < 5s); // not the 60s flush deadline
+  CHECK_FALSE(proxy.running());
+
+  client.close();
+  feeder.join();
+  upstream.close();
+}
+
 TEST_CASE("an idle relay does not spin", "[proxy][integration][backpressure]") {
   Fixture fx;
   auto [client, broker] = fx.link();
