@@ -53,6 +53,7 @@ std::string_view to_string(CloseReason reason) noexcept {
   case CloseReason::io_error:                return "io_error";
   case CloseReason::upstream_connect_failed: return "upstream_connect_failed";
   case CloseReason::replaced:                return "replaced";
+  case CloseReason::callback_error:          return "callback_error";
   case CloseReason::shutdown:                return "shutdown";
   }
   return "unknown";
@@ -99,8 +100,10 @@ public:
     // see the previous connection's residue and could conclude that incomplete
     // bytes had carried over.
     publish_stats();
-    observer_.on_connection_open(id_);
     telemetry_.connections_opened.fetch_add(1, std::memory_order_acq_rel);
+    if (!notify([&] { observer_.on_connection_open(id_); })) {
+      return; // no upstream connect is started for a pair that is already dead
+    }
     if (closed_) {
       return; // the callback stopped the proxy or otherwise ended the pair
     }
@@ -117,6 +120,46 @@ public:
       self->start_read(Direction::ClientToBroker);
       self->start_read(Direction::BrokerToClient);
     });
+  }
+
+  /// Runs a terminal callback -- one emitted when there is nothing left to
+  /// close. A throw from here cannot be reported anywhere, so it is swallowed.
+  template <class Fn>
+  static void quietly(Fn &&fn) noexcept {
+    try {
+      fn();
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+      // on_error and on_connection_close are the last word; there is no
+      // further channel to complain through.
+    }
+  }
+
+  /// Runs an observer or predicate callback. Returns false if it threw, in
+  /// which case the pair has been closed with CloseReason::callback_error and
+  /// the caller must stop touching it.
+  ///
+  /// Callbacks run inside Asio handlers. An exception escaping one unwound out
+  /// of io_context::run(): the io thread died, the listener and both sockets
+  /// stayed open, and stop() then waited out its full acknowledgement deadline
+  /// before giving up. That is an undiagnosable result in an experiment, so a
+  /// throwing callback now fails the connection closed and says why.
+  template <class Fn>
+  [[nodiscard]] bool notify(Fn &&fn) noexcept {
+    try {
+      fn();
+      return true;
+    } catch (const std::exception &e) {
+      fail_callback(e.what());
+    } catch (...) {
+      fail_callback("unknown exception");
+    }
+    return false;
+  }
+
+  void fail_callback(std::string_view what) noexcept {
+    const std::string detail = std::format("callback threw: {}", what);
+    quietly([&] { observer_.on_error(id_, detail); });
+    quietly([&] { close_now(CloseReason::callback_error, detail); });
   }
 
   /// Closes immediately, discarding anything still queued. Used by stop() and
@@ -252,17 +295,29 @@ private:
   /// Returns false when the pair has begun closing and decoding must stop.
   bool handle_frame(Direction direction, Frame frame) {
     telemetry_.frames_observed.fetch_add(1, std::memory_order_acq_rel);
-    observer_.on_frame_observed(id_, direction, frame);
+    if (!notify([&] { observer_.on_frame_observed(id_, direction, frame); })) {
+      return false;
+    }
 
-    const Decision decision = predicate_ ? predicate_(direction, frame.meta) : Decision::Forward;
-    observer_.on_fault_decision(id_, direction, frame.meta, decision);
+    // Fail closed. A predicate that throws has not decided anything, and a
+    // frame that was never judged is not forwarded: the alternative is to
+    // deliver it and record a PASS that no fault engine actually sanctioned.
+    Decision decision = Decision::Forward;
+    if (predicate_ && !notify([&] { decision = predicate_(direction, frame.meta); })) {
+      return false;
+    }
+    if (!notify([&] { observer_.on_fault_decision(id_, direction, frame.meta, decision); })) {
+      return false;
+    }
 
     if (decision == Decision::DropAndDisconnect) {
       // Emitted synchronously with the decision and before any socket is
       // touched. The frame is never enqueued, so suppression does not depend on
       // winning a race with the write chain.
       telemetry_.faults_injected.fetch_add(1, std::memory_order_acq_rel);
-      observer_.on_fault_injected(id_, direction, frame.meta, frame.bytes);
+      if (!notify([&] { observer_.on_fault_injected(id_, direction, frame.meta, frame.bytes); })) {
+        return false;
+      }
       publish_stats();
       close_after_flush(
           CloseReason::fault_injected,
@@ -299,9 +354,12 @@ private:
     // An incomplete frame left in the decoder is reported, but the clean half
     // of the exchange is still flushed rather than discarded.
     if (const auto finished = src.framer.finish(); !finished) {
-      observer_.on_error(
-          id_,
-          std::format("{}: {}", to_string(direction), finished.error().detail));
+      if (!notify([&] {
+            observer_.on_error(
+                id_, std::format("{}: {}", to_string(direction), finished.error().detail));
+          })) {
+        return;
+      }
     }
     publish_stats();
 
@@ -367,7 +425,9 @@ private:
     // The local write completed. This says nothing about whether the peer
     // application received or processed the message.
     telemetry_.frames_forwarded.fetch_add(1, std::memory_order_acq_rel);
-    observer_.on_frame_forwarded(id_, direction, done.meta, written);
+    if (!notify([&] { observer_.on_frame_forwarded(id_, direction, done.meta, written); })) {
+      return;
+    }
     publish_stats();
 
     if (!dst.out.empty()) {
@@ -422,12 +482,14 @@ private:
           return;
         }
         const std::size_t undelivered = self->down_.pending_bytes + self->up_.pending_bytes;
-        self->observer_.on_error(
-            self->id_,
-            std::format(
-                "flush truncated after {} ms with {} bytes undelivered",
-                self->config_.flush_timeout.count(),
-                undelivered));
+        quietly([&] {
+          self->observer_.on_error(
+              self->id_,
+              std::format(
+                  "flush truncated after {} ms with {} bytes undelivered",
+                  self->config_.flush_timeout.count(),
+                  undelivered));
+        });
         self->detail_ += std::format(" (flush truncated, {} bytes undelivered)", undelivered);
         // Keep the original reason: the EOF, fault or decode error is still
         // why this pair ended; the truncation is how teardown finished.
@@ -488,7 +550,7 @@ private:
     }
     publish_stats();
     telemetry_.connections_closed.fetch_add(1, std::memory_order_acq_rel);
-    observer_.on_connection_close(id_, reason_, detail_);
+    quietly([&] { observer_.on_connection_close(id_, reason_, detail_); });
   }
 
   ConnectionId id_;
@@ -557,7 +619,7 @@ struct Proxy::Impl {
         return;
       }
       if (ec) {
-        observer.on_error(ConnectionId{0}, std::format("accept: {}", ec.message()));
+        notify_error(std::format("accept: {}", ec.message()));
         return;
       }
       // M0 runs a single pair. A pair that is still open when a new connection
@@ -606,12 +668,20 @@ std::uint16_t Proxy::start() {
 
   impl.running.store(true, std::memory_order_release);
   impl.thread = std::thread([&impl] {
-    try {
-      impl.io.run();
-    } catch (const std::exception &e) {
-      impl.observer.on_error(ConnectionId{0}, std::format("io thread: {}", e.what()));
-    } catch (...) {
-      impl.observer.on_error(ConnectionId{0}, "io thread: unknown exception");
+    // Callbacks are guarded at their call sites, so nothing should reach here.
+    // If something does, the loop is resumed rather than abandoned: a dead io
+    // thread leaves the listener and the live pair open and makes stop() wait
+    // out its acknowledgement deadline, which is exactly the undiagnosable
+    // state the control review asked about.
+    for (;;) {
+      try {
+        impl.io.run();
+        break;
+      } catch (const std::exception &e) {
+        impl.notify_error(std::format("io thread: {}", e.what()));
+      } catch (...) {
+        impl.notify_error("io thread: unknown exception");
+      }
     }
     impl.running.store(false, std::memory_order_release);
   });

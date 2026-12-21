@@ -10,6 +10,7 @@
 #include <atomic>
 #include <numeric>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
 using namespace faulthex::test;
@@ -788,6 +789,83 @@ TEST_CASE("stop() from inside a callback is reported, not a deadlock", "[proxy][
   proxy.stop();
   CHECK_FALSE(proxy.running());
   upstream.close();
+}
+
+TEST_CASE("a throwing observer closes the pair instead of the io thread", "[proxy][integration][lifecycle]") {
+  // Before this was handled the exception unwound out of io_context::run():
+  // the io thread died, the listener and both sockets stayed open, running()
+  // went false and stop() then waited out its full acknowledgement deadline.
+  struct ThrowingObserver final : RecordingObserver {
+    void on_frame_observed(
+        faulthex::wire::ConnectionId id, Direction d, const faulthex::wire::Frame &f) override {
+      RecordingObserver::on_frame_observed(id, d, f);
+      throw std::runtime_error("observer blew up");
+    }
+  };
+
+  asio::io_context io;
+  UpstreamServer upstream{io};
+  ThrowingObserver observer;
+  Proxy proxy{ProxyConfig{}, upstream.port(), {}, observer};
+  const std::uint16_t port = proxy.start();
+
+  BlockingPeer client{io};
+  client.connect(port);
+  auto broker = upstream.accept();
+  client.write(ack_frame(1));
+
+  REQUIRE(observer.wait_closed(1));
+  CHECK(observer.closed.front().reason == CloseReason::callback_error);
+  CHECK(observer.closed.front().detail.find("observer blew up") != std::string::npos);
+  CHECK(std::ranges::any_of(observer.errors, [](const std::string &e) {
+    return e.find("callback threw") != std::string::npos;
+  }));
+
+  // Fail closed: the frame the throwing callback saw is not delivered.
+  CHECK(observer.forwarded.empty());
+  CHECK(proxy.counters().frames_forwarded == 0);
+  CHECK(broker->read_until_eof().empty());
+
+  // The io loop and the listener both survived: a second client is accepted.
+  CHECK(proxy.running());
+  BlockingPeer again{io};
+  again.connect(port);
+  auto broker2 = upstream.accept();
+  REQUIRE(observer.wait_for([&] { return observer.opened.size() == 2; }));
+
+  const auto before = std::chrono::steady_clock::now();
+  proxy.stop();
+  const auto elapsed = std::chrono::steady_clock::now() - before;
+  INFO("stop() took " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
+  CHECK(elapsed < 2s); // not the 5s deadline a dead io thread produced
+  CHECK_FALSE(proxy.running());
+
+  client.close();
+  again.close();
+  upstream.close();
+}
+
+TEST_CASE("a throwing predicate fails closed and forwards nothing", "[proxy][integration][fault]") {
+  // A predicate that throws has not decided anything. Forwarding the frame
+  // anyway would record a delivery no fault engine sanctioned, so the frame is
+  // dropped and the pair closes with a diagnosable reason.
+  Fixture fx{ProxyConfig{}, [](Direction, const faulthex::wire::FrameMeta &) -> Decision {
+               throw std::runtime_error("predicate blew up");
+             }};
+  auto [client, broker] = fx.link();
+  client->write(ack_frame(1));
+
+  REQUIRE(fx.observer.wait_closed(1));
+  CHECK(fx.observer.closed.front().reason == CloseReason::callback_error);
+  CHECK(fx.observer.closed.front().detail.find("predicate blew up") != std::string::npos);
+
+  CHECK(fx.observer.observed.size() == 1); // it was seen
+  CHECK(fx.observer.decided.empty());      // but never judged
+  CHECK(fx.observer.forwarded.empty());
+  CHECK(fx.observer.injected.empty());     // and not claimed as an injected fault
+  CHECK(fx.proxy.counters().frames_forwarded == 0);
+  CHECK(broker->read_until_eof().empty());
+  CHECK(fx.proxy.running());
 }
 
 TEST_CASE("stop is idempotent and leaves no listener behind", "[proxy][integration][lifecycle]") {

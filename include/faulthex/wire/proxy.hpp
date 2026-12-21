@@ -25,6 +25,7 @@ enum class CloseReason : std::uint8_t {
   io_error,                ///< Socket read or write failed.
   upstream_connect_failed, ///< The relay could not reach the upstream endpoint.
   replaced,                ///< A newer connection superseded this pair.
+  callback_error,          ///< An observer or predicate callback threw; see detail.
   shutdown,                ///< Proxy::stop() closed it.
 };
 
