@@ -116,6 +116,8 @@ int LastSocketError() { return errno; }
 
 int ErrorAddressInUse() { return EADDRINUSE; }
 
+std::string SocketErrorTag(int error) { return "errno[" + std::to_string(error) + "]"; }
+
 std::vector<OwnListener> ListOwnTcpListeners() {
   const auto inodes = OwnSocketInodes();
   std::vector<OwnListener> result;

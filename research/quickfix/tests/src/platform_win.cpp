@@ -37,6 +37,8 @@ int LastSocketError() { return WSAGetLastError(); }
 
 int ErrorAddressInUse() { return WSAEADDRINUSE; }
 
+std::string SocketErrorTag(int error) { return "wsaerror[" + std::to_string(error) + "]"; }
+
 std::vector<OwnListener> ListOwnTcpListeners() {
   const DWORD own_pid = GetCurrentProcessId();
   std::vector<OwnListener> result;

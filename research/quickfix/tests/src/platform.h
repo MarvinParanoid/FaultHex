@@ -30,6 +30,8 @@ RawSocket RawTcpSocket();
 int CloseRawSocket(RawSocket socket);
 int LastSocketError();
 int ErrorAddressInUse();
+// The text QuickFIX puts into a socket exception for this error code: errno[N] or wsaerror[N].
+std::string SocketErrorTag(int error);
 
 std::vector<OwnListener> ListOwnTcpListeners();
 int CountTimeWait(uint16_t port);

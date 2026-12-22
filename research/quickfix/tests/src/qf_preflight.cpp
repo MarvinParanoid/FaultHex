@@ -157,8 +157,15 @@ bool StartThrows(FIX::Acceptor& acceptor, std::string* message) {
   return false;
 }
 
-bool ErrorCodeLost(const std::string& message) {
-  return message.contains("wsaerror[0]") || message.contains("errno[0]");
+// QF-06: the exception must carry the error bind() failed with (EADDRINUSE on Linux, WSAEADDRINUSE on Windows).
+// Checking only for a non-zero code is not enough: on Linux a plain socket_close() on the error path calls
+// shutdown() first, which replaces EADDRINUSE with ENOTCONN, and the code is still non-zero.
+bool ReportsAddressInUse(const std::string& message) {
+  return message.contains(SocketErrorTag(ErrorAddressInUse()));
+}
+
+std::string ExpectedAddressInUse(const std::string& message) {
+  return std::format("expected {} in: {}", SocketErrorTag(ErrorAddressInUse()), message);
 }
 
 std::string JoinRequested(const BindStats& stats) {
@@ -656,7 +663,8 @@ int R7SecondBind(const Env& env) {
   std::string message;
   const bool rejected = StartThrows(*second.acceptor, &message);
   Check("r7.second_acceptor_rejected", rejected, rejected ? message : "second acceptor bound the same port");
-  Check("r7.rejection_reports_socket_error", rejected && !ErrorCodeLost(message), message);
+  Check("r7.rejection_reports_address_in_use", rejected && ReportsAddressInUse(message),
+        ExpectedAddressInUse(message));
   if (!rejected) {
     second.acceptor->stop(true);
   }
@@ -784,7 +792,8 @@ int PartialInit(const Env& env) {
     std::string message;
     const bool threw = StartThrows(*bundle.acceptor, &message);
     Check("pi.start_fails_on_taken_port", threw, threw ? message : "start succeeded");
-    Check("pi.failure_reports_socket_error", threw && !ErrorCodeLost(message), message);
+    Check("pi.failure_reports_address_in_use", threw && ReportsAddressInUse(message),
+          ExpectedAddressInUse(message));
     Check("pi.first_listener_closed_after_failed_start", ListenerGone(free_port), DescribeOwnListeners());
     Check("pi.no_socket_left_from_failed_start", TrackedOpenSockets() == 0,
           std::format("{} sockets created during the failed start are still open", TrackedOpenSockets()));
