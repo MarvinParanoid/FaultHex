@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -31,6 +32,16 @@ namespace {
 
 using asio::ip::tcp;
 using namespace faulthex;
+
+/// How QuickFIX writes the socket error it was given: errno on POSIX, the
+/// WinSock code where it is built with MSVC (Utility.cpp, socket_error()).
+std::string address_in_use_tag() {
+#ifdef _MSC_VER
+  return "wsaerror[" + std::to_string(WSAEADDRINUSE) + "]";
+#else
+  return "errno[" + std::to_string(EADDRINUSE) + "]";
+#endif
+}
 
 struct Contender {
   asio::io_context io;
@@ -229,7 +240,16 @@ TEST_CASE("a broker port that is already taken is reported and leaves nothing be
       error = e.what();
     }
     INFO("start() reported: " << error);
-    CHECK(error.find("Unable to create, bind, or listen to port " + std::to_string(*port)) != std::string::npos);
+    // QF-06. The listener could not be created, and the reason it gives is
+    // the one bind() failed with. Before patch 0003, closing the socket on
+    // that path ran shutdown() first and the reason became ENOTCONN: still an
+    // exception, still non-zero, and wrong. So the code itself is checked,
+    // in the words QuickFIX reports it, inside the listener's own message.
+    const std::string listener = "Unable to create, bind, or listen to port " + std::to_string(*port) + " (";
+    const auto creating = error.find(listener);
+    REQUIRE(creating != std::string::npos);
+    INFO("expected " << address_in_use_tag());
+    CHECK(error.find(address_in_use_tag(), creating + listener.size()) != std::string::npos);
     engine->stop();
   }
 
