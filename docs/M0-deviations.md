@@ -22,7 +22,7 @@ Legend: **S** = simplification (removes planned work), **C** = correction
 | C5 | C | §5.1.6 | Framing is length-driven; DATA-field rejection belongs to the metadata scanner | **done (M0.2)** |
 | C6 | C | §6 | `SendNextExpectedMsgSeqNum` must stay `N` | **done (M0.6)** |
 | C7 | C | §6 | Broker `toApp` must never throw `DoNotSend` | **done (M0.5)** |
-| C8 | L | §1.1, §2 | QuickFIX acceptor binds `INADDR_ANY`; loopback-only is not enforceable | **accepted** |
+| C8 | L | §1.1, §2 | QuickFIX acceptor binds `INADDR_ANY`; loopback-only is not enforceable | **closed (M0.9)** |
 | C9 | S | §6 | `FIX::MessageCracker` is not used; manual `MsgType` dispatch instead | **done (M0.4)** |
 | C10 | C | §8 | Deadlines scale under sanitizers via `FAULTHEX_TIMEOUT_SCALE` | **done (M0.4)** |
 | C11 | C | §9, §10 | Assertions are classified `evidence` or `invariant` | **done (M0.6)** |
@@ -45,6 +45,7 @@ C14 and C15.
 | C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
 | C23 | L | §10 | CI builds on GCC 14 / Clang 19, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
 | C26 | L | §6, §9 | The fixture models partial fills only; a fill that would close the order is refused by both ledgers | **accepted (M0.8)** |
+| C28 | C | §3 | Native Windows build with MSVC, against QuickFIX with a verified patch stack | **done (M0.9)** |
 
 ---
 
@@ -204,6 +205,15 @@ of a run.
 Owner decision: accepted for M0, must be resolved before any corporate pilot.
 README states this plainly and makes no claim of network isolation. FaultHex must
 not be run outside a trusted or isolated environment.
+
+**Closed in M0.9.** QuickFIX is built with patch 0002 (`cmake/patches/quickfix`),
+which adds the session setting `SocketAcceptAddress`, and the broker settings set it
+to `127.0.0.1`. Integration tests (`tests/integration/test_listeners.cpp`) check
+that the broker is reachable on loopback and refused on every non-loopback IPv4
+address of the host. They also check that no second socket can take the
+broker's or the relay's port, and that a stopped broker gives its port back. The
+trusted-environment requirement stays: this is a bind address, not a security
+review.
 
 ## C10 — Timeout scaling under sanitizers
 
@@ -719,6 +729,11 @@ dependency, and dependency pins are not changed without agreement.
 - Anything built on this engine inherits the defect. It belongs in any
   pre-pilot assessment, and upstream should be told.
 
+**M0.9.** The use-after-free at shutdown (the third row) is patched by patch
+0001, the unmodified text of upstream PR #740: `Acceptor::stop` calls `onStop()`
+only after the acceptor thread has been joined. The other three rows are not
+patched, so the TSan consequence above still holds.
+
 ## C26 — The fixture models partial fills, and says so
 
 Raised by the M0.8 review as FH-R04.
@@ -779,3 +794,45 @@ FH-R03 the two cannot diverge -- both are written in one commit block under
 one lock, and `issued_` alone decides whether an identity may be spent -- but
 the broker does still hold the trade identities twice. Collapsing them is a
 refactor M0.8 did not need and did not do.
+
+## C28: Native Windows build with MSVC, against a patched QuickFIX
+
+The specification names Linux and GCC/Clang. M0.9 adds Windows x64 with MSVC
+19.44 or newer as a second supported platform. The decisions are in
+`docs/adr/0003-windows-native-port.md`, and the patch stack in
+`cmake/patches/quickfix/README.md`. This entry records what the port changed
+in FaultHex's own code and tests, and what it found.
+
+**Code made portable, behaviour unchanged.**
+
+- The ledger's overflow check used `__builtin_add_overflow`. It is now a
+  comparison against `std::numeric_limits`, with the same result.
+- The ephemeral-port probe used POSIX sockets. It now uses Asio.
+- The run directory name used `getpid`. It now uses `current_process_id()`,
+  which is `_getpid` on Windows.
+- The FIX dictionary is looked up beside the installed binary
+  (`share/faulthex/FIX44.xml`) before the build-tree path. This lets an
+  installed copy run outside the build tree. The manifest still names the
+  file only.
+- The relay listener sets `SO_EXCLUSIVEADDRUSE` on Windows instead of
+  `SO_REUSEADDR`, and the broker sets `SocketReuseAddress=N` on Windows.
+  ADR 0003, decision 6, gives the reason.
+
+**Defects found and fixed.**
+
+| Where | Class | What |
+|---|---|---|
+| `src/wire/proxy.cpp`, `on_write` | FaultHex defect, exposed by the platform | A write that completed after its pair had closed was dropped without a report, so the frame had no ending: neither forwarded nor abandoned nor failed. Linux happens not to deliver such a completion. On Windows a completion queued before the close can arrive after it. The frame is now reported as forwarded, which is what happened to its bytes. |
+| `src/wire/proxy.cpp`, `finish_close` | FaultHex defect, exposed by the platform | On Windows, `closesocket` does not end an overlapped send that a full peer window has stalled. It stayed pending for tens of seconds, and the relay's teardown waited for it. The relay now calls `cancel()` before closing, which ends the operation with `operation_aborted` at once. This is what `close()` already does on Linux. |
+| `src/experiment/checks.cpp`, transport checks | FaultHex defect, not platform-specific | The checks read only the events before `scenario_complete`. The runner places that mark as soon as the client applies the last expected message. A frame the relay had decoded by then but not yet written, typically the GapFill that follows a resend, therefore had no ending inside the cut and was counted as lost. The run ended in ERROR, never in a wrong PASS or FAIL. Windows Release CLI recovery runs: 2 of 30 and 4 of 100. Waiting for the relay to go quiet before the mark was tried first and did not help (4 of 100), because the GapFill is decoded after the wait has already returned. The transport checks now look up the ending of each such frame among the events after the mark, matched by connection, direction and frame metadata. An abandoned or failed write found there still breaks the check. Unit tests pin both sides. After the fix: 100 of 100 recovery runs passed. |
+| `tests/integration/test_proxy.cpp`, "a failed write reports how far it got" | test defect | The test assumed the write in flight at a reset must fail. With small frames it could already have completed, which Windows then reports late. The frames are now larger than any send buffer, so the write in flight cannot have completed. The feeder thread is a `jthread`, so a failed `REQUIRE` no longer terminates the process. |
+| `tests/integration/test_proxy.cpp`, "a stalled reader bounds memory" | test defect | The feeder used blocking writes and stopped only between them. If the pause mark was reached while it was inside a write, the write never returned, and the join hung. On Windows that happened in most runs. The feeder now writes without blocking and is bounded by the test deadline. The test now also checks that the pause mark was reached at all. |
+| `tests/integration/test_artifacts.cpp` (Windows branch) | test defect, introduced and fixed during the port | Windows ignores a directory's read-only attribute, so the test seals the directory with a deny ACL entry instead. The first version passed `SetEntriesInAclW` a SID pointer into a buffer that had already been freed. That failed intermittently, and leaked sealed scratch directories. |
+
+**Tests that do not run on Windows.** Four journal unit tests stall or break
+the sink with a POSIX FIFO: "a stalled writer blocks nobody and loses nothing
+quietly", "a sink that fails mid-run is reported, not absorbed", "finish gives
+up on a writer that cannot finish" and "bytes_written counts only bytes the
+sink accepted". Windows has no FIFO the journal can open as a file, so on
+Windows each one calls `SKIP` with that reason, and CTest lists them as
+skipped. They still run on Linux. The code they cover has no platform branch.

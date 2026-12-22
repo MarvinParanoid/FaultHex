@@ -81,7 +81,7 @@ everything into a scenario and decides what the result means.
 
 ## Quick start
 
-Requirements: Linux x86_64, CMake ≥ 3.25, Ninja, and one of
+Requirements on Linux x86_64: CMake ≥ 3.25, Ninja, Git, and one of
 
 - **GCC ≥ 14** — the floor is `<print>`, which libstdc++ gained in 14;
 - **Clang ≥ 19** with a **libstdc++ from GCC ≥ 14**. Clang on Linux compiles
@@ -104,6 +104,21 @@ ctest --preset gcc
 
 ./build/gcc/src/faulthex demo baseline --out runs/baseline
 ```
+
+Requirements on Windows x64: Visual Studio 2022 17.14 or newer (MSVC 19.44)
+with the C++ x64 tools, its CMake and Ninja, and Git for Windows. Run the
+commands from a Developer Command Prompt for x64, or after `vcvars64.bat`:
+
+```bat
+cmake --preset msvc
+cmake --build --preset msvc
+ctest --preset msvc
+
+build\msvc\src\faulthex.exe demo baseline --out runs\baseline
+```
+
+Git is needed at configure time on both platforms. It applies the QuickFIX
+patch stack (`cmake/patches/quickfix/README.md`).
 
 The first configure of a build directory downloads about 22 MB and takes
 roughly 40 seconds.
@@ -346,31 +361,32 @@ citation is a claim nobody can check.
 This is an engineering spike. The following are known and deliberate, not
 oversights:
 
-**Run it only in a trusted, isolated environment.** M0 is designed around
-loopback traffic, but loopback-only operation is *not enforceable* at this
-layer: QuickFIX/C++ binds its acceptor with `INADDR_ANY` and offers no setting
-to restrict the bind address, so the broker acceptor's listening socket is
-reachable from any interface for the duration of a run. FaultHex's own relay
-listener does bind `127.0.0.1` explicitly. **No claim of network isolation is
-made.** Resolving this is a prerequisite for any pilot. (`docs/M0-deviations.md`, C8.)
+**Run it only in a trusted, isolated environment.** Both listeners of a run,
+the broker acceptor and the relay, bind `127.0.0.1` only, and no other socket
+can bind the same address and port while they listen. Integration tests check
+both. The broker's bind address comes from a patch to QuickFIX
+(`cmake/patches/quickfix`, patch 0002), because QuickFIX v1.16.0 itself only
+binds `INADDR_ANY` (`docs/M0-deviations.md`, C8, closed in M0.9). That is the
+extent of the isolation claim: nothing here has had a security review.
 
 - **No external system under test.** Both FIX engines are FaultHex's own
   fixtures. You cannot point this at another party's gateway, and nothing here
   constitutes a finding about any third-party trading platform.
 - **Not production software.** No stability guarantee, no supported upgrade
   path, no security review.
-- **Linux only.** There is no Windows support and none is in progress.
+- **Linux and Windows x86_64 only.** Windows builds with MSVC, see
+  `docs/adr/0003-windows-native-port.md`. Four journal tests need a POSIX FIFO
+  and are skipped on Windows, with the reason in the test output.
 - **One session, one connection, three scenarios.** No scenario language, no
   TLS, no multi-session topology, no GUI.
 - **FIX 4.4 only**, against the stock dictionary, with validation always on.
 - **Synthetic data throughout.** No production systems, no real accounts, no
   credentials.
-- **A run can crash at teardown.** QuickFIX/C++ v1.16.0's acceptor shutdown has
-  a use-after-free: the acceptor thread deletes the server while the stopping
-  thread is still using it. Observed once in six whole-binary test runs under
-  heavy load, never in sixty consecutive CLI runs. It happens before any
-  artifact is written, so a crashed run looks crashed rather than producing a
-  misleading verdict — but it is there. (`docs/M0-deviations.md`, C25.)
+- **QuickFIX still races internally.** The use-after-free in QuickFIX's
+  acceptor shutdown that could crash a run at teardown is patched (patch 0001,
+  upstream PR #740). The data races ThreadSanitizer reports inside QuickFIX
+  (`Mutex`, `SessionState`) are not, so TSan is still not a gate for the
+  integration binary. (`docs/M0-deviations.md`, C25.)
 
 `docs/M0-deviations.md` is the full record: every departure from the
 specification this was built against, and every review finding that was
@@ -380,7 +396,10 @@ those findings forward with priorities and closure criteria, and
 
 ## Building and testing in detail
 
-Presets: `gcc`, `gcc-debug`, `clang`, `clang-asan-ubsan`.
+Presets: `gcc`, `gcc-debug`, `clang`, `clang-asan-ubsan` on Linux; `msvc`,
+`msvc-debug`, `msvc-asan` on Windows. `msvc-asan` instruments QuickFIX as well
+as FaultHex. Its test preset puts the ASan runtime DLL from the compiler
+directory on `PATH`. To run its test binaries by hand, do the same.
 
 ```bash
 cmake --preset clang-asan-ubsan
@@ -420,8 +439,8 @@ and the archive is verified against a recorded SHA-256. Nothing floats.
 | Catch2 | v3.16.1 | `08092139210881f01a34e60c5f2fd6afa0ea4024` |
 | nlohmann/json | v3.12.0 | `55f93686c01528224f448c19128836e7df245f72` |
 
-`faulthex --version` reports every pin, and so does each run's
-`manifest.json`. To change one, update both the commit and the hash in
+`faulthex --version` reports every pin and the QuickFIX patch stack. Each
+run's `manifest.json` reports every pin. To change one, update both the commit and the hash in
 `cmake/FaultHexDependencies.cmake`:
 
 ```bash
@@ -438,12 +457,28 @@ cmake --preset clang \
 ```
 
 These overrides are machine-local, are never committed, and the release gate
-builds from a clean checkout without them.
+builds from a clean checkout without them. A QuickFIX override has to point at
+a tree that already carries the patch stack. Configure checks that and stops
+otherwise.
+
+### Installing
+
+```bash
+cmake --install build/gcc --component faulthex --prefix <dir>
+```
+
+This installs `bin/faulthex` (`faulthex.exe` on Windows),
+`share/faulthex/FIX44.xml`, and `share/doc/faulthex` with the licences, the
+notice and the QuickFIX patches. The installed binary uses the dictionary
+beside it. Pass `--component faulthex`: without it CMake also installs what
+QuickFIX's own build declares (headers, a static library). On Windows the
+binary links the C runtime statically and imports only system DLLs.
 
 ## Repository layout
 
 ```
-cmake/          pinned dependency manifest, strict flags, test helpers
+cmake/          pinned dependency manifest, strict flags, test helpers,
+                and the QuickFIX patch stack (cmake/patches/quickfix)
 docs/           ADRs, the deviation record, and the observed FIX exchange
 include/        public headers for FaultHex's own targets
 src/wire/       streaming FIX 4.4 frame decoder and the loopback TCP relay
@@ -467,6 +502,8 @@ tests/          unit tests, plus integration tests over real loopback TCP
   application report are not the same thing
 - `docs/adr/0001-m0-dependencies.md` — toolchain and dependency decisions
 - `docs/adr/0002-project-name.md` — the rename from the working title
+- `docs/adr/0003-windows-native-port.md`: the Windows build and the patched
+  QuickFIX
 - `docs/M1-backlog.md` — what the M0.7 review found and did not fix, with
   priorities and the condition under which each can be called closed
 - `docs/upstream/QF-01-quickfix-thread-safety.md` — the QuickFIX races, the

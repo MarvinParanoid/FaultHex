@@ -209,6 +209,28 @@ invariant, and scenarios that make it worth having. *Closed when* an order can
 be filled completely, the FIX 4.4 mapping round-trips `39=2`, and at least one
 scenario exercises it end to end.
 
+## B-13 · P2 · Four journal tests do not run on Windows
+
+*Source:* deviation C28 (M0.9). *Where:* `tests/unit/test_journal.cpp`.
+
+The four tests that stall or break the journal's sink do it with a POSIX FIFO,
+and Windows has none the journal can open as a file. On Windows they report
+`SKIP` with that reason. The code under test has no platform branch, so Linux
+coverage holds for it. A Windows-only defect in the same code would still go
+unnoticed. *Closed when* the four tests produce the same stall and the same
+failure on Windows, for example through a named pipe or an injectable sink,
+and run there without `SKIP`.
+
+## B-14 · P3 · The run manifest does not record the QuickFIX patch stack
+
+*Source:* M0.9. *Where:* `src/experiment/`, `manifest.json`.
+
+`faulthex --version` prints the patch range, the patch count and the stack id.
+The manifest of a run records the QuickFIX commit only. Two runs against
+different stacks can therefore not be told apart from their artifacts alone.
+M0.9 left the JSON format unchanged on purpose. *Closed when* the manifest
+carries the stack id, and a test pins it to the value `--version` reports.
+
 ## Not in this backlog
 
 **QF-02** — two UBSan `vptr` type-confusion sites inside QuickFIX. Upstream
@@ -216,8 +238,8 @@ work like QF-01, with its own file,
 `docs/upstream/QF-02-quickfix-type-confusion.md`, and **blocking** for the
 same reason. M0.8 did not touch the dependency.
 
-**QF-01** — QuickFIX's own thread safety, including the use-after-free that
-crashed a run. It is upstream work, not FaultHex work, and it has its own file:
+**QF-01**: QuickFIX's own thread safety. The use-after-free that crashed a
+run (QF-01a) is patched since M0.9 (patch 0001); the races are not. It is upstream work, not FaultHex work, and it has its own file:
 `docs/upstream/QF-01-quickfix-thread-safety.md`. It is a **blocking** item for
 an external corporate pilot.
 
