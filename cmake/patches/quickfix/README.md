@@ -42,7 +42,8 @@ or the data races QF-01b to QF-01d. These defects stay open.
 - Patched sources: `668654028de25d7fb9219653aad04b03bb6e3616f10c97064ca8ac59f01a4069`. It is
   the same hash without `include/` and `src/C++/config.h`. QuickFIX's own configure writes
   these two into its source directory, so this is the hash that can be checked after it
-  has run.
+  has run. Off Windows it also writes `src/C++/Allocator.h` as an empty stub when the file
+  is absent; that file is left out too, but only while it holds exactly the stub text.
 
 All three values are fixed in `cmake/FaultHexQuickfixPatches.cmake`. Any change to a patch, to
 the order or to the set of patches has to update them there and in `SHA256SUMS`, and has
