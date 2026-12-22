@@ -476,7 +476,8 @@ void build_recovery_checks(
     const model::BrokerSnapshot &broker,
     const model::ClientSnapshot &client, const std::vector<fixtures::ResentMessage> &resent,
     const fixtures::EngineCounters &broker_counters) {
-  auto chain = evaluate_recovery(records, kExecId, static_cast<std::uint64_t>(kLastQty));
+  auto chain =
+      evaluate_recovery(records, kExecId, static_cast<std::uint64_t>(kLastQty), after_end);
   checks.evidence(
       "fault.suppressed_the_original", "the relay suppressed exactly one original execution report",
       std::move(chain.suppressed_the_original));

@@ -37,6 +37,120 @@ std::vector<const Evidence::Record *> closes_of(
   return out;
 }
 
+// What the journal says became of each frame decoded during the scenario.
+//
+// The relay gives every decoded frame exactly one ending: forwarded, write
+// failed, abandoned, or -- for the one the fault takes -- injected. Totals
+// cannot hold anyone to that. A frame that ended twice balances one that never
+// ended, and two endings that contradict each other say nothing true about the
+// frame, whichever was recorded first. So each frame is accounted for on its
+// own, and the judgement is made from counts, never from the order in which
+// endings happened to be recorded.
+//
+// The scenario can end while the relay is still writing a frame that followed
+// its last effect -- the GapFill after a resend, or the replay itself -- and
+// that frame went somewhere. Its ending is recorded after the end, and is read
+// from `after_end`. Nothing else there is: frames decoded after the end belong
+// to the runner's teardown.
+//
+// A frame is known by its connection, direction and decoded metadata. Nothing
+// makes that unique -- FIX repeats a sequence number on a PossDup resend, and
+// SendingTime is to the millisecond -- so uniqueness is checked rather than
+// assumed. Endings that two decoded frames could both claim prove neither.
+//
+// The transport checks and the recovery chain read a frame's ending from this
+// one account, so a late write means the same thing to both.
+
+bool is_ending(const Evidence::Record &record) noexcept {
+  return is_type(record, "frame_forwarded") || is_type(record, "frame_abandoned")
+      || is_type(record, "frame_write_failed") || is_type(record, "fault_injected");
+}
+
+std::string frame_key(const Evidence::Record &record) {
+  return std::format("{}|{}|{}", number(record.context, "connection"),
+                     text(record.context, "direction"), frame_of(record).dump());
+}
+
+struct FrameTrail {
+  std::size_t decoded{};       // during the scenario
+  std::size_t decoded_after{}; // after it, by the teardown
+  std::vector<const Evidence::Record *> endings;       // during the scenario
+  std::vector<const Evidence::Record *> endings_after; // after it
+
+  [[nodiscard]] bool ambiguous() const noexcept { return decoded + decoded_after > 1; }
+  [[nodiscard]] bool repeated() const noexcept {
+    return endings.size() + endings_after.size() > decoded;
+  }
+};
+
+struct FrameTrails {
+  std::map<std::string, FrameTrail> frames;
+  std::size_t unmatched{}; ///< endings during the scenario of no frame decoded in it
+};
+
+FrameTrails trace_frames(const std::vector<Evidence::Record> &records,
+                         const std::vector<Evidence::Record> &after_end) {
+  FrameTrails out;
+  for (const auto &record : records) {
+    if (is_type(record, "frame_observed")) {
+      ++out.frames[frame_key(record)].decoded;
+    }
+  }
+  for (const auto &record : after_end) {
+    if (is_type(record, "frame_observed")) {
+      ++out.frames[frame_key(record)].decoded_after;
+    }
+  }
+  for (const auto &record : records) {
+    if (!is_ending(record)) {
+      continue;
+    }
+    const auto it = out.frames.find(frame_key(record));
+    if (it == out.frames.end() || it->second.decoded == 0) {
+      ++out.unmatched;
+    } else {
+      it->second.endings.push_back(&record);
+    }
+  }
+  for (const auto &record : after_end) {
+    if (!is_ending(record)) {
+      continue;
+    }
+    // An ending of a frame the scenario never decoded is the teardown's own.
+    const auto it = out.frames.find(frame_key(record));
+    if (it != out.frames.end() && it->second.decoded > 0) {
+      it->second.endings_after.push_back(&record);
+    }
+  }
+  return out;
+}
+
+/// The one ending of a frame decoded during the scenario, wherever it was
+/// recorded. Absent when the frame has none, more than one, or shares its
+/// identity with another decoded frame.
+struct SoleEnding {
+  const Evidence::Record *record{};
+  bool late{};
+};
+
+std::optional<SoleEnding> sole_ending(const FrameTrails &trails, const Evidence::Record &observed) {
+  const auto it = trails.frames.find(frame_key(observed));
+  if (it == trails.frames.end()) {
+    return std::nullopt;
+  }
+  const FrameTrail &frame = it->second;
+  if (frame.decoded != 1 || frame.ambiguous() || frame.repeated()) {
+    return std::nullopt;
+  }
+  if (frame.endings.size() == 1) {
+    return SoleEnding{.record = frame.endings.front(), .late = false};
+  }
+  if (frame.endings_after.size() == 1) {
+    return SoleEnding{.record = frame.endings_after.front(), .late = true};
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 Status classify(const std::vector<Check> &checks) noexcept {
@@ -103,7 +217,7 @@ LedgerAgreement compare_ledgers(
 
 RecoveryEvidence evaluate_recovery(
     const std::vector<Evidence::Record> &records, std::string_view exec_id,
-    std::uint64_t cum_qty) {
+    std::uint64_t cum_qty, const std::vector<Evidence::Record> &after_end) {
   RecoveryEvidence out;
 
   // 1. One original was suppressed, and it was the one this run is about.
@@ -268,18 +382,22 @@ RecoveryEvidence evaluate_recovery(
   // 6. And it was written to the client, not merely seen by the relay. The
   // two are different events for a reason (C18); a check that stops at
   // `frame_observed` has proved the relay decoded the replay and nothing
-  // about whether the client could have received it.
+  // about whether the client could have received it. The replay is the one
+  // found above, decoded during the scenario; its single ending may have been
+  // recorded after the end, as for any other frame of the scenario (N-1).
   const auto delivered = executions(records, "frame_forwarded", exec_id);
-  const auto written = std::ranges::find_if(delivered, [&](const auto *record) {
-    return record->id > replay->id && number(record->context, "connection") == new_connection
-        && number(frame_of(*record), "seq_num") == lost_seq;
-  });
+  const auto ending = sole_ending(trace_frames(records, after_end), *replay);
+  const bool written = ending && is_type(*ending->record, "frame_forwarded");
+  auto evidence = ids(delivered);
+  if (written && ending->late) {
+    evidence.push_back(ending->record->id);
+  }
   out.replay_was_delivered = Finding{
-      .held = written != delivered.end(),
+      .held = written,
       .observed = std::format(
           "ExecutionReport({}) frames forwarded b2c: {}; the retransmission was {}", exec_id,
-          delivered.size(), written != delivered.end() ? "written downstream" : "never written"),
-      .evidence = ids(delivered)};
+          evidence.size(), written ? "written downstream" : "never written"),
+      .evidence = std::move(evidence)};
   return out;
 }
 
@@ -296,36 +414,6 @@ struct Endings {
   std::size_t injected{};
 };
 
-bool is_ending(const Evidence::Record &record) noexcept {
-  return is_type(record, "frame_forwarded") || is_type(record, "frame_abandoned")
-      || is_type(record, "frame_write_failed") || is_type(record, "fault_injected");
-}
-
-std::string frame_key(const Evidence::Record &record) {
-  return std::format("{}|{}|{}", number(record.context, "connection"),
-                     text(record.context, "direction"), frame_of(record).dump());
-}
-
-// What the journal says became of each frame decoded during the scenario.
-//
-// The relay gives every decoded frame exactly one ending: forwarded, write
-// failed, abandoned, or -- for the one the fault takes -- injected. Totals
-// cannot hold anyone to that. A frame that ended twice balances one that never
-// ended, and two endings that contradict each other say nothing true about the
-// frame, whichever was recorded first. So each frame is accounted for on its
-// own, and the judgement is made from counts, never from the order in which
-// endings happened to be recorded.
-//
-// The scenario can end while the relay is still writing a frame that followed
-// its last effect -- the GapFill after a resend -- and that frame went
-// somewhere. Its ending is recorded after the end, and is read from
-// `after_end`. Nothing else there is: frames decoded after the end belong to
-// the runner's teardown.
-//
-// A frame is known by its connection, direction and decoded metadata. Nothing
-// makes that unique -- FIX repeats a sequence number on a PossDup resend, and
-// SendingTime is to the millisecond -- so uniqueness is checked rather than
-// assumed. Endings that two decoded frames could both claim prove neither.
 struct FrameAccounting {
   Endings late;            ///< endings after the end, of frames that had none by then
   std::size_t repeated{};  ///< frames with more than one ending, alike or not
@@ -347,60 +435,22 @@ struct FrameAccounting {
 
 FrameAccounting account_for_frames(const std::vector<Evidence::Record> &records,
                                    const std::vector<Evidence::Record> &after_end) {
-  struct Frame {
-    std::size_t decoded{};       // during the scenario
-    std::size_t decoded_after{}; // after it, by the teardown
-    std::size_t ended{};         // during the scenario
-    std::vector<const Evidence::Record *> ended_after;
-  };
-  std::map<std::string, Frame> frames;
-  for (const auto &record : records) {
-    if (is_type(record, "frame_observed")) {
-      ++frames[frame_key(record)].decoded;
-    }
-  }
-  for (const auto &record : after_end) {
-    if (is_type(record, "frame_observed")) {
-      ++frames[frame_key(record)].decoded_after;
-    }
-  }
-
+  const FrameTrails trails = trace_frames(records, after_end);
   FrameAccounting out;
-  for (const auto &record : records) {
-    if (!is_ending(record)) {
-      continue;
-    }
-    const auto it = frames.find(frame_key(record));
-    if (it == frames.end() || it->second.decoded == 0) {
-      ++out.unmatched;
-    } else {
-      ++it->second.ended;
-    }
-  }
-  for (const auto &record : after_end) {
-    if (!is_ending(record)) {
-      continue;
-    }
-    // An ending of a frame the scenario never decoded is the teardown's own.
-    const auto it = frames.find(frame_key(record));
-    if (it != frames.end() && it->second.decoded > 0) {
-      it->second.ended_after.push_back(&record);
-    }
-  }
-
-  for (const auto &[key, frame] : frames) {
+  out.unmatched = trails.unmatched;
+  for (const auto &[key, frame] : trails.frames) {
     if (frame.decoded == 0) {
       continue;
     }
-    if (frame.decoded + frame.decoded_after > 1) {
+    if (frame.ambiguous()) {
       ++out.ambiguous;
       continue;
     }
-    if (frame.ended + frame.ended_after.size() > frame.decoded) {
+    if (frame.repeated()) {
       ++out.repeated;
       continue;
     }
-    for (const auto *ending : frame.ended_after) {
+    for (const auto *ending : frame.endings_after) {
       if (is_type(*ending, "frame_forwarded")) {
         ++out.late.forwarded;
       } else if (is_type(*ending, "frame_abandoned")) {

@@ -820,3 +820,220 @@ TEST_CASE("an ending is only attributed to a frame whose identity is unique",
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// M0.9 -- the replay's write can be recorded after the end of the scenario (N-1)
+// ---------------------------------------------------------------------------
+//
+// The order a Windows recovery run produced: the client applied the replay,
+// the runner marked the end of the scenario, and the relay's report that it
+// had written the replay came after the mark. The replay itself was decoded
+// during the scenario; only its ending was late.
+
+namespace {
+
+const nlohmann::json kReplay{{"connection", 2}, {"direction", "b2c"}, {"frame", report(3, true)}};
+
+/// The healthy recovery up to the replay being decoded. Each case decides
+/// what became of it.
+Journal recovery_until_the_replay() {
+  auto j = healthy_recovery();
+  REQUIRE(j.records().back().type == "frame_forwarded");
+  j.records().pop_back();
+  return j;
+}
+
+faulthex::experiment::RecoveryEvidence recover(const Journal &during, const Journal &after) {
+  return evaluate_recovery(during.records(), kExecId, kCumQty, after.records());
+}
+
+bool every_link_before_delivery_holds(const faulthex::experiment::RecoveryEvidence &found) {
+  return found.suppressed_the_original.held && found.nothing_was_written.held
+      && found.session_reconnected.held && found.resend_requested.held
+      && found.native_replay_is_well_formed.held;
+}
+
+} // namespace
+
+TEST_CASE("a replay written before the end of the scenario was delivered", "[checks][m0.9][n-1]") {
+  // N1-T01
+  const auto found = recover(healthy_recovery(), {});
+  CHECK(every_link_before_delivery_holds(found));
+  CHECK(found.replay_was_delivered.held);
+}
+
+TEST_CASE("a replay decoded during the scenario and written after it was delivered",
+          "[checks][m0.9][n-1]") {
+  // N1-T02
+  Journal after;
+  after.add("frame_forwarded", kReplay);
+  const auto found = recover(recovery_until_the_replay(), after);
+  CHECK(every_link_before_delivery_holds(found));
+  CHECK(found.replay_was_delivered.held);
+  CHECK(found.replay_was_delivered.observed
+        == recover(healthy_recovery(), {}).replay_was_delivered.observed);
+  // And the transport check reads the same order the same way.
+  CHECK(evaluate_only_expected_disruption(recovery_until_the_replay().records(), after.records())
+            .held);
+}
+
+TEST_CASE("a replay that has no single successful ending was not delivered",
+          "[checks][m0.9][n-1]") {
+  const auto during = recovery_until_the_replay();
+
+  SECTION("N1-T03: no ending at all") {
+    CHECK_FALSE(recover(during, {}).replay_was_delivered.held);
+  }
+  SECTION("N1-T04: the write failed after the end") {
+    Journal after;
+    after.add("frame_write_failed", kReplay);
+    CHECK_FALSE(recover(during, after).replay_was_delivered.held);
+  }
+  SECTION("N1-T05: the frame was abandoned after the end") {
+    Journal after;
+    after.add("frame_abandoned", kReplay);
+    CHECK_FALSE(recover(during, after).replay_was_delivered.held);
+  }
+  SECTION("N1-T06: the same ending twice") {
+    Journal twice_after;
+    twice_after.add("frame_forwarded", kReplay);
+    twice_after.add("frame_forwarded", kReplay);
+    CHECK_FALSE(recover(during, twice_after).replay_was_delivered.held);
+
+    Journal once_after;
+    once_after.add("frame_forwarded", kReplay);
+    CHECK_FALSE(recover(healthy_recovery(), once_after).replay_was_delivered.held);
+
+    auto twice_during = healthy_recovery();
+    twice_during.add("frame_forwarded", kReplay);
+    CHECK_FALSE(recover(twice_during, {}).replay_was_delivered.held);
+  }
+  SECTION("N1-T07 and N1-T08: two endings that disagree, in either order") {
+    for (const char *other : {"frame_abandoned", "frame_write_failed"}) {
+      CAPTURE(other);
+      Journal written_first;
+      written_first.add("frame_forwarded", kReplay);
+      written_first.add(other, kReplay);
+      Journal written_last;
+      written_last.add(other, kReplay);
+      written_last.add("frame_forwarded", kReplay);
+      const auto first = recover(during, written_first).replay_was_delivered;
+      const auto last = recover(during, written_last).replay_was_delivered;
+      CHECK_FALSE(first.held);
+      CHECK_FALSE(last.held);
+      CHECK(first.observed == last.observed);
+    }
+  }
+}
+
+TEST_CASE("only an ending of the replay itself counts as its delivery", "[checks][m0.9][n-1]") {
+  const auto during = recovery_until_the_replay();
+
+  SECTION("N1-T09: the same frame written on another connection") {
+    auto elsewhere = kReplay;
+    elsewhere["connection"] = 3;
+    Journal after;
+    after.add("frame_forwarded", elsewhere);
+    CHECK_FALSE(recover(during, after).replay_was_delivered.held);
+  }
+  SECTION("N1-T10: the same frame written in the other direction") {
+    auto upstream = kReplay;
+    upstream["direction"] = "c2b";
+    Journal after;
+    after.add("frame_forwarded", upstream);
+    CHECK_FALSE(recover(during, after).replay_was_delivered.held);
+  }
+  SECTION("N1-T11: a replay first decoded after the end belongs to the teardown") {
+    auto before_the_replay = recovery_until_the_replay();
+    REQUIRE(before_the_replay.records().back().type == "frame_observed");
+    before_the_replay.records().pop_back();
+    Journal after;
+    after.add("frame_observed", kReplay);
+    after.add("frame_forwarded", kReplay);
+    const auto found = recover(before_the_replay, after);
+    CHECK(found.resend_requested.held);
+    CHECK_FALSE(found.native_replay_is_well_formed.held);
+    CHECK_FALSE(found.replay_was_delivered.held);
+  }
+  SECTION("N1-T12: the teardown's own frames change nothing") {
+    Journal after;
+    after.add("frame_forwarded", kReplay);
+    for (const char *direction : {"c2b", "b2c"}) {
+      const nlohmann::json logout{
+          {"connection", 2}, {"direction", direction},
+          {"frame", {{"msg_type", "5"}, {"seq_num", 9}, {"poss_dup", false}}}};
+      after.add("frame_observed", logout);
+      after.add("frame_forwarded", logout);
+    }
+    const auto found = recover(during, after);
+    CHECK(found.replay_was_delivered.held);
+    CHECK(found.replay_was_delivered.observed
+          == recover(healthy_recovery(), {}).replay_was_delivered.observed);
+  }
+  SECTION("N1-T13: an identity two decoded frames share proves neither") {
+    Journal decoded_again_after;
+    decoded_again_after.add("frame_forwarded", kReplay);
+    decoded_again_after.add("frame_observed", kReplay);
+    decoded_again_after.add("frame_forwarded", kReplay);
+    CHECK_FALSE(recover(during, decoded_again_after).replay_was_delivered.held);
+
+    auto decoded_twice = healthy_recovery();
+    decoded_twice.frame(2, "b2c", report(3, true));
+    CHECK_FALSE(recover(decoded_twice, {}).replay_was_delivered.held);
+
+    // The replay of the scenario never ended; a frame with the same identity
+    // was decoded and written after the end. Its one ending says nothing
+    // about the replay.
+    Journal lost_then_decoded_again;
+    lost_then_decoded_again.add("frame_observed", kReplay);
+    lost_then_decoded_again.add("frame_forwarded", kReplay);
+    CHECK_FALSE(recover(during, lost_then_decoded_again).replay_was_delivered.held);
+
+    Journal decoded_again_without_ending;
+    decoded_again_without_ending.add("frame_observed", kReplay);
+    CHECK_FALSE(
+        recover(healthy_recovery(), decoded_again_without_ending).replay_was_delivered.held);
+  }
+}
+
+TEST_CASE("a late replay write keeps the rest of the recovery chain as it was",
+          "[checks][m0.9][n-1]") {
+  SECTION("N1-T14: coming back on the second attempt") {
+    auto during = recovery_with_a_stillborn_attempt();
+    REQUIRE(during.records().back().type == "frame_forwarded");
+    const auto replay = during.records().back().context;
+    during.records().pop_back();
+    Journal after;
+    after.add("frame_forwarded", replay);
+    const auto found = evaluate_recovery(during.records(), kExecId, kCumQty, after.records());
+    CHECK(every_link_before_delivery_holds(found));
+    CHECK(found.replay_was_delivered.held);
+  }
+  SECTION("N1-T15: a missing link elsewhere is still an error") {
+    using faulthex::experiment::Check;
+    using faulthex::experiment::CheckKind;
+    using faulthex::experiment::classify;
+    using faulthex::experiment::Status;
+
+    auto during = recovery_until_the_replay();
+    during.add("frame_write_failed",
+               {{"connection", 2}, {"direction", "b2c"},
+                {"frame", {{"msg_type", "0"}, {"seq_num", 5}, {"poss_dup", false}}}});
+    Journal after;
+    after.add("frame_forwarded", kReplay);
+    const auto found = recover(during, after);
+    CHECK(found.replay_was_delivered.held);
+    CHECK_FALSE(found.nothing_was_written.held);
+
+    const auto as_evidence = [](const char *id, const faulthex::experiment::Finding &finding) {
+      return Check{.id = id, .kind = CheckKind::evidence, .statement = id,
+                   .satisfied = finding.held, .observed = finding.observed, .evidence = {}};
+    };
+    const std::vector<Check> checks{
+        as_evidence("fault.nothing_was_written", found.nothing_was_written),
+        as_evidence("recovery.replay_was_delivered", found.replay_was_delivered),
+        Check{.id = "ledgers.agree", .kind = CheckKind::invariant, .statement = "",
+              .satisfied = false, .observed = {}, .evidence = {}}};
+    CHECK(classify(checks) == Status::error);
+  }
+}

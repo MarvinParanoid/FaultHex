@@ -105,9 +105,12 @@ struct RecoveryEvidence {
   Finding replay_was_delivered;
 };
 
+/// `after_end` as for evaluate_only_expected_disruption below: the chain is
+/// found among `records` alone, and only the replay's own ending may come from
+/// after the end.
 [[nodiscard]] RecoveryEvidence evaluate_recovery(
     const std::vector<Evidence::Record> &records, std::string_view exec_id,
-    std::uint64_t cum_qty);
+    std::uint64_t cum_qty, const std::vector<Evidence::Record> &after_end = {});
 
 // ---------------------------------------------------------------------------
 // Transport
