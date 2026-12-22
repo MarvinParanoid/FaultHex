@@ -17,7 +17,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/${{ matrix.preset }}/_deps
-          key: deps-${{ matrix.preset }}-${{ hashFiles('cmake/FaultHexDependencies.cmake') }}
+          key: deps-${{ matrix.preset }}-${{ hashFiles('cmake/FaultHexDependencies.cmake', 'cmake/FaultHexQuickfixPatches.cmake', 'cmake/patches/quickfix/**') }}
 
       # The preset pins CMAKE_CXX_COMPILER to the unversioned g++ / clang++, and
       # a preset cache variable takes precedence over CC and CXX from the
@@ -225,3 +225,120 @@ jobs:
             echo "::error title=clean checkout failed on g++-14::$msg"
             exit 1
           fi
+
+  # Native Windows build with MSVC. The developer environment comes from the
+  # Visual Studio the image carries, found with vswhere; no third-party action
+  # and no secret is involved. The checkout keeps the runner's default
+  # core.autocrlf, so the patch stack's -text attribute is exercised here.
+  windows-msvc:
+    name: ${{ matrix.name }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: msvc
+            preset: msvc
+          - name: msvc-asan
+            preset: msvc-asan
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Developer environment
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { Write-Error "no Visual Studio with the x64 C++ tools on this image"; exit 1 }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+          }
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/${{ matrix.preset }}/_deps
+          key: deps-${{ matrix.preset }}-${{ hashFiles('cmake/FaultHexDependencies.cmake', 'cmake/FaultHexQuickfixPatches.cmake', 'cmake/patches/quickfix/**') }}
+
+      - name: Configure
+        run: |
+          cl 2>&1 | Select-Object -First 1
+          cmake --version
+          cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        run: |
+          cmake --build --preset ${{ matrix.preset }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test (CTest)
+        run: |
+          ctest --preset ${{ matrix.preset }} --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The ASan runtime DLL lives beside the compiler; the CTest preset puts
+      # it on PATH, so the whole-binary run has to do the same.
+      - name: Test (whole binary)
+        run: |
+          $env:PATH = "$env:VCToolsInstallDir" + "bin\Hostx64\x64;$env:PATH"
+          foreach ($suite in 'unit', 'integration') {
+            & "./build/${{ matrix.preset }}/tests/$suite/faulthex_${suite}_tests.exe"
+            if ($LASTEXITCODE -ne 0) { Write-Error "$suite binary exited $LASTEXITCODE"; exit 1 }
+          }
+
+      - name: Demo runs produce the documented exit codes
+        run: |
+          $env:PATH = "$env:VCToolsInstallDir" + "bin\Hostx64\x64;$env:PATH"
+          $exe = "./build/${{ matrix.preset }}/src/faulthex.exe"
+          $out = Join-Path $env:RUNNER_TEMP "demo"
+          $cases = @(
+            @{ args = @('demo', 'baseline', '--out', "$out/baseline"); exit = 0 },
+            @{ args = @('demo', 'recovery', '--out', "$out/recovery"); exit = 0 },
+            @{ args = @('demo', 'duplicate', '--client', 'healthy', '--out', "$out/healthy"); exit = 0 },
+            @{ args = @('demo', 'duplicate', '--client', 'buggy', '--out', "$out/buggy"); exit = 1 },
+            @{ args = @('demo', 'baseline'); exit = 64 },
+            @{ args = @('--version'); exit = 0 }
+          )
+          foreach ($case in $cases) {
+            & $exe @($case.args)
+            if ($LASTEXITCODE -ne $case.exit) {
+              Write-Error "faulthex $($case.args -join ' ') exited $LASTEXITCODE, expected $($case.exit)"
+              exit 1
+            }
+          }
+
+      - name: Install and run outside the build tree
+        if: matrix.preset == 'msvc'
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "faulthex-stage"
+          cmake --install build/msvc --component faulthex --prefix $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem -Recurse $stage | Select-Object -ExpandProperty FullName
+          dumpbin /nologo /dependents "$stage/bin/faulthex.exe"
+          Push-Location $env:RUNNER_TEMP
+          $version = & "$stage/bin/faulthex.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $version
+          $dictionary = Join-Path $stage "share\faulthex\FIX44.xml"
+          if (-not ($version -match [regex]::Escape($dictionary))) {
+            Write-Error "the staged binary does not use the staged dictionary $dictionary"
+            exit 1
+          }
+          & "$stage/bin/faulthex.exe" demo baseline --out (Join-Path $env:RUNNER_TEMP "staged-baseline")
+          if ($LASTEXITCODE -ne 0) { Write-Error "staged baseline exited $LASTEXITCODE"; exit 1 }
+          Pop-Location
+
+      - name: Upload artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-logs
+          path: |
+            build/${{ matrix.preset }}/Testing/
+            build/${{ matrix.preset }}/tests/cli-runs/
+          retention-days: 7
+          if-no-files-found: ignore
