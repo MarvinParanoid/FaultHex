@@ -3,13 +3,28 @@
 #include <asio/version.hpp>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <format>
+#include <system_error>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifndef FAULTHEX_VERSION
 #error "FAULTHEX_VERSION must be supplied by the build system"
 #endif
 #ifndef FAULTHEX_QUICKFIX_COMMIT
 #error "FAULTHEX_QUICKFIX_COMMIT must be supplied by the build system"
+#endif
+#ifndef FAULTHEX_QUICKFIX_PATCH_RANGE
+#error "FAULTHEX_QUICKFIX_PATCH_RANGE must be supplied by the build system"
+#endif
+#ifndef FAULTHEX_QUICKFIX_PATCH_COUNT
+#error "FAULTHEX_QUICKFIX_PATCH_COUNT must be supplied by the build system"
+#endif
+#ifndef FAULTHEX_QUICKFIX_PATCH_STACK
+#error "FAULTHEX_QUICKFIX_PATCH_STACK must be supplied by the build system"
 #endif
 #ifndef FAULTHEX_ASIO_COMMIT
 #error "FAULTHEX_ASIO_COMMIT must be supplied by the build system"
@@ -42,6 +57,9 @@ static_assert(NLOHMANN_JSON_VERSION_MAJOR == 3 && NLOHMANN_JSON_VERSION_MINOR ==
 constexpr BuildInfo kBuildInfo{
     .faulthex_version = FAULTHEX_VERSION,
     .quickfix_commit = FAULTHEX_QUICKFIX_COMMIT,
+    .quickfix_patch_range = FAULTHEX_QUICKFIX_PATCH_RANGE,
+    .quickfix_patch_count = FAULTHEX_QUICKFIX_PATCH_COUNT,
+    .quickfix_patch_stack = FAULTHEX_QUICKFIX_PATCH_STACK,
     .asio_commit = FAULTHEX_ASIO_COMMIT,
     .asio_version = kAsioVersion,
     .json_commit = FAULTHEX_JSON_COMMIT,
@@ -51,9 +69,36 @@ constexpr BuildInfo kBuildInfo{
     .fix44_dictionary = FAULTHEX_FIX44_DICTIONARY,
 };
 
+std::filesystem::path executable_path() {
+#ifdef _WIN32
+  std::array<wchar_t, 32768> buffer{};
+  const DWORD length = ::GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+  if (length == 0 || length >= buffer.size()) {
+    return {};
+  }
+  return std::filesystem::path{std::wstring{buffer.data(), length}};
+#else
+  std::error_code ec;
+  auto path = std::filesystem::read_symlink("/proc/self/exe", ec);
+  return ec ? std::filesystem::path{} : path;
+#endif
+}
+
 } // namespace
 
 const BuildInfo &build_info() noexcept { return kBuildInfo; }
+
+std::filesystem::path fix44_dictionary_path() {
+  const auto executable = executable_path();
+  if (!executable.empty()) {
+    auto beside = executable.parent_path().parent_path() / "share" / "faulthex" / "FIX44.xml";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(beside, ec)) {
+      return beside;
+    }
+  }
+  return std::filesystem::path{kBuildInfo.fix44_dictionary};
+}
 
 std::string build_info_text() {
   const BuildInfo &info = kBuildInfo;
@@ -61,6 +106,7 @@ std::string build_info_text() {
       "faulthex {}\n"
       "  build          {} ({})\n"
       "  quickfix       {}\n"
+      "  quickfix patch {} ({} patches, stack {})\n"
       "  asio           {} ({})\n"
       "  nlohmann/json  {} ({})\n"
       "  FIX44 dict     {}\n",
@@ -68,11 +114,14 @@ std::string build_info_text() {
       info.build_type,
       info.compiler,
       info.quickfix_commit,
+      info.quickfix_patch_range,
+      info.quickfix_patch_count,
+      info.quickfix_patch_stack,
       info.asio_version,
       info.asio_commit,
       info.json_version,
       info.json_commit,
-      info.fix44_dictionary);
+      fix44_dictionary_path().string());
 }
 
 } // namespace faulthex

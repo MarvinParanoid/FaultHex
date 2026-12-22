@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,11 @@ namespace faulthex {
 struct BuildInfo {
   std::string_view faulthex_version;
   std::string_view quickfix_commit;
+  /// The patch stack applied on top of the commit: "0001-0006", how many
+  /// patches, and the SHA-256 that identifies their content and order.
+  std::string_view quickfix_patch_range;
+  int quickfix_patch_count;
+  std::string_view quickfix_patch_stack;
   std::string_view asio_commit;
   std::string_view asio_version;
   std::string_view json_commit;
@@ -22,6 +28,11 @@ struct BuildInfo {
 };
 
 [[nodiscard]] const BuildInfo &build_info() noexcept;
+
+/// The FIX 4.4 dictionary this executable uses: share/faulthex/FIX44.xml next
+/// to the directory the executable is in, which holds for the build tree and
+/// for an installed copy alike, or else the file the build staged.
+[[nodiscard]] std::filesystem::path fix44_dictionary_path();
 
 /// Multi-line human-readable rendering used by `faulthex --version`.
 [[nodiscard]] std::string build_info_text();

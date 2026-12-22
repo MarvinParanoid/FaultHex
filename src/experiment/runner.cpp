@@ -189,7 +189,7 @@ public:
   }
 
   [[nodiscard]] static std::filesystem::path dictionary() {
-    return std::filesystem::path{build_info().fix44_dictionary};
+    return fix44_dictionary_path();
   }
 
   [[nodiscard]] fixtures::BrokerEngine &broker() noexcept { return *broker_; }

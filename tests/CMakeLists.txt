@@ -85,3 +85,9 @@ set_tests_properties(cli.version_reports_pins PROPERTIES
   PASS_REGULAR_EXPRESSION "quickfix       2ce8a60667d95a55cdc57a210f165e19cb757126"
   TIMEOUT 30
 )
+
+add_test(NAME cli.version_reports_patch_stack COMMAND faulthex --version)
+set_tests_properties(cli.version_reports_patch_stack PROPERTIES
+  PASS_REGULAR_EXPRESSION "quickfix patch ${FAULTHEX_QUICKFIX_PATCH_RANGE} \\(${FAULTHEX_QUICKFIX_PATCH_COUNT} patches, stack ${FAULTHEX_QUICKFIX_PATCH_STACK_SHA256}\\)"
+  TIMEOUT 30
+)

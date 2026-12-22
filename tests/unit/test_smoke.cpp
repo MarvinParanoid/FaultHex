@@ -65,6 +65,17 @@ TEST_CASE("build provenance is embedded", "[smoke][build]") {
   CHECK(faulthex::build_info_text().find("faulthex 0.0.1") == 0);
 }
 
+TEST_CASE("the QuickFIX patch stack is part of the build provenance", "[smoke][build]") {
+  const faulthex::BuildInfo &info = faulthex::build_info();
+
+  CHECK(info.quickfix_patch_range == "0001-0006");
+  CHECK(info.quickfix_patch_count == 6);
+  CHECK(info.quickfix_patch_stack == "700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8");
+  CHECK(faulthex::build_info_text().find(
+            "  quickfix patch 0001-0006 (6 patches, stack "
+            "700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8)\n") != std::string::npos);
+}
+
 TEST_CASE("exit code contract", "[smoke][cli]") {
   STATIC_CHECK(faulthex::to_int(faulthex::ExitCode::pass) == 0);
   STATIC_CHECK(faulthex::to_int(faulthex::ExitCode::fail) == 1);
