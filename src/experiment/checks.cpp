@@ -306,56 +306,104 @@ std::string frame_key(const Evidence::Record &record) {
                      text(record.context, "direction"), frame_of(record).dump());
 }
 
-// The endings, among `after_end`, of frames decoded during the scenario that
-// had none by its end. The scenario can end while the relay is still writing
-// a frame that followed its last effect -- the GapFill after a resend -- and
-// that frame went somewhere. Each ending is matched to its frame by
-// connection, direction and frame metadata, and counts once.
-Endings late_endings(const std::vector<Evidence::Record> &records,
-                     const std::vector<Evidence::Record> &after_end) {
-  std::map<std::string, std::size_t> unresolved;
+// What the journal says became of each frame decoded during the scenario.
+//
+// The relay gives every decoded frame exactly one ending: forwarded, write
+// failed, abandoned, or -- for the one the fault takes -- injected. Totals
+// cannot hold anyone to that. A frame that ended twice balances one that never
+// ended, and two endings that contradict each other say nothing true about the
+// frame, whichever was recorded first. So each frame is accounted for on its
+// own, and the judgement is made from counts, never from the order in which
+// endings happened to be recorded.
+//
+// The scenario can end while the relay is still writing a frame that followed
+// its last effect -- the GapFill after a resend -- and that frame went
+// somewhere. Its ending is recorded after the end, and is read from
+// `after_end`. Nothing else there is: frames decoded after the end belong to
+// the runner's teardown.
+struct FrameAccounting {
+  Endings late;            ///< endings after the end, of frames that had none by then
+  std::size_t repeated{};  ///< frames with more than one ending, alike or not
+  std::size_t unmatched{}; ///< endings during the scenario of no frame decoded in it
+
+  [[nodiscard]] bool unambiguous() const noexcept {
+    return repeated == 0 && unmatched == 0;
+  }
+  /// Empty when there is nothing to say, so a healthy run reads as it always has.
+  [[nodiscard]] std::string describe() const {
+    if (unambiguous()) {
+      return {};
+    }
+    return std::format(" repeated_endings={} unmatched_endings={}", repeated, unmatched);
+  }
+};
+
+FrameAccounting account_for_frames(const std::vector<Evidence::Record> &records,
+                                   const std::vector<Evidence::Record> &after_end) {
+  struct Frame {
+    std::size_t decoded{}; // during the scenario
+    std::size_t ended{};   // during the scenario
+    std::vector<const Evidence::Record *> ended_after;
+  };
+  std::map<std::string, Frame> frames;
   for (const auto &record : records) {
     if (is_type(record, "frame_observed")) {
-      ++unresolved[frame_key(record)];
+      ++frames[frame_key(record)].decoded;
     }
   }
+
+  FrameAccounting out;
   for (const auto &record : records) {
     if (!is_ending(record)) {
       continue;
     }
-    const auto it = unresolved.find(frame_key(record));
-    if (it != unresolved.end() && it->second > 0) {
-      --it->second;
+    const auto it = frames.find(frame_key(record));
+    if (it == frames.end() || it->second.decoded == 0) {
+      ++out.unmatched;
+    } else {
+      ++it->second.ended;
     }
   }
-  Endings late;
   for (const auto &record : after_end) {
     if (!is_ending(record)) {
       continue;
     }
-    const auto it = unresolved.find(frame_key(record));
-    if (it == unresolved.end() || it->second == 0) {
-      continue;
-    }
-    --it->second;
-    if (is_type(record, "frame_forwarded")) {
-      ++late.forwarded;
-    } else if (is_type(record, "frame_abandoned")) {
-      ++late.abandoned;
-    } else if (is_type(record, "frame_write_failed")) {
-      ++late.failed_writes;
-    } else {
-      ++late.injected;
+    // An ending of a frame the scenario never decoded is the teardown's own.
+    const auto it = frames.find(frame_key(record));
+    if (it != frames.end() && it->second.decoded > 0) {
+      it->second.ended_after.push_back(&record);
     }
   }
-  return late;
+
+  for (const auto &[key, frame] : frames) {
+    if (frame.decoded == 0) {
+      continue;
+    }
+    if (frame.ended + frame.ended_after.size() > frame.decoded) {
+      ++out.repeated;
+      continue;
+    }
+    for (const auto *ending : frame.ended_after) {
+      if (is_type(*ending, "frame_forwarded")) {
+        ++out.late.forwarded;
+      } else if (is_type(*ending, "frame_abandoned")) {
+        ++out.late.abandoned;
+      } else if (is_type(*ending, "frame_write_failed")) {
+        ++out.late.failed_writes;
+      } else {
+        ++out.late.injected;
+      }
+    }
+  }
+  return out;
 }
 
 } // namespace
 
 Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records,
                                   const std::vector<Evidence::Record> &after_end) {
-  const Endings late = late_endings(records, after_end);
+  const FrameAccounting accounting = account_for_frames(records, after_end);
+  const Endings &late = accounting.late;
   const auto observed = count_type(records, "frame_observed");
   const auto forwarded = count_type(records, "frame_forwarded") + late.forwarded;
   const auto abandoned = count_type(records, "frame_abandoned") + late.abandoned;
@@ -365,16 +413,18 @@ Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records,
   const auto errors = count_type(records, "proxy_error");
   return {
       .held = observed == forwarded && abandoned == 0 && failed_writes == 0 && injected == 0
-          && closes == 0 && errors == 0,
+          && closes == 0 && errors == 0 && accounting.unambiguous(),
       .observed = std::format(
-          "observed={} forwarded={} abandoned={} write_failed={} injected={} closed={} errors={}",
-          observed, forwarded, abandoned, failed_writes, injected, closes, errors),
+          "observed={} forwarded={} abandoned={} write_failed={} injected={} closed={} errors={}{}",
+          observed, forwarded, abandoned, failed_writes, injected, closes, errors,
+          accounting.describe()),
       .evidence = ids_of_type(records, "connection_open")};
 }
 
 Finding evaluate_only_expected_disruption(const std::vector<Evidence::Record> &records,
                                           const std::vector<Evidence::Record> &after_end) {
-  const Endings late = late_endings(records, after_end);
+  const FrameAccounting accounting = account_for_frames(records, after_end);
+  const Endings &late = accounting.late;
   const auto observed = count_type(records, "frame_observed");
   const auto forwarded = count_type(records, "frame_forwarded") + late.forwarded;
   const auto abandoned = count_type(records, "frame_abandoned") + late.abandoned;
@@ -410,11 +460,12 @@ Finding evaluate_only_expected_disruption(const std::vector<Evidence::Record> &r
 
   return {
       .held = injected == 1 && only_the_fault && all_accounted_for && abandoned == 0
-          && failed_writes == 0 && errors == 0,
+          && failed_writes == 0 && errors == 0 && accounting.unambiguous(),
       .observed = std::format(
           "observed={} forwarded={} suppressed={} abandoned={} write_failed={} errors={} "
-          "closes=[{}]",
-          observed, forwarded, injected, abandoned, failed_writes, errors, list(reasons)),
+          "closes=[{}]{}",
+          observed, forwarded, injected, abandoned, failed_writes, errors, list(reasons),
+          accounting.describe()),
       .evidence = ids_of_type(records, "connection_close")};
 }
 

@@ -134,6 +134,11 @@ struct RecoveryEvidence {
 /// `after_end` are the events recorded after the scenario ended. They are read
 /// for one thing only: the ending of a frame that was decoded before the end
 /// and written after it. Everything else in them is the runner's teardown.
+///
+/// Both transport checks hold each frame decoded during the scenario to
+/// exactly one ending, wherever it was recorded. A frame with none, a frame
+/// with two -- alike or contradicting, in either order -- leaves the check
+/// unheld: the evidence no longer says what became of that frame.
 [[nodiscard]] Finding evaluate_only_expected_disruption(
     const std::vector<Evidence::Record> &records,
     const std::vector<Evidence::Record> &after_end = {});

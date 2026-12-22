@@ -540,13 +540,18 @@ TEST_CASE("a frame decoded before the end of the scenario and written after it i
                      {"frame", {{"msg_type", "0"}, {"seq_num", 5}, {"poss_dup", false}}}});
     CHECK_FALSE(evaluate_only_expected_disruption(during.records(), other_after.records()).held);
   }
-  SECTION("a frame already accounted for during the scenario is not counted twice") {
+  SECTION("a frame already accounted for during the scenario cannot end again after it") {
+    // Until M0.9's review this second ending was skipped, and the run passed.
+    // A frame has one ending; a second one, whatever it says, means the
+    // relay's account of that frame cannot be trusted -- an ERROR, not a
+    // detail to step over (F-1).
     Journal twice_after;
     twice_after.add("frame_forwarded", in_flight);
     twice_after.add("frame_forwarded",
                     {{"connection", 2}, {"direction", "b2c"},
                      {"frame", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}}}});
-    CHECK(evaluate_only_expected_disruption(during.records(), twice_after.records()).held);
+    CHECK_FALSE(
+        evaluate_only_expected_disruption(during.records(), twice_after.records()).held);
   }
 }
 
@@ -644,4 +649,147 @@ TEST_CASE("a gap asked about on a connection that never reopened does not count"
   only_the_dead_one.frame(1, "c2b", resend_request(3, 0));
   CHECK_FALSE(evaluate_recovery(only_the_dead_one.records(), kExecId, kCumQty)
                   .resend_requested.held);
+}
+
+// ---------------------------------------------------------------------------
+// M0.9 review -- one frame, one ending (F-1)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Both transport checks, fed the same frame. The baseline sequence is a
+/// healthy transport with one more frame decoded at the end of the scenario;
+/// the recovery sequence is the real recovery run with the GapFill that
+/// followed the replay. Each case below decides what happens to that frame.
+struct LastFrame {
+  nlohmann::json context;
+  Journal during;
+};
+
+LastFrame baseline_with_last_frame() {
+  const nlohmann::json heartbeat{{"msg_type", "0"}, {"seq_num", 4}, {"poss_dup", false},
+                                 {"sending_time", "20261222-10:00:00.002"}};
+  LastFrame s{.context = {{"connection", 1}, {"direction", "b2c"}, {"frame", heartbeat}},
+              .during = {}};
+  s.during.open(1);
+  s.during.frame(1, "c2b", {{"msg_type", "D"}, {"seq_num", 2}, {"poss_dup", false}});
+  s.during.frame(1, "b2c", report(3, false));
+  s.during.add("frame_observed", s.context);
+  return s;
+}
+
+LastFrame recovery_with_last_frame() {
+  const nlohmann::json gap_fill{{"msg_type", "4"}, {"seq_num", 4}, {"poss_dup", true},
+                                {"sending_time", "20261222-10:00:00.001"}};
+  LastFrame s{.context = {{"connection", 2}, {"direction", "b2c"}, {"frame", gap_fill}},
+              .during = healthy_recovery()};
+  s.during.add("frame_observed", s.context);
+  return s;
+}
+
+using Evaluate = faulthex::experiment::Finding (*)(const std::vector<Evidence::Record> &,
+                                                   const std::vector<Evidence::Record> &);
+
+struct Variant {
+  const char *name;
+  LastFrame (*make)();
+  Evaluate evaluate;
+};
+
+const Variant kVariants[] = {
+    {"transport.intact", baseline_with_last_frame, evaluate_transport_intact},
+    {"transport.only_expected_disruption", recovery_with_last_frame,
+     evaluate_only_expected_disruption},
+};
+
+} // namespace
+
+TEST_CASE("each frame of the scenario has exactly one ending", "[checks][m0.9][f-1]") {
+  for (const auto &v : kVariants) {
+    CAPTURE(v.name);
+    auto s = v.make();
+    const Journal nothing_after;
+
+    // 1. Written before the end of the scenario.
+    {
+      auto during = s.during;
+      during.add("frame_forwarded", s.context);
+      CHECK(v.evaluate(during.records(), nothing_after.records()).held);
+    }
+    // 2. Written after the end: the late completion bc5683d accepts.
+    {
+      Journal after;
+      after.add("frame_forwarded", s.context);
+      CHECK(v.evaluate(s.during.records(), after.records()).held);
+    }
+    // 3. No ending anywhere: an unfinished write.
+    CHECK_FALSE(v.evaluate(s.during.records(), nothing_after.records()).held);
+    // 4. The same ending twice.
+    {
+      Journal after;
+      after.add("frame_forwarded", s.context);
+      after.add("frame_forwarded", s.context);
+      CHECK_FALSE(v.evaluate(s.during.records(), after.records()).held);
+    }
+    // 5 and 6. Two endings that disagree, in either order, and the order
+    // changes nothing about the judgement -- not even its wording.
+    for (const char *other : {"frame_abandoned", "frame_write_failed", "fault_injected"}) {
+      CAPTURE(other);
+      Journal written_first;
+      written_first.add("frame_forwarded", s.context);
+      written_first.add(other, s.context);
+      Journal written_last;
+      written_last.add(other, s.context);
+      written_last.add("frame_forwarded", s.context);
+      const auto first = v.evaluate(s.during.records(), written_first.records());
+      const auto last = v.evaluate(s.during.records(), written_last.records());
+      CHECK_FALSE(first.held);
+      CHECK_FALSE(last.held);
+      CHECK(first.observed == last.observed);
+    }
+    // 7. Written before the end and again after it.
+    {
+      auto during = s.during;
+      during.add("frame_forwarded", s.context);
+      Journal after;
+      after.add("frame_forwarded", s.context);
+      CHECK_FALSE(v.evaluate(during.records(), after.records()).held);
+    }
+    // 8. Frames of the runner's own teardown, decoded and ended after the
+    // end, say nothing about the scenario and change nothing.
+    {
+      auto during = s.during;
+      during.add("frame_forwarded", s.context);
+      Journal after;
+      const nlohmann::json logout{
+          {"connection", s.context["connection"]}, {"direction", "c2b"},
+          {"frame", {{"msg_type", "5"}, {"seq_num", 9}, {"poss_dup", false}}}};
+      after.add("frame_observed", logout);
+      after.add("frame_forwarded", logout);
+      after.add("frame_abandoned",
+                {{"connection", 7}, {"direction", "b2c"},
+                 {"frame", {{"msg_type", "0"}, {"seq_num", 1}, {"poss_dup", false}}}});
+      const auto with_teardown = v.evaluate(during.records(), after.records());
+      CHECK(with_teardown.held);
+      CHECK(with_teardown.observed == v.evaluate(during.records(), nothing_after.records()).observed);
+    }
+  }
+}
+
+TEST_CASE("a duplicated ending cannot stand in for a lost frame during the scenario",
+          "[checks][m0.9][f-1]") {
+  // The counts alone balance: one frame never ended, another ended twice.
+  for (const auto &v : kVariants) {
+    CAPTURE(v.name);
+    auto s = v.make();
+    auto during = s.during;
+    during.add("frame_forwarded", s.context);
+    // Some earlier frame of the scenario, written a second time.
+    during.add("frame_forwarded", during.records()[2].context);
+    // And one more frame that never ended.
+    during.add("frame_observed",
+               {{"connection", s.context["connection"]}, {"direction", "c2b"},
+                {"frame", {{"msg_type", "0"}, {"seq_num", 8}, {"poss_dup", false}}}});
+    CHECK_FALSE(v.evaluate(during.records(), {}).held);
+  }
 }
