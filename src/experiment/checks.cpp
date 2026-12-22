@@ -4,6 +4,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <string>
 
 namespace faulthex::experiment {
 namespace {
@@ -286,12 +287,80 @@ RecoveryEvidence evaluate_recovery(
 // Transport
 // ---------------------------------------------------------------------------
 
-Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records) {
+namespace {
+
+struct Endings {
+  std::size_t forwarded{};
+  std::size_t abandoned{};
+  std::size_t failed_writes{};
+  std::size_t injected{};
+};
+
+bool is_ending(const Evidence::Record &record) noexcept {
+  return is_type(record, "frame_forwarded") || is_type(record, "frame_abandoned")
+      || is_type(record, "frame_write_failed") || is_type(record, "fault_injected");
+}
+
+std::string frame_key(const Evidence::Record &record) {
+  return std::format("{}|{}|{}", number(record.context, "connection"),
+                     text(record.context, "direction"), frame_of(record).dump());
+}
+
+// The endings, among `after_end`, of frames decoded during the scenario that
+// had none by its end. The scenario can end while the relay is still writing
+// a frame that followed its last effect -- the GapFill after a resend -- and
+// that frame went somewhere. Each ending is matched to its frame by
+// connection, direction and frame metadata, and counts once.
+Endings late_endings(const std::vector<Evidence::Record> &records,
+                     const std::vector<Evidence::Record> &after_end) {
+  std::map<std::string, std::size_t> unresolved;
+  for (const auto &record : records) {
+    if (is_type(record, "frame_observed")) {
+      ++unresolved[frame_key(record)];
+    }
+  }
+  for (const auto &record : records) {
+    if (!is_ending(record)) {
+      continue;
+    }
+    const auto it = unresolved.find(frame_key(record));
+    if (it != unresolved.end() && it->second > 0) {
+      --it->second;
+    }
+  }
+  Endings late;
+  for (const auto &record : after_end) {
+    if (!is_ending(record)) {
+      continue;
+    }
+    const auto it = unresolved.find(frame_key(record));
+    if (it == unresolved.end() || it->second == 0) {
+      continue;
+    }
+    --it->second;
+    if (is_type(record, "frame_forwarded")) {
+      ++late.forwarded;
+    } else if (is_type(record, "frame_abandoned")) {
+      ++late.abandoned;
+    } else if (is_type(record, "frame_write_failed")) {
+      ++late.failed_writes;
+    } else {
+      ++late.injected;
+    }
+  }
+  return late;
+}
+
+} // namespace
+
+Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records,
+                                  const std::vector<Evidence::Record> &after_end) {
+  const Endings late = late_endings(records, after_end);
   const auto observed = count_type(records, "frame_observed");
-  const auto forwarded = count_type(records, "frame_forwarded");
-  const auto abandoned = count_type(records, "frame_abandoned");
-  const auto failed_writes = count_type(records, "frame_write_failed");
-  const auto injected = count_type(records, "fault_injected");
+  const auto forwarded = count_type(records, "frame_forwarded") + late.forwarded;
+  const auto abandoned = count_type(records, "frame_abandoned") + late.abandoned;
+  const auto failed_writes = count_type(records, "frame_write_failed") + late.failed_writes;
+  const auto injected = count_type(records, "fault_injected") + late.injected;
   const auto closes = count_type(records, "connection_close");
   const auto errors = count_type(records, "proxy_error");
   return {
@@ -303,12 +372,14 @@ Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records) 
       .evidence = ids_of_type(records, "connection_open")};
 }
 
-Finding evaluate_only_expected_disruption(const std::vector<Evidence::Record> &records) {
+Finding evaluate_only_expected_disruption(const std::vector<Evidence::Record> &records,
+                                          const std::vector<Evidence::Record> &after_end) {
+  const Endings late = late_endings(records, after_end);
   const auto observed = count_type(records, "frame_observed");
-  const auto forwarded = count_type(records, "frame_forwarded");
-  const auto abandoned = count_type(records, "frame_abandoned");
-  const auto failed_writes = count_type(records, "frame_write_failed");
-  const auto injected = count_type(records, "fault_injected");
+  const auto forwarded = count_type(records, "frame_forwarded") + late.forwarded;
+  const auto abandoned = count_type(records, "frame_abandoned") + late.abandoned;
+  const auto failed_writes = count_type(records, "frame_write_failed") + late.failed_writes;
+  const auto injected = count_type(records, "fault_injected") + late.injected;
   const auto errors = count_type(records, "proxy_error");
 
   // One close, and it is the one the experiment asked for. Any other reason

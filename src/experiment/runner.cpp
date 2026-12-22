@@ -18,6 +18,7 @@
 #include <chrono>
 #include <exception>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -374,11 +375,11 @@ void check_nothing_was_rejected(Checklist &checks, const Records &records) {
 /// was never torn down. Shared by the scenarios that expect a healthy
 /// transport, because "the ledgers disagree" means nothing if the wire was
 /// dropping messages.
-void check_transport_intact(Checklist &checks, const Records &records) {
+void check_transport_intact(Checklist &checks, const Records &records, const Records &after_end) {
   checks.evidence(
       "transport.intact",
       "every frame the relay decoded was written downstream, on a connection that stayed up",
-      evaluate_transport_intact(records));
+      evaluate_transport_intact(records, after_end));
 }
 
 void check_client_counted_once(
@@ -444,8 +445,8 @@ void check_broker_executed_once(
 }
 
 void build_baseline_checks(
-    Checklist &checks, const Records &records, const model::BrokerSnapshot &broker,
-    const model::ClientSnapshot &client) {
+    Checklist &checks, const Records &records, const Records &after_end,
+    const model::BrokerSnapshot &broker, const model::ClientSnapshot &client) {
   const auto orders = frames(records, "frame_forwarded", "c2b", "D");
   checks.evidence(
       "wire.order_delivered", "the order crossed the relay to the broker", orders.size() == 1,
@@ -464,14 +465,15 @@ void build_baseline_checks(
       client.received_trade_report_count == 1,
       std::format("trade reports delivered: {}", client.received_trade_report_count));
 
-  check_transport_intact(checks, records);
+  check_transport_intact(checks, records, after_end);
   check_broker_executed_once(checks, broker, records);
   check_client_counted_once(checks, client, records);
   check_ledgers_agree(checks, broker, client, records);
 }
 
 void build_recovery_checks(
-    Checklist &checks, const Records &records, const model::BrokerSnapshot &broker,
+    Checklist &checks, const Records &records, const Records &after_end,
+    const model::BrokerSnapshot &broker,
     const model::ClientSnapshot &client, const std::vector<fixtures::ResentMessage> &resent,
     const fixtures::EngineCounters &broker_counters) {
   auto chain = evaluate_recovery(records, kExecId, static_cast<std::uint64_t>(kLastQty));
@@ -523,7 +525,7 @@ void build_recovery_checks(
       "transport.only_expected_disruption",
       "the injected fault was the only thing that went wrong on the wire: every other decoded "
       "frame was written downstream",
-      evaluate_only_expected_disruption(records));
+      evaluate_only_expected_disruption(records, after_end));
 
   checks.evidence(
       "application.report_received",
@@ -537,7 +539,8 @@ void build_recovery_checks(
 }
 
 void build_duplicate_checks(
-    Checklist &checks, const Records &records, const model::BrokerSnapshot &broker,
+    Checklist &checks, const Records &records, const Records &after_end,
+    const model::BrokerSnapshot &broker,
     const model::ClientSnapshot &client, const fixtures::EngineCounters &broker_counters) {
   const auto reports = executions(records, "frame_observed", kExecId);
   checks.evidence(
@@ -583,7 +586,7 @@ void build_duplicate_checks(
           "requested={} sent={} resent={}", broker_counters.app_messages_requested,
           broker_counters.app_messages_out, broker_counters.app_messages_resent));
 
-  check_transport_intact(checks, records);
+  check_transport_intact(checks, records, after_end);
   check_broker_executed_once(checks, broker, records);
   check_client_counted_once(checks, client, records);
   check_ledgers_agree(checks, broker, client, records);
@@ -759,6 +762,9 @@ Outcome run(const Options &options) noexcept try {
 
   const auto records = topology.evidence().records();
   const Records during = before(records, end_of_scenario);
+  Records after_end;
+  std::ranges::copy_if(records, std::back_inserter(after_end),
+                       [&](const Evidence::Record &record) { return record.id > end_of_scenario; });
 
   Checklist checks;
   checks.evidence(
@@ -768,14 +774,15 @@ Outcome run(const Options &options) noexcept try {
   if (progress) {
     switch (options.scenario) {
     case Scenario::baseline:
-      build_baseline_checks(checks, during, broker_snapshot, client_snapshot);
+      build_baseline_checks(checks, during, after_end, broker_snapshot, client_snapshot);
       break;
     case Scenario::recovery:
       build_recovery_checks(
-          checks, during, broker_snapshot, client_snapshot, resent, broker_counters);
+          checks, during, after_end, broker_snapshot, client_snapshot, resent, broker_counters);
       break;
     case Scenario::duplicate:
-      build_duplicate_checks(checks, during, broker_snapshot, client_snapshot, broker_counters);
+      build_duplicate_checks(
+          checks, during, after_end, broker_snapshot, client_snapshot, broker_counters);
       break;
     }
   }

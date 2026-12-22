@@ -115,7 +115,10 @@ struct RecoveryEvidence {
 
 /// Every frame the relay decoded was written downstream, on a connection that
 /// stayed up. For the scenarios that expect nothing to go wrong.
-[[nodiscard]] Finding evaluate_transport_intact(const std::vector<Evidence::Record> &records);
+/// `after_end` as for evaluate_only_expected_disruption below.
+[[nodiscard]] Finding evaluate_transport_intact(
+    const std::vector<Evidence::Record> &records,
+    const std::vector<Evidence::Record> &after_end = {});
 
 /// The recovery scenario's version: one disruption, the injected one, and
 /// nothing else.
@@ -127,7 +130,12 @@ struct RecoveryEvidence {
 /// clean recovery. The accounting identity `observed == forwarded +
 /// suppressed` is the load-bearing part: it says no decoded frame went
 /// missing, whatever else happened.
+///
+/// `after_end` are the events recorded after the scenario ended. They are read
+/// for one thing only: the ending of a frame that was decoded before the end
+/// and written after it. Everything else in them is the runner's teardown.
 [[nodiscard]] Finding evaluate_only_expected_disruption(
-    const std::vector<Evidence::Record> &records);
+    const std::vector<Evidence::Record> &records,
+    const std::vector<Evidence::Record> &after_end = {});
 
 } // namespace faulthex::experiment

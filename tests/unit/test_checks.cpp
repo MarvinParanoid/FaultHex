@@ -509,6 +509,62 @@ TEST_CASE("a disruption the experiment did not ask for is not overlooked",
   }
 }
 
+TEST_CASE("a frame decoded before the end of the scenario and written after it is not lost",
+          "[checks][fh-r07][m0.9]") {
+  // Found on Windows by repeating the real recovery run: the client applies
+  // the replayed report, the runner ends the scenario, and the GapFill the
+  // broker sent right after the replay is decoded by then but not yet
+  // written. Cut at the end of the scenario, it looked lost: an ERROR in
+  // about four runs in a hundred.
+  const nlohmann::json gap_fill{{"msg_type", "4"}, {"seq_num", 4}, {"poss_dup", true}};
+  const nlohmann::json in_flight{{"connection", 2}, {"direction", "b2c"}, {"frame", gap_fill}};
+  auto during = healthy_recovery();
+  during.add("frame_observed", in_flight);
+
+  Journal written_after;
+  written_after.add("frame_forwarded", in_flight);
+  CHECK(evaluate_only_expected_disruption(during.records(), written_after.records()).held);
+
+  SECTION("with nothing after the end, it is still unaccounted for") {
+    CHECK_FALSE(evaluate_only_expected_disruption(during.records()).held);
+  }
+  SECTION("abandoned after the end, it is not written downstream") {
+    Journal abandoned_after;
+    abandoned_after.add("frame_abandoned", in_flight);
+    CHECK_FALSE(evaluate_only_expected_disruption(during.records(), abandoned_after.records()).held);
+  }
+  SECTION("another frame's ending does not account for it") {
+    Journal other_after;
+    other_after.add("frame_forwarded",
+                    {{"connection", 2}, {"direction", "b2c"},
+                     {"frame", {{"msg_type", "0"}, {"seq_num", 5}, {"poss_dup", false}}}});
+    CHECK_FALSE(evaluate_only_expected_disruption(during.records(), other_after.records()).held);
+  }
+  SECTION("a frame already accounted for during the scenario is not counted twice") {
+    Journal twice_after;
+    twice_after.add("frame_forwarded", in_flight);
+    twice_after.add("frame_forwarded",
+                    {{"connection", 2}, {"direction", "b2c"},
+                     {"frame", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}}}});
+    CHECK(evaluate_only_expected_disruption(during.records(), twice_after.records()).held);
+  }
+}
+
+TEST_CASE("an intact transport counts a frame written after the end of the scenario",
+          "[checks][m0.9]") {
+  const nlohmann::json heartbeat{{"msg_type", "0"}, {"seq_num", 4}, {"poss_dup", false}};
+  const nlohmann::json in_flight{{"connection", 1}, {"direction", "b2c"}, {"frame", heartbeat}};
+  Journal during;
+  during.open(1);
+  during.frame(1, "c2b", {{"msg_type", "D"}, {"seq_num", 2}, {"poss_dup", false}});
+  during.add("frame_observed", in_flight);
+  CHECK_FALSE(evaluate_transport_intact(during.records()).held);
+
+  Journal written_after;
+  written_after.add("frame_forwarded", in_flight);
+  CHECK(evaluate_transport_intact(during.records(), written_after.records()).held);
+}
+
 TEST_CASE("an intact transport is one with no disruption at all", "[checks][fh-r07]") {
   Journal clean;
   clean.open(1);
