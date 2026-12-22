@@ -1,6 +1,7 @@
 #include "faulthex/model/ledger.hpp"
 
 #include <format>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -14,11 +15,12 @@ std::unexpected<LedgerError> fail(LedgerErrorKind kind, std::string detail) {
 /// Addition that refuses to wrap. Quantities come off the wire, and an
 /// overflowed total would be a plausible-looking number with no basis.
 std::expected<Quantity, LedgerError> checked_add(Quantity a, Quantity b) {
-  Quantity sum = 0;
-  if (__builtin_add_overflow(a, b, &sum)) {
+  constexpr Quantity max = std::numeric_limits<Quantity>::max();
+  constexpr Quantity min = std::numeric_limits<Quantity>::min();
+  if ((b > 0 && a > max - b) || (b < 0 && a < min - b)) {
     return fail(LedgerErrorKind::quantity_out_of_bounds, std::format("{} + {} overflows", a, b));
   }
-  return sum;
+  return a + b;
 }
 
 /// Two reports describe the same execution only if every business field

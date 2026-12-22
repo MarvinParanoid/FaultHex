@@ -7,7 +7,12 @@
 #include <format>
 #include <stdexcept>
 #include <system_error>
+
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace faulthex::fixtures {
 namespace {
@@ -20,6 +25,14 @@ std::uint64_t next_sequence() {
 }
 
 } // namespace
+
+std::uint64_t current_process_id() noexcept {
+#ifdef _WIN32
+  return static_cast<std::uint64_t>(::_getpid());
+#else
+  return static_cast<std::uint64_t>(::getpid());
+#endif
+}
 
 std::filesystem::path RunDirectory::temporary_parent() {
   return std::filesystem::temp_directory_path() / "faulthex-tests";
@@ -47,7 +60,7 @@ void populate(
 
 RunDirectory::RunDirectory(
     const std::filesystem::path &parent, std::string run_name, OnDestroy on_destroy)
-    : root_(parent / std::format("{}-{}-{}", run_name, ::getpid(), next_sequence())),
+    : root_(parent / std::format("{}-{}-{}", run_name, current_process_id(), next_sequence())),
       on_destroy_(on_destroy) {
   std::error_code ec;
   std::filesystem::create_directories(parent, ec);

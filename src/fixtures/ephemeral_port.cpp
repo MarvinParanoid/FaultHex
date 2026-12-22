@@ -1,41 +1,30 @@
 #include "faulthex/fixtures/engine.hpp"
 
-#include <arpa/inet.h>
-#include <cerrno>
-#include <cstring>
+#include <asio/ip/tcp.hpp>
+
 #include <format>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <system_error>
 
 namespace faulthex::fixtures {
 
 std::expected<std::uint16_t, std::string> reserve_ephemeral_port() {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
-    return std::unexpected(std::format("socket: {}", std::strerror(errno)));
+  asio::io_context context;
+  asio::ip::tcp::acceptor probe(context);
+  std::error_code ec;
+  probe.open(asio::ip::tcp::v4(), ec);
+  if (ec) {
+    return std::unexpected(std::format("socket: {}", ec.message()));
   }
-
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
-  address.sin_port = 0; // ask the OS
-
+  probe.bind({asio::ip::address_v4::loopback(), 0}, ec);
   std::uint16_t port = 0;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) -- POSIX API
-  if (::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
-    sockaddr_in bound{};
-    socklen_t length = sizeof(bound);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) -- POSIX API
-    if (::getsockname(fd, reinterpret_cast<sockaddr *>(&bound), &length) == 0) {
-      port = ::ntohs(bound.sin_port);
-    }
+  if (!ec) {
+    port = probe.local_endpoint(ec).port();
   }
-  const int saved = errno;
-  ::close(fd);
+  const std::error_code failure = ec;
+  probe.close(ec);
 
   if (port == 0) {
-    return std::unexpected(std::format("could not reserve a loopback port: {}", std::strerror(saved)));
+    return std::unexpected(std::format("could not reserve a loopback port: {}", failure.message()));
   }
   // Deliberately not held open. Closing it is what makes the port available
   // to the acceptor, and that is also what makes this a race: the caller

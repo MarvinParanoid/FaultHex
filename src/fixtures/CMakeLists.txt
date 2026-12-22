@@ -17,3 +17,4 @@ target_link_libraries(faulthex_fixtures PUBLIC
   faulthex::model
   faulthex::quickfix
 )
+target_link_libraries(faulthex_fixtures PRIVATE faulthex::asio)

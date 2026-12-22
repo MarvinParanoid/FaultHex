@@ -13,6 +13,10 @@
 
 namespace faulthex::fixtures {
 
+/// The id of the running process, for names that must not collide between
+/// concurrent processes.
+[[nodiscard]] std::uint64_t current_process_id() noexcept;
+
 /// Owns a directory tree for one run:
 ///
 ///     <root>/quickfix/client/{store,log}
