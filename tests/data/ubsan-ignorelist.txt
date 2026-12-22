@@ -31,6 +31,7 @@
 #
 # Both are undefined behaviour in the dependency, not in FaultHex: no FaultHex
 # frame appears above them. FaultHex cannot avoid them -- they are on the path
-# every FIX session takes -- and the pin is not patched. Details and an
-# upstream plan: docs/upstream/QF-02-quickfix-type-confusion.md.
+# every FIX session takes -- and the patch stack in cmake/patches/quickfix
+# does not touch either file. Details and an upstream plan:
+# docs/upstream/QF-02-quickfix-type-confusion.md.
 src:*quickfix-src/*

@@ -54,9 +54,31 @@ set(HAVE_POSTGRESQL      OFF CACHE BOOL "" FORCE)
 set(HAVE_ODBC            OFF CACHE BOOL "" FORCE)
 set(HAVE_PYTHON3         OFF CACHE BOOL "" FORCE)
 
+# The pinned tree is patched as it is extracted: cmake/patches/quickfix/README.md.
+# The stack identifier is part of the command, so a different stack makes
+# FetchContent extract and patch a fresh tree instead of reusing the old one.
+include(FaultHexQuickfixPatches)
+find_package(Git REQUIRED)
+set(FAULTHEX_QUICKFIX_PATCH_DIR "${PROJECT_SOURCE_DIR}/cmake/patches/quickfix")
+faulthex_quickfix_check_patch_stack("${FAULTHEX_QUICKFIX_PATCH_DIR}" FAULTHEX_QUICKFIX_PATCHES)
+list(LENGTH FAULTHEX_QUICKFIX_PATCHES FAULTHEX_QUICKFIX_PATCH_COUNT)
+list(GET FAULTHEX_QUICKFIX_PATCHES 0 _fh_qf_first)
+list(GET FAULTHEX_QUICKFIX_PATCHES -1 _fh_qf_last)
+get_filename_component(_fh_qf_first "${_fh_qf_first}" NAME)
+get_filename_component(_fh_qf_last "${_fh_qf_last}" NAME)
+string(REGEX MATCH "^[0-9]+" _fh_qf_first "${_fh_qf_first}")
+string(REGEX MATCH "^[0-9]+" _fh_qf_last "${_fh_qf_last}")
+set(FAULTHEX_QUICKFIX_PATCH_RANGE "${_fh_qf_first}-${_fh_qf_last}")
+
 FetchContent_Declare(quickfix
   URL      "https://codeload.github.com/quickfix/quickfix/tar.gz/${FAULTHEX_QUICKFIX_COMMIT}"
   URL_HASH "SHA256=${FAULTHEX_QUICKFIX_SHA256}"
+  PATCH_COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=<SOURCE_DIR>"
+    "-DPATCH_DIR=${FAULTHEX_QUICKFIX_PATCH_DIR}"
+    "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+    "-DSTACK_ID=${FAULTHEX_QUICKFIX_PATCH_STACK_SHA256}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexQuickfixPatches.cmake"
 )
 
 # Asio ships no CMake build system at all, so it is only extracted; the
@@ -81,6 +103,11 @@ FetchContent_Declare(nlohmann_json
 # FetchContent_MakeAvailable() only calls add_subdirectory() when the populated
 # tree has a top-level CMakeLists.txt. Asio has none, so it is merely extracted.
 FetchContent_MakeAvailable(quickfix nlohmann_json asio)
+
+# Checked on every configure, not only when the tree is extracted: a
+# FETCHCONTENT_SOURCE_DIR_QUICKFIX override is never patched by FetchContent,
+# and an extracted tree can be edited afterwards.
+faulthex_quickfix_verify_patched_tree("${quickfix_SOURCE_DIR}")
 if(FAULTHEX_BUILD_TESTING)
   FetchContent_MakeAvailable(catch2)
   # Catch.cmake (catch_discover_tests) lives in Catch2's extras/, which is not
@@ -144,7 +171,7 @@ endif()
 set(FAULTHEX_FIX44_XML "${CMAKE_BINARY_DIR}/share/faulthex/FIX44.xml")
 configure_file("${FAULTHEX_FIX44_SOURCE}" "${FAULTHEX_FIX44_XML}" COPYONLY)
 
-message(STATUS "FaultHex deps: quickfix=${FAULTHEX_QUICKFIX_COMMIT}")
+message(STATUS "FaultHex deps: quickfix=${FAULTHEX_QUICKFIX_COMMIT} + ${FAULTHEX_QUICKFIX_PATCH_COUNT} patches (stack ${FAULTHEX_QUICKFIX_PATCH_STACK_SHA256})")
 message(STATUS "FaultHex deps: asio=${FAULTHEX_ASIO_COMMIT}")
 message(STATUS "FaultHex deps: json=${FAULTHEX_JSON_COMMIT}")
 message(STATUS "FaultHex deps: catch2=${FAULTHEX_CATCH2_COMMIT} (tests=${FAULTHEX_BUILD_TESTING})")

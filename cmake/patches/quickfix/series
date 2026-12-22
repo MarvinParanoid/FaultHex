@@ -1,0 +1,6 @@
+0001-acceptor-onstop-after-thread-join.patch
+0002-socket-accept-address.patch
+0003-create-acceptor-close-on-failure.patch
+0004-release-listeners-on-failed-initialize.patch
+0005-socket-server-close-drops-from-monitor.patch
+0006-createpair-loopback.patch

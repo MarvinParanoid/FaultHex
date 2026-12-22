@@ -1,0 +1,6 @@
+f4ad1897e23a6e77d58020e7f927cd5335a09d44a4482c28bc3ca2bd46945b6f  0001-acceptor-onstop-after-thread-join.patch
+44c42a605f18e5e0c5420b114abccd3cad3aa080ce7b8e0eed2882407b418476  0002-socket-accept-address.patch
+3bb969472515d449d9768c5033a9bac2190f5caee38d9db336fa50b11d328442  0003-create-acceptor-close-on-failure.patch
+64e62e26d7e9e775a6d6760bed4d2a927fbedc1ec32260b3f1c1a0ca31865d74  0004-release-listeners-on-failed-initialize.patch
+97f87d0b86a0abd1f2b8df3d599bad230079fc9bc6108bfef5299d312543a7df  0005-socket-server-close-drops-from-monitor.patch
+3ea89c5ba0e8c7c557d1c5f194ba7e3c496a3d6b16e4173f64f014e58aaacb15  0006-createpair-loopback.patch

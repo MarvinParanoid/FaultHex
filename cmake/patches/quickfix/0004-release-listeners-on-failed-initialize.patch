@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: preflight <preflight@localhost>
+Date: Mon, 21 Dec 2026 15:21:09 +0100
+Subject: [PATCH 4/6] QF-04: acceptors release every listener created before a
+ failed onInitialize, exceptions included; ThreadedSocketAcceptor closes a
+ listener whose accept loop ends outside stop and forgets closed listeners
+ after onStop
+
+---
+ src/C++/SocketAcceptor.cpp         | 13 +++-
+ src/C++/SocketAcceptor.h           |  1 +
+ src/C++/ThreadedSocketAcceptor.cpp | 95 ++++++++++++++++++------------
+ src/C++/ThreadedSocketAcceptor.h   |  3 +-
+ 4 files changed, 71 insertions(+), 41 deletions(-)
+
+diff --git a/src/C++/SocketAcceptor.cpp b/src/C++/SocketAcceptor.cpp
+index 5991368..68530eb 100644
+--- a/src/C++/SocketAcceptor.cpp
++++ b/src/C++/SocketAcceptor.cpp
+@@ -89,14 +89,23 @@ void SocketAcceptor::onInitialize(const SessionSettings &sessionSettings) EXCEPT
+       m_sessionToPort[sessionID] = socket_hostport(acceptSocket);
+     }
+   } catch (SocketException &e) {
+-    delete m_pServer;
+-    m_pServer = 0;
++    releaseServer();
+     throw RuntimeError(
+         "Unable to create, bind, or listen to port " + IntConvertor::convert((unsigned short)port) + " (" + e.what()
+         + ")");
++  } catch (...) {
++    releaseServer();
++    throw;
+   }
+ }
+ 
++void SocketAcceptor::releaseServer() {
++  delete m_pServer;
++  m_pServer = 0;
++  m_portToSessions.clear();
++  m_sessionToPort.clear();
++}
++
+ void SocketAcceptor::onStart() {
+   while (!isStopped() && m_pServer && m_pServer->block(*this)) {}
+ 
+diff --git a/src/C++/SocketAcceptor.h b/src/C++/SocketAcceptor.h
+index e2e4fd4..7054f99 100644
+--- a/src/C++/SocketAcceptor.h
++++ b/src/C++/SocketAcceptor.h
+@@ -54,6 +54,7 @@ private:
+ 
+   void onConfigure(const SessionSettings &) EXCEPT(ConfigError);
+   void onInitialize(const SessionSettings &) EXCEPT(RuntimeError);
++  void releaseServer();
+ 
+   void onStart();
+   bool onPoll();
+diff --git a/src/C++/ThreadedSocketAcceptor.cpp b/src/C++/ThreadedSocketAcceptor.cpp
+index c494007..b6e6b5f 100644
+--- a/src/C++/ThreadedSocketAcceptor.cpp
++++ b/src/C++/ThreadedSocketAcceptor.cpp
+@@ -65,47 +65,51 @@ void ThreadedSocketAcceptor::onInitialize(const SessionSettings &sessionSettings
+   short port = 0;
+   std::set<int> ports;
+ 
+-  for (const SessionID &sessionID : sessionSettings.getSessions()) {
+-    const Dictionary &settings = sessionSettings.get(sessionID);
+-    port = (short)settings.getInt(SOCKET_ACCEPT_PORT);
++  try {
++    for (const SessionID &sessionID : sessionSettings.getSessions()) {
++      const Dictionary &settings = sessionSettings.get(sessionID);
++      port = (short)settings.getInt(SOCKET_ACCEPT_PORT);
+ 
+-    m_portToSessions[port].insert(sessionID);
++      m_portToSessions[port].insert(sessionID);
+ 
+-    if (ports.find(port) != ports.end()) {
+-      continue;
+-    }
+-    ports.insert(port);
++      if (ports.find(port) != ports.end()) {
++        continue;
++      }
++      ports.insert(port);
+ 
+-    const bool reuseAddress = settings.has(SOCKET_REUSE_ADDRESS) ? settings.getBool(SOCKET_REUSE_ADDRESS) : true;
++      const bool reuseAddress = settings.has(SOCKET_REUSE_ADDRESS) ? settings.getBool(SOCKET_REUSE_ADDRESS) : true;
+ 
+-    const std::string acceptAddress = settings.has(SOCKET_ACCEPT_ADDRESS) ? settings.getString(SOCKET_ACCEPT_ADDRESS) : "";
++      const std::string acceptAddress = settings.has(SOCKET_ACCEPT_ADDRESS) ? settings.getString(SOCKET_ACCEPT_ADDRESS) : "";
+ 
+-    const bool noDelay = settings.has(SOCKET_NODELAY) ? settings.getBool(SOCKET_NODELAY) : false;
++      const bool noDelay = settings.has(SOCKET_NODELAY) ? settings.getBool(SOCKET_NODELAY) : false;
+ 
+-    const int sendBufSize = settings.has(SOCKET_SEND_BUFFER_SIZE) ? settings.getInt(SOCKET_SEND_BUFFER_SIZE) : 0;
++      const int sendBufSize = settings.has(SOCKET_SEND_BUFFER_SIZE) ? settings.getInt(SOCKET_SEND_BUFFER_SIZE) : 0;
+ 
+-    const int rcvBufSize = settings.has(SOCKET_RECEIVE_BUFFER_SIZE) ? settings.getInt(SOCKET_RECEIVE_BUFFER_SIZE) : 0;
++      const int rcvBufSize = settings.has(SOCKET_RECEIVE_BUFFER_SIZE) ? settings.getInt(SOCKET_RECEIVE_BUFFER_SIZE) : 0;
+ 
+-    socket_handle socket = socket_createAcceptor(port, reuseAddress, acceptAddress.c_str());
+-    if (socket == INVALID_SOCKET_HANDLE) {
+-      SocketException e;
+-      socket_close(socket);
+-      throw RuntimeError(
+-          "Unable to create, bind, or listen to port " + IntConvertor::convert((unsigned short)port) + " (" + e.what()
+-          + ")");
+-    }
+-    if (noDelay) {
+-      socket_setsockopt(socket, TCP_NODELAY);
+-    }
+-    if (sendBufSize) {
+-      socket_setsockopt(socket, SO_SNDBUF, sendBufSize);
+-    }
+-    if (rcvBufSize) {
+-      socket_setsockopt(socket, SO_RCVBUF, rcvBufSize);
+-    }
++      socket_handle socket = socket_createAcceptor(port, reuseAddress, acceptAddress.c_str());
++      if (socket == INVALID_SOCKET_HANDLE) {
++        SocketException e;
++        throw RuntimeError(
++            "Unable to create, bind, or listen to port " + IntConvertor::convert((unsigned short)port) + " (" + e.what()
++            + ")");
++      }
++      if (noDelay) {
++        socket_setsockopt(socket, TCP_NODELAY);
++      }
++      if (sendBufSize) {
++        socket_setsockopt(socket, SO_SNDBUF, sendBufSize);
++      }
++      if (rcvBufSize) {
++        socket_setsockopt(socket, SO_RCVBUF, rcvBufSize);
++      }
+ 
+-    m_socketToPort[socket] = port;
+-    m_sockets.insert(socket);
++      m_socketToPort[socket] = port;
++      m_sockets.insert(socket);
++    }
++  } catch (...) {
++    closeListeners();
++    throw;
+   }
+ }
+ 
+@@ -149,6 +153,18 @@ void ThreadedSocketAcceptor::onStop() {
+   for (i = threads.begin(); i != threads.end(); ++i) {
+     thread_join(i->second);
+   }
++
++  m_sockets.clear();
++  m_socketToPort.clear();
++}
++
++void ThreadedSocketAcceptor::closeListeners() {
++  for (const Sockets::value_type &socket : m_sockets) {
++    socket_close(socket);
++  }
++  m_sockets.clear();
++  m_socketToPort.clear();
++  m_portToSessions.clear();
+ }
+ 
+ void ThreadedSocketAcceptor::addThread(socket_handle s, thread_id t) {
+@@ -157,13 +173,15 @@ void ThreadedSocketAcceptor::addThread(socket_handle s, thread_id t) {
+   m_threads[s] = t;
+ }
+ 
+-void ThreadedSocketAcceptor::removeThread(socket_handle s) {
++bool ThreadedSocketAcceptor::removeThread(socket_handle s) {
+   Locker l(m_mutex);
+   SocketToThread::iterator i = m_threads.find(s);
+-  if (i != m_threads.end()) {
+-    thread_detach(i->second);
+-    m_threads.erase(i);
++  if (i == m_threads.end()) {
++    return false;
+   }
++  thread_detach(i->second);
++  m_threads.erase(i);
++  return true;
+ }
+ 
+ THREAD_PROC ThreadedSocketAcceptor::socketAcceptorThread(void *p) {
+@@ -219,8 +237,9 @@ THREAD_PROC ThreadedSocketAcceptor::socketAcceptorThread(void *p) {
+     }
+   }
+ 
+-  if (!pAcceptor->isStopped()) {
+-    pAcceptor->removeThread(s);
++  // Whoever removes the entry from m_threads owns closing the listener: onStop closes what it took from the map.
++  if (!pAcceptor->isStopped() && pAcceptor->removeThread(s)) {
++    socket_close(s);
+   }
+ 
+   return 0;
+diff --git a/src/C++/ThreadedSocketAcceptor.h b/src/C++/ThreadedSocketAcceptor.h
+index 9a243dd..1772689 100644
+--- a/src/C++/ThreadedSocketAcceptor.h
++++ b/src/C++/ThreadedSocketAcceptor.h
+@@ -79,7 +79,8 @@ private:
+   void onStop();
+ 
+   void addThread(socket_handle s, thread_id t);
+-  void removeThread(socket_handle s);
++  bool removeThread(socket_handle s);
++  void closeListeners();
+   static THREAD_PROC socketAcceptorThread(void *p);
+   static THREAD_PROC socketConnectionThread(void *p);
+ 

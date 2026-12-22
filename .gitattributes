@@ -1,0 +1,5 @@
+# The patch stack is verified byte for byte against SHA256SUMS. A checkout
+# that converts line endings would change every hash and fail the configure.
+# A blank context line in a unified diff is a single space, so trailing
+# whitespace there is content, not an error.
+cmake/patches/** -text -whitespace
