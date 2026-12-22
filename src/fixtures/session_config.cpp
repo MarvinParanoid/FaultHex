@@ -52,6 +52,17 @@ std::string common(
       log.string());
 }
 
+/// SocketAcceptAddress comes from QuickFIX patch 0002: without it the
+/// acceptor listens on every interface. On Windows SocketReuseAddress=N makes
+/// patch 0003 take the port with SO_EXCLUSIVEADDRUSE, so no other socket can
+/// bind it while the broker listens. Linux keeps QuickFIX's default: there
+/// SO_REUSEADDR does not let a second socket take a listening port.
+#ifdef _WIN32
+constexpr const char *kAcceptorReuse = "SocketReuseAddress=N\n";
+#else
+constexpr const char *kAcceptorReuse = "";
+#endif
+
 } // namespace
 
 std::string broker_settings(
@@ -63,13 +74,17 @@ std::string broker_settings(
   return std::format(
       "[DEFAULT]\n"
       "ConnectionType=acceptor\n"
+      "SocketAcceptAddress={}\n"
       "SocketAcceptPort={}\n"
+      "{}"
       "{}"
       "\n[SESSION]\n"
       "BeginString={}\n"
       "SenderCompID={}\n"
       "TargetCompID={}\n",
+      kLoopbackAddress,
       accept_port,
+      kAcceptorReuse,
       common(store, log, dictionary, tuning),
       kBeginString,
       kBrokerCompId,
@@ -90,12 +105,13 @@ std::string client_settings(
       "BeginString={}\n"
       "SenderCompID={}\n"
       "TargetCompID={}\n"
-      "SocketConnectHost=127.0.0.1\n"
+      "SocketConnectHost={}\n"
       "SocketConnectPort={}\n",
       common(store, log, dictionary, tuning),
       kBeginString,
       kClientCompId,
       kBrokerCompId,
+      kLoopbackAddress,
       connect_port);
 }
 

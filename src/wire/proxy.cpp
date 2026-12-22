@@ -742,7 +742,13 @@ std::uint16_t Proxy::start() {
 
   const tcp::endpoint listen_endpoint{asio::ip::make_address("127.0.0.1"), 0};
   impl.acceptor.open(listen_endpoint.protocol());
+#ifdef _WIN32
+  // SO_REUSEADDR on Windows lets another socket bind the same port and take
+  // over its connections; exclusive use is what Linux gives a listener anyway.
+  impl.acceptor.set_option(asio::detail::socket_option::boolean<SOL_SOCKET, SO_EXCLUSIVEADDRUSE>(true));
+#else
   impl.acceptor.set_option(tcp::acceptor::reuse_address(true));
+#endif
   impl.acceptor.bind(listen_endpoint);
   impl.acceptor.listen();
 

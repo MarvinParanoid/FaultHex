@@ -17,6 +17,10 @@ inline constexpr const char *kClientCompId = "CLIENT";
 inline constexpr const char *kBrokerCompId = "BROKER";
 inline constexpr const char *kBeginString = "FIX.4.4";
 
+/// Every M0 endpoint is local: the broker listens here and the client
+/// connects here.
+inline constexpr const char *kLoopbackAddress = "127.0.0.1";
+
 struct SessionTuning {
   int heartbeat_seconds = 5;
   int reconnect_interval_seconds = 1;
