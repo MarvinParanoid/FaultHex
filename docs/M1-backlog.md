@@ -239,7 +239,8 @@ carries the stack id, and a test pins it to the value `--version` reports.
 The relay's events about a frame carry its connection, direction and decoded
 metadata, and nothing else that names that one frame. `frame_observed` has a
 `wire` span, which is unique, but no ending event refers to it. The transport
-checks therefore know a frame by connection, direction and metadata, which
+checks, and the recovery check's search for the replay's ending, therefore
+know a frame by connection, direction and metadata, which
 FIX does not make unique: a PossDup resend repeats a sequence number, and
 SendingTime is to the millisecond. Since M0.9 the checks verify uniqueness and
 treat a shared identity as evidence that cannot be attributed, an ERROR. That
