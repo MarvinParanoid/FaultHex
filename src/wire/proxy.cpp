@@ -457,13 +457,20 @@ private:
       return;
     }
 
-    if (closed_) {
-      return; // late success on a pair that has ended
-    }
-
     // The local write completed. This says nothing about whether the peer
     // application received or processed the message.
     telemetry_.frames_forwarded.fetch_add(1, std::memory_order_acq_rel);
+
+    if (closed_) {
+      // A success can still arrive after the pair has closed: on Windows a
+      // completion queued before the close may be delivered after it. The
+      // bytes did leave, and the frame needs its one ending like any other.
+      const FrameMeta meta = done->meta;
+      quietly([&] { observer_.on_frame_forwarded(id_, direction, meta, written); });
+      publish_stats();
+      return;
+    }
+
     if (!notify([&] { observer_.on_frame_forwarded(id_, direction, done->meta, written); })) {
       return;
     }
@@ -606,6 +613,12 @@ private:
     std::error_code ignored;
     for (Side *side : {&down_, &up_}) {
       if (side->socket.is_open()) {
+        // Closing is not enough to end an in-flight write on Windows: a send
+        // the peer's window has stalled stays pending in the kernel for tens
+        // of seconds after closesocket, and its frame has no ending until
+        // then. cancel() completes it with operation_aborted at once; on
+        // Linux close() already does.
+        side->socket.cancel(ignored);
         side->socket.shutdown(tcp::socket::shutdown_both, ignored);
         side->socket.close(ignored);
       }
