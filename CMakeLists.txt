@@ -126,6 +126,22 @@ include(FaultHexDependencies)
 
 add_subdirectory(src)
 
+# QuickFIX and Catch2 come in through add_subdirectory() and bring install
+# rules of their own (headers, static libraries). The FaultHex package is the
+# faulthex component alone: cmake --install <build> --component faulthex.
+include(GNUInstallDirs)
+install(TARGETS faulthex RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT faulthex)
+install(FILES "${FAULTHEX_FIX44_XML}" DESTINATION "${CMAKE_INSTALL_DATADIR}/faulthex" COMPONENT faulthex)
+install(FILES LICENSE NOTICE README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT faulthex)
+install(FILES "${quickfix_SOURCE_DIR}/LICENSE"
+  DESTINATION "${CMAKE_INSTALL_DOCDIR}/licenses" RENAME quickfix-LICENSE COMPONENT faulthex)
+install(FILES "${asio_SOURCE_DIR}/LICENSE_1_0.txt"
+  DESTINATION "${CMAKE_INSTALL_DOCDIR}/licenses" RENAME asio-LICENSE_1_0.txt COMPONENT faulthex)
+install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT"
+  DESTINATION "${CMAKE_INSTALL_DOCDIR}/licenses" RENAME nlohmann_json-LICENSE.MIT COMPONENT faulthex)
+install(DIRECTORY cmake/patches/quickfix/
+  DESTINATION "${CMAKE_INSTALL_DOCDIR}/quickfix-patches" COMPONENT faulthex)
+
 if(FAULTHEX_BUILD_TESTING)
   enable_testing()
   add_subdirectory(tests)

@@ -17,6 +17,8 @@ QuickFIX/C++ -- https://github.com/quickfix/quickfix
   Pinned commit 2ce8a60667d95a55cdc57a210f165e19cb757126 (tag v1.16.0)
   QuickFIX Software License, Version 1.0 (BSD-style).
   Clause 3 requires the acknowledgment reproduced at the top of this file.
+  FaultHex builds it with the patches in cmake/patches/quickfix applied;
+  binary packages carry them in quickfix-patches/ beside this file.
   Includes the FIX 4.4 data dictionary (spec/FIX44.xml), distributed under
   the same license terms (see spec/COPYRIGHT.xml in the upstream tree).
 
