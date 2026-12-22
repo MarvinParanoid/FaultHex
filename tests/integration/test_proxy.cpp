@@ -555,15 +555,31 @@ TEST_CASE("teardown is bounded even when the peer stops reading", "[proxy][integ
   auto [client, broker] = fx.link();
   client->socket().set_option(asio::socket_base::receive_buffer_size(4096));
 
+  // The batch stays below the pause mark, so the relay keeps reading and the
+  // whole of it is written before EOF is sent. On Windows, shutting down the
+  // send side while another thread is inside a blocking send can abort the
+  // connection with a reset, which the relay rightly reports as io_error.
   std::string batch;
-  for (std::uint64_t i = 1; i <= 40000; ++i) {
+  for (std::uint64_t i = 1; i <= 10000; ++i) {
     batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
                          "58=" + std::string(400, 'x')});
   }
-  std::thread feeder([&] {
-    std::error_code ignored;
-    asio::write(broker->socket(), asio::buffer(batch), ignored);
-  });
+  REQUIRE(batch.size() < config.pause_read_above_bytes);
+
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  std::size_t fed = 0;
+  std::error_code feed_ec;
+  broker->socket().non_blocking(true, feed_ec);
+  while (fed < batch.size() && !feed_ec && std::chrono::steady_clock::now() < deadline) {
+    fed += broker->socket().write_some(
+        asio::buffer(batch.data() + fed, std::min<std::size_t>(64 * 1024, batch.size() - fed)), feed_ec);
+    if (feed_ec == asio::error::would_block) {
+      feed_ec.clear();
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+  broker->socket().non_blocking(false, feed_ec);
+  REQUIRE(fed == batch.size());
 
   // Wait until a substantial queue has actually formed toward the stalled client.
   REQUIRE(fx.observer.wait_for([&] {
@@ -575,9 +591,12 @@ TEST_CASE("teardown is bounded even when the peer stops reading", "[proxy][integ
 
   REQUIRE(fx.observer.wait_closed(1, 5s));
   const auto elapsed = std::chrono::steady_clock::now() - before;
+  INFO("closed after " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
   CHECK(elapsed < 5s);
 
   fx.observer.with_lock([&] {
+    INFO("close: " << faulthex::wire::to_string(fx.observer.closed[0].reason) << ": "
+                   << fx.observer.closed[0].detail);
     // The original cause is preserved; the truncation is how teardown finished.
     CHECK(fx.observer.closed[0].reason == CloseReason::peer_eof);
     CHECK(fx.observer.closed[0].detail.find("flush truncated") != std::string::npos);
@@ -593,7 +612,6 @@ TEST_CASE("teardown is bounded even when the peer stops reading", "[proxy][integ
   CHECK(fx.proxy.counters().frames_forwarded < fx.proxy.counters().frames_observed);
 
   client->close();
-  feeder.join();
 }
 
 TEST_CASE("stop() during a stalled flush returns promptly", "[proxy][integration][lifecycle]") {
