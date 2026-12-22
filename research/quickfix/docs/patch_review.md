@@ -8,7 +8,7 @@
 Комплект Windows-этапа (до ревизий v2) в этот комплект не входит.
 
 Связь с проверками: в столбце «Проверка» указаны сценарии `tests/plan.txt`. Результаты Windows-прогонов приведены
-в итоговом отчёте; Linux-прогоны не выполнялись.
+в итоговом отчёте, Linux-прогонов - в `linux_verification.md` (выводы по каждому патчу: раздел 10 там же).
 
 ## Сводка
 
@@ -62,7 +62,7 @@
 | Совместимость API | Расширена сигнатура `socket_createAcceptor(port, reuse, address = 0)` и `SocketServer::add(..., address = "")`: аргументы по умолчанию, исходный код вызывающих компилируется без изменений. ABI свободных функций и методов меняется (другая сигнатура): разделяемую `libquickfix` нельзя подменить без пересборки потребителей. FaultHex линкует статически. Новый protected static `Acceptor::validateAcceptAddresses` |
 | Побочные эффекты | Конфигурация с `SocketAcceptAddress`, которая раньше молча игнорировалась (например, перенесённая из QuickFIX/J), теперь либо работает, либо даёт `ConfigError` |
 | Различия Windows и POSIX | `inet_pton` на Windows требует `ws2tcpip.h` (добавлен под `_MSC_VER`) и `_WIN32_WINNT >= 0x0600`. Для MinGW include не добавлен (не проверялось) |
-| Остатки | Только IPv4. Путь «неверный адрес в `socket_createAcceptor`» не выставляет код ошибки (до него не доходит, см. QF-06). Компиляция SSL-файлов не проверялась ни на Windows (нет OpenSSL), ни на Linux (не выполнялось); пакет даёт `gcc-ssl-compile` |
+| Остатки | Только IPv4. Путь «неверный адрес в `socket_createAcceptor`» не выставляет код ошибки (до него не доходит, см. QF-06). Компиляция SSL-файлов на Windows не проверялась (нет OpenSSL); на Linux `gcc-ssl-compile` собирается (12 предупреждений deprecated OpenSSL 3 API, все в upstream-коде, не в патче) |
 | Зависимости | Нет |
 | Удаление после upstream | Upstream-аналога нет. Удалить можно, если upstream примет эквивалентную настройку (имя может отличаться: тогда меняется и конфигурация FaultHex) или если FaultHex обеспечит loopback иначе (сетевой namespace, собственный transport). До тех пор это постоянный локальный патч |
 | Условия | Компиляция SSL-acceptor-ов (Linux, `--with-ssl`); Linux-прогон `config_validation`, `r6_loopback` |
@@ -72,8 +72,8 @@
 | Аспект | Вывод |
 |---|---|
 | Ownership на всех путях ошибки | Разбор адреса теперь выполняется до `::socket`, поэтому на этом пути сокета ещё нет. Ошибка `socket()` - сокета нет. Ошибка `bind`, ошибка `listen` - сокет закрывается внутри функции. Успех - владение у вызывающего. `setsockopt` ошибок не возвращает (как в upstream) |
-| Сохранение кода ошибки | `socket_close_keep_error` сохраняет и восстанавливает `WSAGetLastError()`/`errno` вокруг close. Проверки `r7.rejection_reports_socket_error`, `pi.failure_reports_socket_error` |
-| Windows и POSIX | Windows: `closesocket` при успехе может обнулить код последней ошибки (наблюдалось, QF-06). POSIX: успешный `close` не меняет `errno`, но сохранение безвредно. `SO_EXCLUSIVEADDRUSE` только `#ifdef _WIN32` |
+| Сохранение кода ошибки | `socket_close_keep_error` сохраняет и восстанавливает `WSAGetLastError()`/`errno` вокруг close. Проверки `r7.rejection_reports_address_in_use`, `pi.failure_reports_address_in_use` требуют точный код (`EADDRINUSE`/`WSAEADDRINUSE`) |
+| Windows и POSIX | Windows: `closesocket` при успехе может обнулить код последней ошибки (наблюдалось, QF-06). POSIX: успешный `close` не меняет `errno`, но `socket_close` вызывает `shutdown()` до `close()`, и на неподключённом сокете `shutdown` ставит `ENOTCONN`. Без `socket_close_keep_error` код `EADDRINUSE` на Linux подменяется (подтверждено `scripts/qf06_mutation.sh`), поэтому сохранение нужно на обеих платформах. `SO_EXCLUSIVEADDRUSE` только `#ifdef _WIN32` |
 | Reuse semantics | `SocketReuseAddress=Y` (по умолчанию): без изменений на обеих платформах. `N` на POSIX: без изменений. `N` на Windows: **новое** - `SO_EXCLUSIVEADDRUSE`. Это изменение семантики reuse, а не только утечки. Документировано Microsoft как защита от захвата порта. На этом хосте эффект не наблюдаем: pristine уже отклоняет `SO_REUSEADDR`-захват (WSAEACCES). Rebind после stop с `N` и TIME_WAIT прошёл (`r5.rebind_with_reuse_n`, INFO) |
 | Lifetime | Нет новых владельцев |
 | Exception safety | Функция не бросает |
@@ -137,3 +137,16 @@
 - Ни один патч не трогает QF-01b/c/d (TSan, `Mutex`, `SessionState`) и QF-02a/b (vptr).
 - Порядок применения фиксирован `patches/series`, каждый следующий патч текстово опирается на предыдущий.
 - Вариант C проверен как побайтно равный дереву, в котором велась разработка, и дереву `git checkout` pinned-коммита с применённой серией (`tree.C.sha256`).
+
+## Linux verification (2026-12-22)
+
+Условия из этого ревью, которые требовали Linux, выполнены (`linux_verification.md`):
+
+- 0002: `config_validation` 12/12 и `r6_loopback` в C; SSL-acceptor-ы компилируются (`gcc-ssl-compile`).
+- 0003: QF-06 на Linux существует (подмена на `ENOTCONN`); усиленный тест его находит.
+- 0004: `partial_init*` и `repro_qf07` в C проходят; TSan не показал новых гонок в `ThreadedSocketAcceptor`
+  (только `Mutex::lock`, QF-01b, как в A и B).
+- 0001: в A на Linux QF-01a виден как SIGSEGV в Release; в B и C не воспроизведён.
+- 0006: на Linux NOT APPLICABLE.
+- ABI: 0002 удаляет `socket_createAcceptor(int,bool)` и `SocketServer::add(int,bool,bool,int,int)` в пользу новых
+  сигнатур; 0004 добавляет закрытые методы. Поля и раскладка классов не меняются.

@@ -115,9 +115,11 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -DMODE=verify -DPATCH_DIR=... -DSOURC
 
 ## 7. Порядок внедрения (после отдельного решения)
 
-1. Linux-прогон пакета: вердикт по матрице, по QF-02 и по TSan.
+1. Linux-прогон пакета: вердикт по матрице, по QF-02 и по TSan. Выполнен: `linux_verification.md` (CONDITIONAL GO;
+   условия в разделе 11.1 там же).
 2. Перенос патчей и скрипта в ветку FaultHex. Ветку `main` и опубликованный тег не менять.
 3. CI: существующие presets плюс информационные jobs из раздела 5.
 4. Изменения конфигурации FaultHex: `SocketAcceptAddress=127.0.0.1` в `session_config.cpp`. Для Windows-версии
    ещё и `SocketReuseAddress=N`.
+   Регрессионный тест QF-06 переносится в усиленном виде (точный код `EADDRINUSE`/`WSAEADDRINUSE`).
 5. Обновление ADR и `--version`.

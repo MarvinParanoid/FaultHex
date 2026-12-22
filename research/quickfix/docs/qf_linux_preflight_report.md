@@ -2,9 +2,11 @@
 
 Дата: 2026-12-21. Объект: QuickFIX/C++ `2ce8a60667d95a55cdc57a210f165e19cb757126` (v1.16.0), patch stack 0001-0006.
 
-Главное ограничение этапа: **Linux-машины не было**. WSL без дистрибутивов, Docker отсутствует. Все Linux-проверки
-имеют статус NOT EXECUTED. Вместо них подготовлен переносимый комплект (этот каталог) и задание
-`linux_agent_prompt.md`. Windows-матрица прогнана заново на деревьях, подготовленных скриптами комплекта.
+Этап шёл в две части. Первая (Windows) выполнялась без Linux-машины: подготовлен переносимый комплект (этот каталог)
+и задание `linux_agent_prompt.md`, Windows-матрица прогнана на деревьях, подготовленных скриптами комплекта. Вторая
+часть, Linux verification (2026-12-21/22), выполнила задание на Linux; её результаты: `linux_verification.md`.
+Разделы ниже, где сказано NOT EXECUTED, описывают состояние до неё; актуальные Linux-результаты и вердикты - в
+разделе «Linux verification» и в итоговых вердиктах в конце.
 
 ## 1. Реестр дефектов
 
@@ -12,17 +14,17 @@
 
 | ID | Компонент | Суть | Платформы | Патч | Upstream | Статус |
 |---|---|---|---|---|---|---|
-| QF-01a | `SocketAcceptor` | `onStop()` до `thread_join`: гонка и use-after-free `m_pServer` | все | 0001 | PR #740 (open) | FIXED BY PATCH (Windows ASan); Linux NOT EXECUTED |
+| QF-01a | `SocketAcceptor` | `onStop()` до `thread_join`: гонка и use-after-free `m_pServer` | все | 0001 | PR #740 (open) | FIXED BY PATCH (Windows ASan; Linux: краш A в Release, B/C чисто) |
 | QF-01b | `Mutex.h` | `lock()` читает состояние до захвата | POSIX (TSan) | нет | нет | OPEN |
 | QF-01c | `SessionState` | гонка на `UtcTimeStamp` | все (TSan) | нет | нет | OPEN |
 | QF-01d | `SessionState` | bool-флаги без синхронизации | все (TSan) | нет | нет | OPEN |
 | QF-02a | `FieldMap::getField<T>` | `reinterpret_cast` к типу поля, UBSan vptr | все (виден только UBSan) | нет | нет | OPEN |
 | QF-02b | `fix44/Message.h` | `getHeader()` приводит `FIX::Header` к `FIX44::Header` | все (виден только UBSan) | нет | нет | OPEN |
-| QF-03 | acceptor-ы, WIN32 `socket_createpair` | bind только на `INADDR_ANY` | все; createpair только Windows | 0002, 0006 | нет | FIXED BY PATCH (Windows) |
-| QF-04 | `socket_createAcceptor`, acceptor-ы | сокеты остаются после частичной инициализации | все | 0003, 0004 | #799 (open, частично) | FIXED BY PATCH (Windows) |
-| QF-05 | `SocketServer::close` | двойной close listener-а | все | 0005 | нет | FIXED BY PATCH (Windows) |
-| QF-06 | `socket_createAcceptor` | потеря кода ошибки | все | 0003 | нет | FIXED BY PATCH (по коду; тест показывает только отсутствие регрессии) |
-| QF-07 | `ThreadedSocketAcceptor` | утечка listener-а при раннем `stop()` (прежний Windows-QF-02) | все | 0001 (+0004) | PR #740 | FIXED BY PATCH (Windows) |
+| QF-03 | acceptor-ы, WIN32 `socket_createpair` | bind только на `INADDR_ANY` | все; createpair только Windows | 0002, 0006 | нет | FIXED BY PATCH (Windows, Linux) |
+| QF-04 | `socket_createAcceptor`, acceptor-ы | сокеты остаются после частичной инициализации | все | 0003, 0004 | #799 (open, частично) | FIXED BY PATCH (Windows, Linux) |
+| QF-05 | `SocketServer::close` | двойной close listener-а | все | 0005 | нет | FIXED BY PATCH (Windows, Linux) |
+| QF-06 | `socket_createAcceptor` | потеря кода ошибки | все | 0003 | нет | FIXED BY PATCH (Linux: усиленный тест находит мутацию; Windows: усиленный тест не запускался) |
+| QF-07 | `ThreadedSocketAcceptor` | утечка listener-а при раннем `stop()` (прежний Windows-QF-02) | все | 0001 (+0004) | PR #740 | FIXED BY PATCH (Windows, Linux) |
 | QF-08 | `SessionSettings` | `SocketReuseAddress` по умолчанию `Y` | все | нет (конфигурация) | нет | MITIGATED BY CONFIG |
 | QF-09 | `Session` | `AllowedRemoteAddresses` проверяется после Logon | все | нет | нет | SUSPECTED |
 | QF-10 | `ThreadedSocketConnection::disconnect` | гонка | все | нет | #798 (open) | KNOWN UPSTREAM |
@@ -62,7 +64,7 @@
 
 ## 4. Linux matrix
 
-**NOT EXECUTED.** Linux-среды не было.
+На момент Windows-части: **NOT EXECUTED**, Linux-среды не было. Выполнено позже: `linux_verification.md`, раздел 3.
 
 Подготовлено: `scripts/build_matrix.sh` и `scripts/run_matrix.sh`. Варианты A/B/C × `gcc-release`, `clang-release`,
 `clang-asan-ubsan`, `clang-ubsan-collect`, `clang-tsan`, плюс `gcc-ssl-compile`.
@@ -104,18 +106,18 @@ Windows, MSVC `/fsanitize=address` на всех целях, включая Quic
   отсутствия гонки: TSan не выполнялся.
 - Других отчётов ASan нет ни в одном варианте. Отчётов об утечках нет: LSan на Windows недоступен.
 
-Linux ASan и LSan: NOT EXECUTED.
+Linux ASan и LSan: на момент Windows-части NOT EXECUTED; выполнено позже, `linux_verification.md`, раздел 5.1.
 
 ## 7. UBSan / vptr
 
 - Windows: NOT APPLICABLE. У MSVC нет UBSan, `clang-cl` не поддерживает vptr.
-- Linux: NOT EXECUTED.
+- Linux: выполнено позже, `linux_verification.md`, раздел 5.2: QF-02a/b сохраняются в A, B и C.
 - QF-02 остаётся OPEN, см. раздел 2.
 
 ## 8. TSan
 
 - Windows: NOT APPLICABLE, TSan для MSVC не существует.
-- Linux: NOT EXECUTED.
+- Linux: выполнено позже, `linux_verification.md`, раздел 5.3.
 - Конфигурация `clang-tsan` подготовлена: suppression-файлов нет, `halt_on_error=0`, чтобы собрать все отчёты.
 - QF-01b, QF-01c, QF-01d остаются OPEN. Подтверждено ли, что 0001 убирает отчёты QF-01a, а 0004 не добавляет новых
   гонок, - неизвестно.
@@ -146,7 +148,7 @@ Windows, `resource_stability 20`:
 
 ## 10. Совместимость с FaultHex
 
-**NOT EXECUTED.** FaultHex собирается только на Linux: на других платформах CMake останавливается с FATAL.
+На момент Windows-части **NOT EXECUTED**; выполнено позже, `linux_verification.md`, раздел 8. FaultHex собирается только на Linux: на других платформах CMake останавливается с FATAL.
 
 Подготовлено: `scripts/faulthex_compat.sh`. Скрипт работает в отдельном worktree и подставляет дерево через
 `FETCHCONTENT_SOURCE_DIR_QUICKFIX`. Прогоны:
@@ -211,7 +213,22 @@ Presets: `gcc`, `clang`, `clang-asan-ubsan`. Дополнительно:
 
 Linux: `README.md`, раздел 5, и `linux_agent_prompt.md`. Windows: `README.md`, раздел 6.
 
-## Вердикты
+## Linux verification
+
+Полностью: `linux_verification.md`. Кратко:
+
+- Вариант C: во всех пяти конфигурациях (gcc и clang Release, ASan+UBSan, UBSan collect, TSan) ни одной проверки
+  FAIL, ни одного CRASH или TIMEOUT; новых мест санитайзеров относительно A нет.
+- A на Linux: QF-01a - SIGSEGV в Release; QF-07, QF-03, QF-04 (LSan), QF-05 воспроизводятся; B закрывает QF-01a и
+  QF-07.
+- QF-02a/b сохраняются в A, B и C (46 мест vptr внутри QuickFIX); vptr ignorelist FaultHex остаётся нужен.
+- QF-01b/c/d сохраняются в A, B и C в том же объёме; патчи их не вносят и не устраняют. TSan FaultHex по QF-01a:
+  42 -> 0.
+- QF-06: на Linux код подменяется через `shutdown()`; тест усилен и находит мутацию.
+- FaultHex с C: 144/144 на релизе и 171/171 на `main` (M0.8).
+- Найдены и исправлены два дефекта комплекта (vptr при линковке на Clang 23, преждевременный выход `run_matrix.sh`).
+
+## Вердикты (Windows-часть, исходные)
 
 ```
 PATCH STACK:          ACCEPTED WITH CONDITIONS
@@ -227,3 +244,16 @@ EXTERNAL PILOT:       NO-GO
 - WINDOWS VERIFICATION: вариант C: 35/35 в Release и под ASan. A и B воспроизводят дефекты, которые закрывает стек. Отчётов ASan в C нет. UBSan, vptr и TSan на Windows недоступны: они не входят в этот вердикт.
 - FAULTHEX INTEGRATION: FaultHex - Linux-only. Без Linux-прогона нет ни одного результата совместимости.
 - EXTERNAL PILOT: открыты QF-02a/b, QF-01b/c/d, QF-09; нет Linux-данных.
+
+## Итоговые вердикты после Linux verification
+
+```
+PATCH STACK:               ACCEPTED WITH CONDITIONS
+LINUX VERIFICATION:        PASSED
+WINDOWS/LINUX PARITY:      CONFIRMED (12 расхождений, все объяснены)
+FAULTHEX M0.9 INTEGRATION: CONDITIONAL GO
+EXTERNAL PILOT:            NO-GO
+```
+
+Условия и разделение открытых проблем: `linux_verification.md`, раздел 11. Windows-портирование FaultHex можно
+начинать с текущим стеком; отдельный этап исправлений QuickFIX нужен до внешнего пилота (QF-02, QF-01b/c/d, QF-11).

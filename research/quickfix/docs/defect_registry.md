@@ -1,6 +1,6 @@
 # Единый реестр дефектов QuickFIX v1.16.0 для FaultHex
 
-Версия реестра: 2026-12-21, этап QF-Preflight Linux. Объект: QuickFIX/C++ commit `2ce8a60667d95a55cdc57a210f165e19cb757126`
+Версия реестра: 2026-12-22, после Linux verification (`linux_verification.md`). Объект: QuickFIX/C++ commit `2ce8a60667d95a55cdc57a210f165e19cb757126`
 (tag v1.16.0), pinned в FaultHex `v0.1.0-alpha.1` (`cmake/FaultHexDependencies.cmake`).
 
 Правила ведения:
@@ -40,9 +40,9 @@ Windows-этапе, а не новое знание о дефектах.
 | Первопричина | QF-02a: `FieldMap::getField<T>()` возвращает `*reinterpret_cast<const T *>(&getFieldRef(T::tag))` (`FieldMap.h:145`). `FieldBase` читается как `UInt64Field` и т.п. QF-02b: сгенерированный `Header& getHeader() { return (Header&)m_header; }` приводит `FIX::Header` к `FIX44::Header`, объект которого не создавался | Чтение кода pinned-дерева |
 | Проверен ли на Windows? | **Нет и невозможно.** `clang-cl -fsanitize=vptr` → `unsupported option '-fsanitize=vptr' for target 'x86_64-pc-windows-msvc'`. У MSVC нет UBSan | W-Preflight, QF-Preflight |
 | Что значит чистый MSVC ASan? | Ничего для QF-02. ASan не проверяет динамический тип, а UB здесь не порождает некорректный доступ к памяти: раскладки совпадают | Свойство инструмента |
-| Статус | **OPEN, не исправлен.** На Linux не перепроверялся (этот этап, Linux недоступен) | `qf_linux_preflight_report.md`, разделы 2 и 7 |
+| Статус | **OPEN, не исправлен.** Linux: подтверждён в A, B и C без изменений | `linux_verification.md`, раздел 5.2 |
 | Что проверит Linux-пакет | `clang-asan-ubsan` (gate) и `clang-ubsan-collect` (сбор всех отчётов) без ignorelist; сценарий `vptr_probe` и все сценарии с сессией. В FaultHex: прогон `clang-asan-ubsan-noignore` | `README.md`, раздел 5 |
-| Ожидание (не факт) | Отчёты QF-02a/QF-02b в вариантах A, B и C. Vptr ignorelist FaultHex остаётся нужен | Вывод из того, что патчи не трогают эти места; подтверждается Linux-прогоном |
+| Результат Linux | Gate: `Session.cpp:664` и `fix44/Message.h:70` в A, B и C. Collect: 46 мест (15 downcast, 31 member call), все внутри QuickFIX, набор одинаков в A/B/C и совпадает с FaultHex без ignorelist. FaultHex без ignorelist: 22 падающих теста на обеих ревизиях. Vptr ignorelist остаётся нужен | `linux_verification.md`, разделы 5.2 и 8 |
 
 ## 2. Таблица соответствия ID
 
@@ -79,7 +79,8 @@ Windows-этапе, а не новое знание о дефектах.
 | SUSPECTED | только по чтению кода |
 | KNOWN UPSTREAM | есть upstream-запись, у нас не воспроизводилось |
 
-Платформа «Linux» во всех строках этого этапа означает: **не проверялось** (NOT EXECUTED), если не сказано иное.
+Linux-данные в строках ниже получены Linux verification 2026-12-21/22 (`linux_verification.md`). Счётчики TSan
+харнеса и FaultHex приведены там же.
 
 ### QF-01a: гонка и use-after-free `m_pServer` в `SocketAcceptor`
 
@@ -92,7 +93,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | ASan heap-use-after-free; TSan data race `SocketAcceptor.cpp:114-117`; краш |
 | Associated patch | 0001 (PR #740 без изменений) |
 | Upstream | PR #740, открыт с 2026-06-08, не влит; issue #536 смежный |
-| Status | FIXED BY PATCH для `start()`/`stop()`: Windows MSVC Release и ASan, A/B/C. Linux: NOT EXECUTED. **Не покрыто:** `block()`/`poll()` в одном потоке и `stop()` в другом (`m_threadid == 0`, join не ждёт) |
+| Status | FIXED BY PATCH для `start()`/`stop()`: Windows MSVC Release и ASan; Linux: в A SIGSEGV в Release (5 из 5), в B и C нет; TSan FaultHex 42 -> 0. **Не покрыто:** `block()`/`poll()` в одном потоке и `stop()` в другом (`m_threadid == 0`, join не ждёт) |
 | Pilot impact | Блокирует пилот без патча. С патчем: условие - FaultHex использует только `start()`/`stop()` (так сейчас: `BrokerEngine`, `ClientEngine`) |
 
 ### QF-01b: `FIX::Mutex::lock` читает состояние до захвата
@@ -106,7 +107,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | TSan |
 | Associated patch | нет |
 | Upstream | нет записи |
-| Status | OPEN. Патчи 0001-0006 не затрагивают; ожидаются те же отчёты в варианте C |
+| Status | OPEN. Linux: подтверждён в A, B и C, в том же объёме (харнес и FaultHex). Патчи не затрагивают. Windows: NOT APPLICABLE (`CRITICAL_SECTION`) |
 | Pilot impact | Блокирует внешний пилот по позиции FaultHex QF-01, пока не оценён upstream или не обоснован как безвредный |
 
 ### QF-01c: гонка на `UtcTimeStamp` в `SessionState`
@@ -120,7 +121,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | TSan |
 | Associated patch | нет |
 | Upstream | нет записи |
-| Status | OPEN |
+| Status | OPEN. Linux: подтверждён в A, B и C, `lastSentTime` против `withinHeartBeat`; патчи не затрагивают |
 | Pilot impact | Как QF-01b |
 
 ### QF-01d: bool-флаги `SessionState`
@@ -134,7 +135,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | TSan |
 | Associated patch | нет |
 | Upstream | нет записи |
-| Status | OPEN |
+| Status | OPEN. Linux: подтверждён в A, B и C (`enabled`, `receivedLogon`, `sentLogon`); патчи не затрагивают |
 | Pilot impact | Как QF-01b |
 
 ### QF-02a: `FieldMap::getField<T>` через `reinterpret_cast`
@@ -148,7 +149,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | UBSan `-fsanitize=vptr` |
 | Associated patch | нет |
 | Upstream | нет записи |
-| Status | OPEN. Не перепроверялся (Windows: инструмента нет; Linux: NOT EXECUTED) |
+| Status | OPEN. Linux: подтверждён в A, B и C; вместе с семейством 45 мест (`linux_verification.md`, 5.2). Windows: инструмента нет |
 | Pilot impact | Блокирует внешний пилот (позиция FaultHex QF-02). В FaultHex подавлен ignorelist-ом только для `vptr` и только в `*quickfix-src/*` |
 
 ### QF-02b: приведение `FIX::Header` к `FIX44::Header`
@@ -162,7 +163,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | UBSan `vptr` (downcast) |
 | Associated patch | нет |
 | Upstream | нет записи |
-| Status | OPEN |
+| Status | OPEN. Linux: подтверждён в A, B и C |
 | Pilot impact | Как QF-02a |
 
 ### QF-03: bind только на `INADDR_ANY`
@@ -176,7 +177,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | Перехват bind в харнесе: запрошенные адреса; таблица listener-ов процесса; попытка соединения на внешний адрес хоста |
 | Associated patch | 0002 (настройка `SocketAcceptAddress`, строгая проверка в `onConfigure`), 0006 (createpair на 127.0.0.1) |
 | Upstream | нет записи |
-| Status | FIXED BY PATCH: Windows (C: запросы только 127.0.0.1, `ConfigError` на неверных значениях). Linux NOT EXECUTED |
+| Status | FIXED BY PATCH: Windows и Linux (C: bind только 127.0.0.1, `config_validation` 12/12; A и B 1/12). `socket_createpair` на Linux NOT APPLICABLE |
 | Pilot impact | Без патча acceptor FaultHex слушает все интерфейсы. Для пилота на общем стенде это блокер, если нет внешней сетевой изоляции |
 
 ### QF-04: сокеты при частичной инициализации
@@ -190,7 +191,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | Учёт сокетов через перехват `socket`/`close`; таблица listener-ов; повторный start |
 | Associated patch | 0003 (close в `socket_createAcceptor`), 0004 (освобождение в обоих acceptor-ах, включая исключения) |
 | Upstream | issue #799, PR #800 (часть про `socket_createAcceptor`) |
-| Status | FIXED BY PATCH: Windows. Linux NOT EXECUTED |
+| Status | FIXED BY PATCH: Windows и Linux. Linux A/B: LSan-утечка `SocketServer` из `SocketAcceptor::onInitialize`; C чисто |
 | Pilot impact | Низкое: проявляется при ошибке конфигурации или занятом порту. Повторный запуск в том же процессе без патча не работает |
 
 ### QF-05: двойной close listener-а
@@ -204,7 +205,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | Счётчик `WSAENOTSOCK`/`EBADF` в перехвате close (не видит случай с чужим fd) |
 | Associated patch | 0005 |
 | Upstream | нет записи |
-| Status | FIXED BY PATCH: Windows. Linux NOT EXECUTED |
+| Status | FIXED BY PATCH: Windows и Linux (`EBADF` за 5 циклов: A 10, B 5, C 0) |
 | Pilot impact | Среднее: возможное закрытие чужого дескриптора при остановке на Linux |
 
 ### QF-06: потеря кода ошибки
@@ -213,12 +214,12 @@ Windows-этапе, а не новое знание о дефектах.
 |---|---|
 | Component | путь ошибки `socket_createAcceptor` |
 | Root cause | Если закрыть сокет на пути ошибки (как в PR #800), `closesocket`/`close` перезаписывает `WSAGetLastError`/`errno`. `SocketException` создаётся позже и сообщает `wsaerror[0]`/`errno[0]` |
-| Affected platforms | Windows подтверждено (промежуточная версия патча). Linux: `close` при успехе не меняет `errno` по POSIX, при ошибке меняет (NOT EXECUTED) |
-| Reproducer | `r7_second_bind`, `partial_init` (проверки `*_reports_socket_error`) |
+| Affected platforms | Windows: успешный `closesocket` обнуляет код (промежуточная версия патча). Linux: подтверждено мутацией, механизм другой: `socket_close()` вызывает `shutdown()` до `close()`, и `EADDRINUSE` подменяется на `ENOTCONN` |
+| Reproducer | `r7_second_bind`, `partial_init` (проверки `*_reports_address_in_use`: точный код `EADDRINUSE`/`WSAEADDRINUSE`); `scripts/qf06_mutation.sh` (Linux) |
 | Detection mechanism | Текст исключения |
 | Associated patch | 0003 (`socket_close_keep_error`) |
 | Upstream | регрессия в PR #800 (замечание не отправлялось) |
-| Status | FIXED BY PATCH: Windows. Остаток: путь «неверный адрес» в `socket_createAcceptor` возвращает ошибку без кода; на него не попасть через acceptor-ы, потому что `onConfigure` отклоняет такую конфигурацию раньше |
+| Status | FIXED BY PATCH: Windows и Linux; на Linux усиленный тест находит мутацию (`linux_verification.md`, раздел 7). Остаток: путь «неверный адрес» в `socket_createAcceptor` возвращает ошибку без кода; на него не попасть через acceptor-ы, потому что `onConfigure` отклоняет такую конфигурацию раньше |
 | Pilot impact | Диагностика |
 
 ### QF-07 (прежний Windows-QF-02): утечка listener-а `ThreadedSocketAcceptor` при раннем `stop()`
@@ -232,7 +233,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | Таблица listener-ов процесса после stop |
 | Associated patch | 0001 (основное), 0004 (владение закрытием, очистка после `onStop`) |
 | Upstream | закрывается PR #740 (в описании PR не указано) |
-| Status | FIXED BY PATCH: Windows. Linux NOT EXECUTED |
+| Status | FIXED BY PATCH: Windows и Linux (A: 500 из 500 в Release и ASan; B, C: 0). Под TSan не воспроизведён за 500 циклов |
 | Pilot impact | FaultHex `ThreadedSocketAcceptor` не использует. Влияет, если выбор acceptor-а поменяется |
 
 ### QF-08: `SocketReuseAddress` по умолчанию `Y`
@@ -241,7 +242,7 @@ Windows-этапе, а не новое знание о дефектах.
 |---|---|
 | Component | `SocketAcceptor`/`ThreadedSocketAcceptor::onInitialize` (по умолчанию `true`) |
 | Root cause | На Windows `SO_REUSEADDR` позволяет второму сокету занять уже слушаемый порт. На Linux такое не допускается для LISTEN-сокета |
-| Affected platforms | Windows (подтверждено `repro_qf03`); Linux: ожидается отказ (NOT EXECUTED) |
+| Affected platforms | Windows (подтверждено `repro_qf03`). Linux: второй acceptor отклонён с `EADDRINUSE` во всех вариантах |
 | Reproducer | `repro_qf03`, INFO `qf08.second_acceptor_same_port_default_reuse` |
 | Detection mechanism | Второй acceptor на тот же порт |
 | Associated patch | нет; 0003 при `SocketReuseAddress=N` ставит на Windows `SO_EXCLUSIVEADDRUSE` |
@@ -260,7 +261,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | чтение кода |
 | Associated patch | нет |
 | Upstream | нет записи |
-| Status | SUSPECTED |
+| Status | SUSPECTED, подтверждён чтением кода (`SocketConnection.cpp:173-183`: `Session::next()` до проверки адреса). Для FaultHex неприменим |
 | Pilot impact | Нет, пока FaultHex не полагается на `AllowedRemoteAddresses` (сейчас не задаётся) |
 
 ### QF-10: гонка в `ThreadedSocketConnection::disconnect`
@@ -274,7 +275,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Detection mechanism | upstream-отчёт; TSan в Linux-пакете может показать (`threaded *`) |
 | Associated patch | нет |
 | Upstream | issue #798, открыт |
-| Status | KNOWN UPSTREAM |
+| Status | KNOWN UPSTREAM. Linux TSan: гонки fd в threaded-шагах во всех вариантах (`close` в `ThreadedSocketAcceptor::onStop` против `recv`), патчами не вносятся |
 | Pilot impact | FaultHex не использует threaded-реализации |
 
 ### QF-11: `~SocketMonitor` не закрывает `m_connectSockets`
@@ -289,7 +290,7 @@ Windows-этапе, а не новое знание о дефектах.
 | Associated patch | нет (часть PR #800 про initiator не переносилась) |
 | Upstream | issue #799, PR #800 |
 | Status | KNOWN UPSTREAM. Windows `resource_stability`: прироста handle-ов и сокетов нет (сценарий не создаёт незавершённых connect) |
-| Pilot impact | **FaultHex использует `SocketInitiator`.** Утечка возможна при остановке во время переподключения. Нужен целевой сценарий до пилота |
+| Pilot impact | **FaultHex использует `SocketInitiator`.** Утечка возможна при остановке во время переподключения. Нужен целевой сценарий до пилота. Linux: `resource_stability` прироста fd не показал (4 -> 4), целевой сценарий не выполнялся |
 
 ### QF-12: разрушение без `stop()`
 
