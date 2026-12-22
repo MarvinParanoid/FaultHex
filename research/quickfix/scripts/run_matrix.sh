@@ -18,7 +18,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ -z "$builds" ]]; then
-  builds="$(cd "$WORK/build" && for d in *; do [[ -x "$d/qf_preflight" ]] && echo "$d"; done | tr '\n' ' ')"
+  builds="$(cd "$WORK/build" && for d in *; do if [[ -x "$d/qf_preflight" ]]; then echo "$d"; fi; done | tr '\n' ' ')"
 fi
 [[ -n "$builds" ]] || die "no built harness under $WORK/build; run scripts/build_matrix.sh first"
 
