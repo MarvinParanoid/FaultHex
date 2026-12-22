@@ -6,8 +6,11 @@ project(faulthex
   LANGUAGES CXX
 )
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "FaultHex M0 targets Linux x86_64 only; got ${CMAKE_SYSTEM_NAME}")
+if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
+  message(FATAL_ERROR "FaultHex targets Linux and Windows x86_64; got ${CMAKE_SYSTEM_NAME}")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows" AND NOT MSVC)
+  message(FATAL_ERROR "On Windows FaultHex is built with MSVC (cl.exe); got ${CMAKE_CXX_COMPILER_ID}")
 endif()
 
 option(FAULTHEX_BUILD_TESTING "Build FaultHex tests" ON)
@@ -48,6 +51,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # llvm-project PR #87998, whose commit message names this very guard.
 set(FAULTHEX_MIN_GCC 14)
 set(FAULTHEX_MIN_CLANG 19)
+set(FAULTHEX_MIN_MSVC 19.44)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
    AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${FAULTHEX_MIN_GCC})
   message(FATAL_ERROR
@@ -59,6 +63,19 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang"
     "FaultHex needs Clang ${FAULTHEX_MIN_CLANG} or newer for its C++23 library usage; found "
     "${CMAKE_CXX_COMPILER_VERSION}. Clang 18 and older report __cpp_concepts as "
     "201907L, which switches libstdc++'s <expected> off entirely.")
+elseif(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS ${FAULTHEX_MIN_MSVC})
+  message(FATAL_ERROR
+    "FaultHex needs MSVC ${FAULTHEX_MIN_MSVC} (Visual Studio 2022 17.14) or newer; found "
+    "${CMAKE_CXX_COMPILER_VERSION}")
+endif()
+
+# One C runtime for every target, QuickFIX included. QuickFIX's own
+# cmake_minimum_required predates policy CMP0091, so without the default
+# below it would ignore CMAKE_MSVC_RUNTIME_LIBRARY. The static runtime keeps
+# faulthex.exe free of the Visual C++ Redistributable.
+if(MSVC)
+  set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
 # A version number is a proxy. What the build actually needs is that these

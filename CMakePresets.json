@@ -53,13 +53,45 @@
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
         "FAULTHEX_TIMEOUT_SCALE": "4"
       }
+    },
+    {
+      "name": "msvc",
+      "inherits": "base",
+      "displayName": "MSVC / RelWithDebInfo",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "inherits": "msvc",
+      "displayName": "MSVC / Debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "msvc-asan",
+      "inherits": "msvc",
+      "displayName": "MSVC / AddressSanitizer",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /fsanitize=address",
+        "CMAKE_C_FLAGS": "/DWIN32 /D_WINDOWS /fsanitize=address",
+        "CMAKE_EXE_LINKER_FLAGS": "/INFERASANLIBS",
+        "FAULTHEX_TIMEOUT_SCALE": "4"
+      }
     }
   ],
   "buildPresets": [
     { "name": "gcc", "configurePreset": "gcc" },
     { "name": "gcc-debug", "configurePreset": "gcc-debug" },
     { "name": "clang", "configurePreset": "clang" },
-    { "name": "clang-asan-ubsan", "configurePreset": "clang-asan-ubsan" }
+    { "name": "clang-asan-ubsan", "configurePreset": "clang-asan-ubsan" },
+    { "name": "msvc", "configurePreset": "msvc" },
+    { "name": "msvc-debug", "configurePreset": "msvc-debug" },
+    { "name": "msvc-asan", "configurePreset": "msvc-asan" }
   ],
   "testPresets": [
     {
@@ -79,6 +111,17 @@
         "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=0:strict_string_checks=1:detect_stack_use_after_return=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
         "LSAN_OPTIONS": "suppressions=${sourceDir}/tests/data/lsan.supp:print_suppressions=0"
+      }
+    },
+    { "name": "msvc", "inherits": "test-base", "configurePreset": "msvc" },
+    { "name": "msvc-debug", "inherits": "test-base", "configurePreset": "msvc-debug" },
+    {
+      "name": "msvc-asan",
+      "inherits": "test-base",
+      "configurePreset": "msvc-asan",
+      "environment": {
+        "ASAN_OPTIONS": "abort_on_error=0:strict_string_checks=1",
+        "PATH": "$env{VCToolsInstallDir}bin\\Hostx64\\x64;$penv{PATH}"
       }
     }
   ]

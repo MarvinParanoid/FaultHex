@@ -158,7 +158,8 @@ target_include_directories(faulthex_quickfix SYSTEM INTERFACE "${quickfix_SOURCE
 add_library(faulthex_asio INTERFACE)
 add_library(faulthex::asio ALIAS faulthex_asio)
 target_include_directories(faulthex_asio SYSTEM INTERFACE "${asio_SOURCE_DIR}/asio/include")
-target_compile_definitions(faulthex_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
+target_compile_definitions(faulthex_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED
+  $<$<PLATFORM_ID:Windows>:_WIN32_WINNT=0x0A00>)
 find_package(Threads REQUIRED)
 target_link_libraries(faulthex_asio INTERFACE Threads::Threads)
 

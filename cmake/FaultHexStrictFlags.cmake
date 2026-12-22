@@ -9,6 +9,11 @@
 add_library(faulthex_strict_flags INTERFACE)
 add_library(faulthex::strict_flags ALIAS faulthex_strict_flags)
 
+if(MSVC)
+  set(_faulthex_warnings /W4 /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor /Zc:inline)
+  set(_faulthex_werror /WX)
+else()
+  set(_faulthex_werror -Werror)
 set(_faulthex_warnings
   -Wall
   -Wextra
@@ -41,13 +46,17 @@ set(_faulthex_warnings
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   list(APPEND _faulthex_warnings -Wduplicated-cond -Wduplicated-branches -Wlogical-op -Wuseless-cast)
 endif()
+endif()
 
 target_compile_options(faulthex_strict_flags INTERFACE
   ${_faulthex_warnings}
-  $<$<BOOL:${FAULTHEX_WERROR}>:-Werror>
+  $<$<BOOL:${FAULTHEX_WERROR}>:${_faulthex_werror}>
 )
 
 target_compile_features(faulthex_strict_flags INTERFACE cxx_std_23)
+# <windows.h>, reached through Asio and QuickFIX, otherwise defines min and
+# max as macros.
+target_compile_definitions(faulthex_strict_flags INTERFACE $<$<PLATFORM_ID:Windows>:NOMINMAX>)
 
 # Helper: every FaultHex-owned target goes through this.
 #
