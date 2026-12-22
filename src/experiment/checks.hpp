@@ -137,8 +137,9 @@ struct RecoveryEvidence {
 ///
 /// Both transport checks hold each frame decoded during the scenario to
 /// exactly one ending, wherever it was recorded. A frame with none, a frame
-/// with two -- alike or contradicting, in either order -- leaves the check
-/// unheld: the evidence no longer says what became of that frame.
+/// with two -- alike or contradicting, in either order -- and an ending that
+/// more than one decoded frame could claim all leave the check unheld: the
+/// evidence no longer says what became of that frame.
 [[nodiscard]] Finding evaluate_only_expected_disruption(
     const std::vector<Evidence::Record> &records,
     const std::vector<Evidence::Record> &after_end = {});

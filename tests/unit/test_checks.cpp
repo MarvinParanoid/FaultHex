@@ -652,7 +652,7 @@ TEST_CASE("a gap asked about on a connection that never reopened does not count"
 }
 
 // ---------------------------------------------------------------------------
-// M0.9 review -- one frame, one ending (F-1)
+// M0.9 review -- one frame, one ending (F-1), and one frame per identity (F-2)
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -791,5 +791,32 @@ TEST_CASE("a duplicated ending cannot stand in for a lost frame during the scena
                {{"connection", s.context["connection"]}, {"direction", "c2b"},
                 {"frame", {{"msg_type", "0"}, {"seq_num", 8}, {"poss_dup", false}}}});
     CHECK_FALSE(v.evaluate(during.records(), {}).held);
+  }
+}
+
+TEST_CASE("an ending is only attributed to a frame whose identity is unique",
+          "[checks][m0.9][f-2]") {
+  for (const auto &v : kVariants) {
+    CAPTURE(v.name);
+    auto s = v.make();
+
+    // The frame of the scenario is lost; a frame with the same identity is
+    // decoded and written after the end. The ending belongs to the second
+    // one, but nothing in it says so.
+    {
+      Journal after;
+      after.add("frame_observed", s.context);
+      after.add("frame_forwarded", s.context);
+      CHECK_FALSE(v.evaluate(s.during.records(), after.records()).held);
+    }
+    // Two frames with one identity during the scenario: two endings cannot
+    // say which frame each belongs to, so neither is taken as proof.
+    {
+      auto during = s.during;
+      during.add("frame_observed", s.context);
+      during.add("frame_forwarded", s.context);
+      during.add("frame_forwarded", s.context);
+      CHECK_FALSE(v.evaluate(during.records(), {}).held);
+    }
   }
 }

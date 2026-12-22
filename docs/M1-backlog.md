@@ -231,6 +231,27 @@ different stacks can therefore not be told apart from their artifacts alone.
 M0.9 left the JSON format unchanged on purpose. *Closed when* the manifest
 carries the stack id, and a test pins it to the value `--version` reports.
 
+## B-15 · P3 · A frame has no identity of its own in the journal
+
+*Source:* M0.9 Linux review, F-2. *Where:* `src/wire/proxy.cpp`,
+`src/trace/journal_observer.cpp`, `src/experiment/checks.cpp`.
+
+The relay's events about a frame carry its connection, direction and decoded
+metadata, and nothing else that names that one frame. `frame_observed` has a
+`wire` span, which is unique, but no ending event refers to it. The transport
+checks therefore know a frame by connection, direction and metadata, which
+FIX does not make unique: a PossDup resend repeats a sequence number, and
+SendingTime is to the millisecond. Since M0.9 the checks verify uniqueness and
+treat a shared identity as evidence that cannot be attributed, an ERROR. That
+closes the false PASS: a lost frame of the scenario can no longer be
+"completed" by the ending of another frame with the same metadata. It costs
+an ERROR on a run whose frames happen to share an identity, which no Linux run
+of the M0 scenarios has produced (0 of 2480 identities in 250 runs).
+Reproduced by the `[f-2]` unit tests. *Closed when* the relay numbers the
+frames of each connection and direction, every event about a frame carries
+that number, and the checks match on it. This adds a field to `events.jsonl`,
+which M0.9 deliberately did not change.
+
 ## Not in this backlog
 
 **QF-02** — two UBSan `vptr` type-confusion sites inside QuickFIX. Upstream

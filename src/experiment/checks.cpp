@@ -321,34 +321,47 @@ std::string frame_key(const Evidence::Record &record) {
 // somewhere. Its ending is recorded after the end, and is read from
 // `after_end`. Nothing else there is: frames decoded after the end belong to
 // the runner's teardown.
+//
+// A frame is known by its connection, direction and decoded metadata. Nothing
+// makes that unique -- FIX repeats a sequence number on a PossDup resend, and
+// SendingTime is to the millisecond -- so uniqueness is checked rather than
+// assumed. Endings that two decoded frames could both claim prove neither.
 struct FrameAccounting {
   Endings late;            ///< endings after the end, of frames that had none by then
   std::size_t repeated{};  ///< frames with more than one ending, alike or not
   std::size_t unmatched{}; ///< endings during the scenario of no frame decoded in it
+  std::size_t ambiguous{}; ///< identities shared by more than one decoded frame
 
   [[nodiscard]] bool unambiguous() const noexcept {
-    return repeated == 0 && unmatched == 0;
+    return repeated == 0 && unmatched == 0 && ambiguous == 0;
   }
   /// Empty when there is nothing to say, so a healthy run reads as it always has.
   [[nodiscard]] std::string describe() const {
     if (unambiguous()) {
       return {};
     }
-    return std::format(" repeated_endings={} unmatched_endings={}", repeated, unmatched);
+    return std::format(" repeated_endings={} unmatched_endings={} ambiguous_frames={}",
+                       repeated, unmatched, ambiguous);
   }
 };
 
 FrameAccounting account_for_frames(const std::vector<Evidence::Record> &records,
                                    const std::vector<Evidence::Record> &after_end) {
   struct Frame {
-    std::size_t decoded{}; // during the scenario
-    std::size_t ended{};   // during the scenario
+    std::size_t decoded{};       // during the scenario
+    std::size_t decoded_after{}; // after it, by the teardown
+    std::size_t ended{};         // during the scenario
     std::vector<const Evidence::Record *> ended_after;
   };
   std::map<std::string, Frame> frames;
   for (const auto &record : records) {
     if (is_type(record, "frame_observed")) {
       ++frames[frame_key(record)].decoded;
+    }
+  }
+  for (const auto &record : after_end) {
+    if (is_type(record, "frame_observed")) {
+      ++frames[frame_key(record)].decoded_after;
     }
   }
 
@@ -377,6 +390,10 @@ FrameAccounting account_for_frames(const std::vector<Evidence::Record> &records,
 
   for (const auto &[key, frame] : frames) {
     if (frame.decoded == 0) {
+      continue;
+    }
+    if (frame.decoded + frame.decoded_after > 1) {
+      ++out.ambiguous;
       continue;
     }
     if (frame.ended + frame.ended_after.size() > frame.decoded) {
