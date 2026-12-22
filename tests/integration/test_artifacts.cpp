@@ -12,11 +12,17 @@
 // working) but before the result files, which do not yet exist, are created.
 
 #include "faulthex/experiment/scenario.hpp"
+#include "faulthex/fixtures/run_directory.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <nlohmann/json.hpp>
@@ -26,18 +32,94 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
+#ifdef _WIN32
+// Windows ignores the read-only attribute of a directory, so the seal is a
+// deny entry for the current user on adding files and subdirectories. As
+// with chmod on POSIX, handles that are already open keep working.
+std::vector<std::byte> current_user_sid() {
+  HANDLE token = nullptr;
+  if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) == 0) {
+    return {};
+  }
+  DWORD size = 0;
+  ::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+  std::vector<std::byte> token_user(size);
+  const bool ok = ::GetTokenInformation(token, TokenUser, token_user.data(), size, &size) != 0;
+  ::CloseHandle(token);
+  if (!ok) {
+    return {};
+  }
+  // TOKEN_USER points into its own buffer, so the SID is copied out rather
+  // than the buffer handed back.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) -- Win32 API
+  PSID sid = reinterpret_cast<TOKEN_USER *>(token_user.data())->User.Sid;
+  std::vector<std::byte> copy(::GetLengthSid(sid));
+  if (::CopySid(static_cast<DWORD>(copy.size()), copy.data(), sid) == 0) {
+    return {};
+  }
+  return copy;
+}
+
+bool change_own_access(const fs::path &directory, ACCESS_MODE mode) {
+  auto user_sid = current_user_sid();
+  if (user_sid.empty()) {
+    return false;
+  }
+  PACL current = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (::GetNamedSecurityInfoW(directory.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                              nullptr, &current, nullptr, &descriptor)
+      != ERROR_SUCCESS) {
+    return false;
+  }
+  EXPLICIT_ACCESS_W entry{};
+  entry.grfAccessPermissions = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+  entry.grfAccessMode = mode;
+  entry.grfInheritance = NO_INHERITANCE;
+  entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+  entry.Trustee.TrusteeType = TRUSTEE_IS_USER;
+  entry.Trustee.ptstrName = static_cast<LPWSTR>(static_cast<PSID>(user_sid.data()));
+  PACL updated = nullptr;
+  DWORD result = ::SetEntriesInAclW(1, &entry, current, &updated);
+  if (result == ERROR_SUCCESS) {
+    std::wstring name = directory.wstring();
+    result = ::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                     nullptr, updated, nullptr);
+  }
+  ::LocalFree(updated);
+  ::LocalFree(descriptor);
+  return result == ERROR_SUCCESS;
+}
+
+bool seal(const fs::path &directory) { return change_own_access(directory, DENY_ACCESS); }
+
+void unseal(const fs::path &directory) {
+  // REVOKE_ACCESS drops the explicit entries for the user, which here is the
+  // deny alone; the inherited grants of the temporary directory stay.
+  static_cast<void>(change_own_access(directory, REVOKE_ACCESS));
+}
+#else
+bool seal(const fs::path &directory) { return ::chmod(directory.c_str(), S_IRUSR | S_IXUSR) == 0; }
+
+void unseal(const fs::path &directory) {
+  std::error_code ignored;
+  fs::permissions(directory, fs::perms::owner_all, ignored);
+}
+#endif
+
 /// A scratch directory that cleans up after itself even if an assert throws.
 class Scratch {
 public:
   Scratch() {
     root_ = fs::temp_directory_path()
-            / ("faulthex-artifacts-" + std::to_string(::getpid()) + "-"
+            / ("faulthex-artifacts-" + std::to_string(faulthex::fixtures::current_process_id()) + "-"
                + std::to_string(counter_.fetch_add(1)));
     fs::remove_all(root_);
     fs::create_directories(root_);
@@ -48,7 +130,7 @@ public:
     // and the next run inherits the mess.
     for (fs::recursive_directory_iterator it{root_, ignored}, end; it != end; it.increment(ignored)) {
       if (it->is_directory(ignored)) {
-        fs::permissions(it->path(), fs::perms::owner_all, ignored);
+        unseal(it->path());
       }
     }
     fs::remove_all(root_, ignored);
@@ -82,12 +164,14 @@ std::size_t lines_in(const fs::path &file) {
 } // namespace
 
 TEST_CASE("a result that cannot be written is an error, not a quiet pass", "[artifacts][m0.7]") {
+#ifndef _WIN32
   if (::geteuid() == 0) {
     // root writes into a read-only directory regardless, so the fault this
     // test depends on cannot be produced. Skipping is honest; passing would
     // not be.
     SKIP("running as root: a read-only directory does not stop a write");
   }
+#endif
 
   const Scratch scratch;
   const fs::path out = scratch.root() / "run";
@@ -100,7 +184,7 @@ TEST_CASE("a result that cannot be written is an error, not a quiet pass", "[art
       // Ten events in, the sessions are logged on and their stores exist, so
       // the only writes still to come are the result files.
       if (lines_in(out / "events.jsonl") >= 10) {
-        if (::chmod(out.c_str(), S_IRUSR | S_IXUSR) == 0) {
+        if (seal(out)) {
           sealed = true;
         }
         return;
@@ -117,8 +201,7 @@ TEST_CASE("a result that cannot be written is an error, not a quiet pass", "[art
   const auto outcome = faulthex::experiment::run(options);
 
   sealer.join();
-  std::error_code ignored;
-  fs::permissions(out, fs::perms::owner_all, ignored);
+  unseal(out);
 
   REQUIRE_FALSE(give_up.load());
   REQUIRE(sealed.load());

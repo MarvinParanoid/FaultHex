@@ -451,23 +451,36 @@ TEST_CASE("a stalled reader bounds memory instead of growing the queue", "[proxy
     burst += frame;
   }
 
+  // The writer never blocks. Once the relay pauses, the broker's send buffer
+  // fills, and a blocking write would wait for ever if the pause mark was
+  // reached while it was already inside the call. Which side of that race a
+  // run lands on depends on the platform's socket buffers.
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
   std::atomic<bool> writer_done{false};
-  std::thread writer([&] {
+  std::atomic<bool> backpressure_engaged{false};
+  std::jthread writer([&] {
     std::error_code ec;
+    broker->socket().non_blocking(true, ec);
     std::size_t offset = 0;
-    while (offset < burst.size() && !ec) {
+    while (offset < burst.size() && !ec && std::chrono::steady_clock::now() < deadline) {
+      if (fx.proxy.stats(Direction::BrokerToClient).pending_bytes >= config.pause_read_above_bytes) {
+        backpressure_engaged = true;
+        break;
+      }
       const std::size_t n = broker->socket().write_some(
           asio::buffer(burst.data() + offset, std::min<std::size_t>(64 * 1024, burst.size() - offset)), ec);
       offset += n;
-      if (fx.proxy.stats(Direction::BrokerToClient).pending_bytes >= config.pause_read_above_bytes) {
-        break; // backpressure engaged; stop feeding
+      if (ec == asio::error::would_block) {
+        ec.clear();
+        std::this_thread::sleep_for(1ms);
       }
     }
+    std::error_code ignored;
+    broker->socket().non_blocking(false, ignored);
     writer_done = true;
   });
 
   // Memory stays bounded for the whole run.
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
   std::size_t worst_pending = 0;
   std::size_t worst_buffered = 0;
   while (std::chrono::steady_clock::now() < deadline && !writer_done) {
@@ -480,6 +493,9 @@ TEST_CASE("a stalled reader bounds memory instead of growing the queue", "[proxy
   writer.join();
 
   INFO("worst pending " << worst_pending << ", worst buffered " << worst_buffered);
+  // The queue reached the pause mark at some point, seen by either thread;
+  // otherwise this run never exercised backpressure at all.
+  CHECK((backpressure_engaged.load() || worst_pending >= config.pause_read_above_bytes));
   CHECK(worst_pending <= config.max_pending_bytes);
 
   // No resource-limit close: backpressure, not failure.
@@ -684,9 +700,18 @@ TEST_CASE("a failed write reports how far it got", "[proxy][integration][evidenc
   // The other half of C21: a frame that put real bytes on the peer's socket
   // before the write failed. "Not forwarded" is true of this and of a
   // suppressed frame, and they are opposite claims about what the peer saw.
+  //
+  // The frames are larger than any send buffer the kernel keeps for the
+  // relay's socket, so the frame in flight when the client resets cannot
+  // already have been handed off whole. With small frames that is a race:
+  // the write in flight may have completed just before the reset, and on
+  // Windows its completion can be delivered after the close, which makes it
+  // a forwarded frame and leaves nothing to fail.
   ProxyConfig config;
   config.pause_read_above_bytes = 8 * 1024 * 1024;
   config.max_pending_bytes = 16 * 1024 * 1024;
+  config.framer_limits.max_body_length = 2 * 1024 * 1024;
+  config.framer_limits.max_buffered_bytes = 4 * 1024 * 1024;
   Fixture fx{config};
   auto [client, broker] = fx.link();
   client->socket().set_option(asio::socket_base::receive_buffer_size(4096));
@@ -694,11 +719,13 @@ TEST_CASE("a failed write reports how far it got", "[proxy][integration][evidenc
   // Queue far more than the client's window can hold, then make the client
   // vanish with a reset so the in-flight write fails rather than blocking.
   std::string batch;
-  for (std::uint64_t i = 1; i <= 4000; ++i) {
+  for (std::uint64_t i = 1; i <= 12; ++i) {
     batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
-                         "58=" + std::string(600, 'y')});
+                         "58=" + std::string(512 * 1024, 'y')});
   }
-  std::thread feeder([&] {
+  // A jthread, so that a failed REQUIRE below joins it instead of
+  // terminating the process with a blocked write still outstanding.
+  std::jthread feeder([&] {
     std::error_code ignored;
     asio::write(broker->socket(), asio::buffer(batch), ignored);
   });
@@ -740,8 +767,6 @@ TEST_CASE("a failed write reports how far it got", "[proxy][integration][evidenc
   });
   const auto enqueued = fx.observer.with_lock([&] { return fx.observer.enqueued.size(); });
   CHECK(accounted == enqueued);
-
-  feeder.join();
 }
 
 TEST_CASE("an idle relay does not spin", "[proxy][integration][backpressure]") {

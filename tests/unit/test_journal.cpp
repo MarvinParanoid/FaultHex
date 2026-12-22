@@ -10,10 +10,12 @@
 
 #include <nlohmann/json.hpp>
 
+#ifndef _WIN32
 #include <fcntl.h>
 #include <csignal>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -36,10 +38,18 @@ namespace {
 /// created it has returned. EPIPE has to come back as an error for the whole
 /// process, not just for the scope that set it up, or one test's leftover
 /// thread kills the next test's process.
+#ifndef _WIN32
 const int ignore_sigpipe = [] {
   ::signal(SIGPIPE, SIG_IGN);
   return 0;
 }();
+#else
+// Windows has no FIFO that can stand at a file path: a named pipe lives in
+// its own namespace, so the journal cannot be made to open one as
+// events.jsonl. The four FIFO tests keep their names there and report SKIP.
+constexpr const char *kNoFifoOnWindows =
+    "needs a FIFO at the journal's file path; Windows named pipes cannot be opened as one";
+#endif
 
 using faulthex::trace::Journal;
 using faulthex::trace::JournalLimits;
@@ -348,6 +358,9 @@ TEST_CASE("finish is idempotent and keeps its verdict", "[journal]") {
 }
 
 TEST_CASE("a stalled writer blocks nobody and loses nothing quietly", "[journal]") {
+#ifdef _WIN32
+  SKIP(kNoFifoOnWindows);
+#else
   const Scratch scratch;
   const auto directory = scratch.path() / "run";
   std::filesystem::create_directories(directory);
@@ -408,9 +421,13 @@ TEST_CASE("a stalled writer blocks nobody and loses nothing quietly", "[journal]
   }
 
   ::close(reader);
+#endif
 }
 
 TEST_CASE("a sink that fails mid-run is reported, not absorbed", "[journal]") {
+#ifdef _WIN32
+  SKIP(kNoFifoOnWindows);
+#else
   const Scratch scratch;
   const auto directory = scratch.path() / "run";
   std::filesystem::create_directories(directory);
@@ -449,9 +466,13 @@ TEST_CASE("a sink that fails mid-run is reported, not absorbed", "[journal]") {
     REQUIRE_FALSE(finished.has_value());
     REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("writing"));
   }
+#endif
 }
 
 TEST_CASE("finish gives up on a writer that cannot finish", "[journal]") {
+#ifdef _WIN32
+  SKIP(kNoFifoOnWindows);
+#else
   // Regression, M0.7 control review. `finish` used to join unconditionally.
   // A sink that stops accepting data blocks the writer inside write(), and a
   // join with no deadline turned that into a process nobody could kill --
@@ -512,9 +533,13 @@ TEST_CASE("finish gives up on a writer that cannot finish", "[journal]") {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
+#endif
 }
 
 TEST_CASE("bytes_written counts only bytes the sink accepted", "[journal]") {
+#ifdef _WIN32
+  SKIP(kNoFifoOnWindows);
+#else
   // Regression, M0.7 control review. The counter used to advance on every
   // attempt, so a journal whose sink was refusing data still reported it as
   // written -- the journal misreporting itself.
@@ -551,6 +576,7 @@ TEST_CASE("bytes_written counts only bytes the sink accepted", "[journal]") {
     REQUIRE(journal.events_recorded() == 4000);
     CHECK(journal.bytes_written() < 4000 * 64);
   }
+#endif
 }
 
 TEST_CASE("an externally raised failure is latched like any other", "[journal]") {

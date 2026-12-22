@@ -10,6 +10,8 @@ add_executable(faulthex_integration_tests
   test_duplicate.cpp
   test_journal_observer.cpp
   test_artifacts.cpp
+  test_listeners.cpp
+  test_resources.cpp
 )
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

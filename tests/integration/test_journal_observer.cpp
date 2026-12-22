@@ -148,7 +148,7 @@ std::vector<nlohmann::json> about(
     const std::vector<nlohmann::json> &events, std::string_view type, std::uint64_t seq) {
   std::vector<nlohmann::json> out;
   for (const auto &event : events) {
-    if (event.at("type") != type) {
+    if (event.at("type") != nlohmann::json(type)) {
       continue;
     }
     const auto &context = event.at("context");
@@ -314,7 +314,7 @@ TEST_CASE("the journal records a partial write with the byte counts",
   // Every frame the relay committed to the queue has exactly one ending.
   const auto count = [&](std::string_view type) {
     return std::ranges::count_if(
-        events, [&](const nlohmann::json &e) { return e.at("type") == type; });
+        events, [&](const nlohmann::json &e) { return e.at("type") == nlohmann::json(type); });
   };
   CHECK(count("frame_forwarded") + count("frame_abandoned") + count("frame_write_failed")
         == count("frame_enqueued"));
