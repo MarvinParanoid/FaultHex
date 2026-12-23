@@ -254,32 +254,39 @@ TEST_CASE("the journal records a suppressed frame with no write of any size",
 
 TEST_CASE("the journal records a partial write with the byte counts",
           "[journal][integration][evidence]") {
+  // The client resets only once the relay has read the whole batch, and the
+  // batch is larger than the send buffer a kernel keeps for the relay's
+  // socket (Linux autotunes it up to a few MiB). The client never reads, so
+  // the queue cannot drain and a write is blocked when the reset arrives.
+  // Resetting earlier races the write in flight: its successful completion
+  // can be handled after the read side has already closed the pair, and then
+  // every frame ends as forwarded or abandoned with no write left to fail.
+  // About 7 MiB, inside the journal's 10 MiB budget, which counts the wire
+  // bytes too.
+  constexpr std::size_t kFrames = 112;
   ProxyConfig config;
-  config.pause_read_above_bytes = 8 * 1024 * 1024;
-  config.max_pending_bytes = 16 * 1024 * 1024;
+  config.pause_read_above_bytes = 64 * 1024 * 1024;
+  config.max_pending_bytes = 128 * 1024 * 1024;
+  config.framer_limits.max_body_length = 2 * 1024 * 1024;
+  config.framer_limits.max_buffered_bytes = 4 * 1024 * 1024;
   Journalled fx{config};
   auto [client, broker] = fx.link();
   client->socket().set_option(asio::socket_base::receive_buffer_size(4096));
 
   std::string batch;
-  for (std::uint64_t i = 1; i <= 4000; ++i) {
+  for (std::uint64_t i = 1; i <= kFrames; ++i) {
     batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
-                         "58=" + std::string(600, 'y')});
+                         "58=" + std::string(64 * 1024, 'y')});
   }
-  std::thread feeder([&] {
+  // A jthread, so that a failed REQUIRE below joins it instead of
+  // terminating the process with the feeder still running.
+  std::jthread feeder([&] {
     std::error_code ignored;
     asio::write(broker->socket(), asio::buffer(batch), ignored);
   });
 
-  REQUIRE(fx.waiter.wait_for("frame_forwarded", 1));
-  // Let the queue grow past what the client's window can absorb, then make
-  // the client vanish with a reset so the in-flight write fails outright.
-  const auto deadline = std::chrono::steady_clock::now() + kWait;
-  while (fx.proxy.stats(Direction::BrokerToClient).pending_bytes <= 128 * 1024
-         && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  REQUIRE(fx.proxy.stats(Direction::BrokerToClient).pending_bytes > 128 * 1024);
+  REQUIRE(fx.waiter.wait_for("frame_enqueued", kFrames));
+  REQUIRE(fx.proxy.stats(Direction::BrokerToClient).pending_bytes > 0);
   client->socket().set_option(asio::socket_base::linger(true, 0));
   client->close();
 
