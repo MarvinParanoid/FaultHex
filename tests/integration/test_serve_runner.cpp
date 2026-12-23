@@ -110,9 +110,15 @@ const experiment::Check *find_check(const serve::ServeOutcome &outcome, std::str
 /// One serve run on a background thread, listening on a fresh loopback port.
 class ServeRun {
 public:
-  explicit ServeRun(Timeouts timeouts, std::optional<std::uint16_t> fixed_port = std::nullopt)
+  /// `hold_at`: a progress line at which the run's own thread stops until
+  /// release() (or the test's timeout). The run prints "Waiting for ..."
+  /// just before each wait, so holding there lets a test make things happen
+  /// before the run looks, whatever the scheduler would have done.
+  explicit ServeRun(Timeouts timeouts, std::optional<std::uint16_t> fixed_port = std::nullopt,
+                    std::string hold_at = {})
       : dir_(std::filesystem::temp_directory_path(), "faulthex-serve-runner",
-             fixtures::RunDirectory::OnDestroy::remove) {
+             fixtures::RunDirectory::OnDestroy::remove),
+        hold_at_(std::move(hold_at)) {
     // A probed port can be taken again between the probe and the bind; that
     // shows up as a listen failure, and only then is another port tried.
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -139,6 +145,7 @@ public:
 
   ~ServeRun() {
     stop_.store(true);
+    release();
     join();
   }
 
@@ -149,6 +156,13 @@ public:
   [[nodiscard]] const std::filesystem::path &out() const { return out_; }
   [[nodiscard]] const fixtures::RunDirectory &dir() const { return dir_; }
   void request_stop() { stop_.store(true); }
+
+  /// Lets a run held at `hold_at` go on.
+  void release() {
+    const std::lock_guard lock(mutex_);
+    released_ = true;
+    changed_.notify_all();
+  }
 
   /// Waits for the run to end and returns its outcome.
   const serve::ServeOutcome &finish() {
@@ -203,9 +217,12 @@ private:
                                         .out = out_,
                                         .stop_requested = &stop_};
       auto result = serve::serve(options, [this](std::string_view line) {
-        const std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         lines_.emplace_back(line);
         changed_.notify_all();
+        if (!hold_at_.empty() && line == hold_at_) {
+          (void)changed_.wait_for(lock, kTimeout, [&] { return released_; });
+        }
       });
       const std::lock_guard lock(mutex_);
       outcome_ = std::move(result);
@@ -236,6 +253,7 @@ private:
   }
 
   fixtures::RunDirectory dir_;
+  std::string hold_at_;
   serve::ServeConfig config_;
   std::filesystem::path out_;
   std::atomic<bool> stop_{false};
@@ -244,6 +262,7 @@ private:
   mutable std::mutex mutex_;
   mutable std::condition_variable changed_;
   std::vector<std::string> lines_;
+  bool released_{};
   bool done_{};
   std::optional<serve::ServeOutcome> outcome_;
 };
@@ -271,10 +290,13 @@ public:
     asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
   }
 
-  void logon() {
+  void logon(bool reset_seq_num = false) {
     FIX::Message logon;
     logon.setField(FIX::FIELD::EncryptMethod, "0");
     logon.setField(FIX::FIELD::HeartBtInt, "7");
+    if (reset_seq_num) {
+      logon.setField(FIX::FIELD::ResetSeqNumFlag, "Y");
+    }
     send(logon, "A");
   }
 
@@ -317,6 +339,28 @@ private:
   int next_seq_ = 1;
   std::string received_;
 };
+
+/// A second connection whose Logon the session itself answered. The broker's
+/// acceptor serves its sockets on one thread, and it finishes tearing down an
+/// earlier connection of the session (onLogout included) before it lets
+/// another one reach the session; until then it drops the newcomer unread.
+/// So an answer here proves that the earlier connection's end has been
+/// handled by the engine, without waiting on time. `reset_seq_num`: log on
+/// with ResetSeqNumFlag=Y (accepted); without it the session refuses the
+/// Logon's MsgSeqNum 1 as too low and answers with a Logout.
+std::pair<std::unique_ptr<RawInitiator>, std::string> answered_reconnect(std::uint16_t port,
+                                                                         bool reset_seq_num) {
+  for (int attempt = 0; attempt < 500; ++attempt) {
+    auto raw = std::make_unique<RawInitiator>(port);
+    raw->logon(reset_seq_num);
+    auto answer = raw->read_messages(1);
+    if (answer.find("\x01" "10=") != std::string::npos) {
+      return {std::move(raw), std::move(answer)};
+    }
+  }
+  FAIL("the session never answered a second connection");
+  return {};
+}
 
 /// The checks every finished run must have in its artifacts, whatever its
 /// verdict: the verdict in summary.json is the one the caller was given.
@@ -820,6 +864,45 @@ TEST_CASE("serve: a connection dropped before any order is an ERROR, not a logou
   for (const auto &report : summary.at("mandatory_reports")) {
     CHECK(report.at("hand_off") == "not_attempted");
   }
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: a Logon followed at once by a disconnect is seen, however late the run looks",
+          "[serve][runner][p1.1][w-2]") {
+  // The run is held just before it starts waiting for the Logon. By the time
+  // it looks, the initiator has logged on and gone, and a second connection
+  // has been answered, so the engine has handled both the Logon and the
+  // disconnect: "logged on now" is false again, but a Logon did happen.
+  ServeRun run({.logon = 3}, std::nullopt, "Waiting for FIX Logon");
+  REQUIRE(run.wait_printed("Waiting for FIX Logon"));
+  {
+    RawInitiator raw(run.port());
+    raw.logon();
+    REQUIRE(raw.read_messages(1).find("\x01" "35=A\x01") != std::string::npos);
+    raw.drop();
+  }
+  auto [second, answer] = answered_reconnect(run.port(), false);
+  CHECK(answer.find("\x01" "35=5\x01") != std::string::npos); // refused: MsgSeqNum too low
+  CHECK(answer.find("\x01" "35=A\x01") == std::string::npos);
+  run.release();
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  CHECK_FALSE(run.printed("No Logon before the logon timeout"));
+  CHECK(run.printed("Session established"));
+  const auto events = read_events(run.out() / "events.jsonl");
+  const auto has = [&](std::string_view type) {
+    return std::ranges::any_of(events, [&](const json &e) { return e.at("type") == type; });
+  };
+  CHECK(has("session_established"));
+  CHECK(has("session_ended_before_order"));
+  CHECK_FALSE(has("logon_timeout"));
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("session").at("counters").at("logons") == 1);
   REQUIRE(outcome.warnings.size() == 1);
   CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
   check_artifacts_agree(outcome, run.out());

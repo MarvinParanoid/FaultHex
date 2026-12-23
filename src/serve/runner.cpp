@@ -513,8 +513,11 @@ void Run::session(fixtures::BrokerEngine &engine) {
 
   // SESSION READY: QuickFIX completed a Logon with the configured identity
   // (it refuses any other CompIDs before the application hears of them).
-  switch (await(engine, [&] { return engine.logged_on(); }, after(config.timeouts.logon),
-                options_.stop_requested)) {
+  // Wait for the event, not the state: a Logon and the disconnect after it
+  // can both be handled before this thread looks, and then "logged on now"
+  // is false although a session was established. The logon counter keeps it.
+  switch (await(engine, [&] { return engine.counters().logons > 0; },
+                after(config.timeouts.logon), options_.stop_requested)) {
   case Woke::condition: break;
   case Woke::timeout:
     note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()}});
