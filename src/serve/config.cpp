@@ -215,10 +215,12 @@ std::expected<json, ConfigError> parse_strict(std::string_view text) {
     }
     return true;
   };
-  json document = json::parse(text.begin(), text.end(), cb, /*allow_exceptions=*/false,
-                              /*ignore_comments=*/false);
-  if (document.is_discarded()) {
-    return bad("", "is not valid JSON");
+  json document;
+  try {
+    document = json::parse(text.begin(), text.end(), cb, /*allow_exceptions=*/true,
+                           /*ignore_comments=*/false);
+  } catch (const json::parse_error &e) {
+    return bad("", std::format("not valid JSON (syntax error at byte {})", e.byte));
   }
   if (!duplicate.empty()) {
     return bad(duplicate, "appears more than once in the same object");
@@ -358,11 +360,11 @@ std::expected<ServeConfig, ConfigError> parse_config(std::string_view text) {
 std::expected<ServeConfig, ConfigError> load_config(const std::filesystem::path &path) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec)) {
-    return bad("", std::format("'{}' is not a readable file", path.string()));
+    return bad("", "not a readable file");
   }
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    return bad("", std::format("'{}' cannot be opened", path.string()));
+    return bad("", "cannot be opened");
   }
   // Bounded: a configuration is a few hundred bytes, and a multi-megabyte
   // file is a mistake, not a configuration.
@@ -372,7 +374,7 @@ std::expected<ServeConfig, ConfigError> load_config(const std::filesystem::path 
   in.read(text.data(), static_cast<std::streamsize>(text.size()));
   text.resize(static_cast<std::size_t>(in.gcount()));
   if (text.size() > kMaxBytes) {
-    return bad("", std::format("'{}' is larger than {} bytes", path.string(), kMaxBytes));
+    return bad("", std::format("larger than {} bytes; not a configuration", kMaxBytes));
   }
   return parse_config(text);
 }
