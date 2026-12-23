@@ -365,7 +365,7 @@ TEST_CASE("serve: QuickFIX accepts a report while logged off and only stores it"
   const auto sent = s.broker->acknowledge();
   CHECK(sent.has_value()); // the API reports success ...
   CHECK(serve::classify_hand_off(sent.has_value(), false, s.broker->logged_on())
-        == serve::HandOff::stored_not_sent);
+        == serve::HandOff::submission_unconfirmed);
 
   // ... the report is in the session store, for a resend ...
   const auto slurp = [](const std::filesystem::path &path) {

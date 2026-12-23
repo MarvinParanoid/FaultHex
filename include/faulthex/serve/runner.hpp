@@ -50,21 +50,27 @@ enum class Termination : std::uint8_t {
 enum class ExternalBusiness : std::uint8_t { not_evaluated };
 [[nodiscard]] std::string_view to_string(ExternalBusiness verdict) noexcept;
 
-/// What became of one mandatory ExecutionReport when it was handed to the
-/// FIX engine. QuickFIX's send() also succeeds while the session is not
-/// logged on -- it then stores the message for a later resend and transmits
-/// nothing -- so success of the call alone is not evidence of sending.
+/// What can be said about one mandatory ExecutionReport handed to the FIX
+/// engine -- about the hand-off only. None of these values means that the
+/// counterparty received, accepted or applied the report.
+///
+/// QuickFIX's send() also succeeds while the session is not logged on: it
+/// then stores the message for a later resend and transmits nothing. The run
+/// sees the session's state only through callbacks, before and after the
+/// call, so when it was not logged on throughout, neither "sent" nor "not
+/// sent" can be proved, and the hand-off is unconfirmed.
 enum class HandOff : std::uint8_t {
-  not_attempted,     ///< the run never got as far as this report
-  handed_to_session, ///< accepted while the session was logged on, before and after
-  stored_not_sent,   ///< accepted, but the session was not logged on throughout
-  refused,           ///< the engine refused it
+  not_attempted,          ///< the run never got as far as this report
+  handed_to_session,      ///< the engine accepted it; logged on before and after
+  submission_unconfirmed, ///< the engine accepted it; the session was not logged on throughout
+  refused,                ///< the engine refused it
 };
 [[nodiscard]] std::string_view to_string(HandOff hand_off) noexcept;
 
 /// The classification above, from what the run can observe around one send.
-/// Only handed_to_session counts as evidence that the report was sent; even
-/// that is not evidence the initiator received or processed it.
+/// Only handed_to_session counts as evidence that the report was submitted
+/// for transmission; even that is not evidence the initiator received or
+/// processed it.
 [[nodiscard]] HandOff classify_hand_off(bool engine_accepted, bool logged_on_before,
                                         bool logged_on_after) noexcept;
 

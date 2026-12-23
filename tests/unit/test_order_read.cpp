@@ -119,9 +119,10 @@ TEST_CASE("only a send around which the session stayed logged on counts as hande
   using faulthex::serve::HandOff;
   // (engine accepted, logged on before, logged on after)
   CHECK(classify_hand_off(true, true, true) == HandOff::handed_to_session);
-  CHECK(classify_hand_off(true, true, false) == HandOff::stored_not_sent);
-  CHECK(classify_hand_off(true, false, true) == HandOff::stored_not_sent);
-  CHECK(classify_hand_off(true, false, false) == HandOff::stored_not_sent);
+  // Not logged on throughout: neither sending nor not sending is provable.
+  CHECK(classify_hand_off(true, true, false) == HandOff::submission_unconfirmed);
+  CHECK(classify_hand_off(true, false, true) == HandOff::submission_unconfirmed);
+  CHECK(classify_hand_off(true, false, false) == HandOff::submission_unconfirmed);
   CHECK(classify_hand_off(false, true, true) == HandOff::refused);
   CHECK(classify_hand_off(false, false, false) == HandOff::refused);
 }

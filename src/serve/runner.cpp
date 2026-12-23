@@ -434,15 +434,16 @@ bool Run::hand_off(const fixtures::BrokerEngine &engine, HandOff result,
                                     {"hand_off", to_string(result)},
                                     {"counters", to_json(engine.counters())}});
     return true;
-  case HandOff::stored_not_sent:
-    // The connection went away around the send: QuickFIX kept the report
-    // for a resend that will not happen in this run. Not sent, and not the
-    // simulator's fault: the run ends as the session did, without a verdict.
-    error = "the session was not logged on; the report was stored for resend, not sent";
+  case HandOff::submission_unconfirmed:
+    // The session was not logged on throughout the hand-off. QuickFIX may
+    // have transmitted the report or only stored it for a resend; the run
+    // cannot tell which, so it claims neither, and gives no verdict.
+    error = "the session was not logged on throughout the hand-off; whether the report was "
+            "transmitted cannot be established";
     note("report_not_sent", {{"exec_id", exec_id}, {"report", what},
                              {"hand_off", to_string(result)}, {"detail", error}});
     seen_.termination = ended_by(engine.counters(), broker_asked_logout_);
-    say(std::format("{} not sent: the session ended", what));
+    say(std::format("{} submission unconfirmed: the session ended around it", what));
     return false;
   case HandOff::refused:
   case HandOff::not_attempted:
@@ -638,7 +639,7 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
         seen_.order_accepted, seen_.order_accepted ? "accepted" : seen_.accept_error,
         {seen_.accepted_id});
     add(CheckKind::evidence, "serve.acknowledgement_sent",
-        "an ExecutionReport New was handed to the logged-on FIX session", seen_.ack_sent,
+        "the FIX engine accepted the ExecutionReport New for the logged-on session (submission, not delivery)", seen_.ack_sent,
         std::format("{} {}{}", ack_exec_id_, to_string(seen_.ack_hand_off),
                     seen_.ack_error.empty() ? "" : ": " + seen_.ack_error),
         {seen_.ack_id});
@@ -648,7 +649,7 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
                     ledger.executed_qty, ledger.leaves_qty),
         {seen_.recorded_id});
     add(CheckKind::evidence, "serve.execution_sent",
-        "an ExecutionReport Filled was handed to the logged-on FIX session", seen_.fill_sent,
+        "the FIX engine accepted the ExecutionReport Filled for the logged-on session (submission, not delivery)", seen_.fill_sent,
         std::format("{} {}{}", fill_exec_id_, to_string(seen_.fill_hand_off),
                     seen_.fill_error.empty() ? "" : ": " + seen_.fill_error),
         {seen_.fill_id});
@@ -766,8 +767,10 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
                          {"hand_off", to_string(seen_.fill_hand_off)},
                          {"detail", seen_.fill_error}}})},
       {"hand_off_meaning",
-       "handed_to_session: the FIX engine accepted the report while the session was logged on. "
-       "It is not evidence that the initiator received or processed it."},
+       "handed_to_session: the FIX engine accepted the report while the session was logged on "
+       "before and after the hand-off. submission_unconfirmed: the engine accepted it, but the "
+       "session was not logged on throughout, so transmission cannot be established. Neither is "
+       "evidence that the initiator received, accepted or applied the report."},
       {"reports", reports},
       {"broker_ledger", to_json(ledger)},
       {"events_recorded", journal_.events_recorded()},
@@ -935,7 +938,7 @@ std::string_view to_string(HandOff hand_off) noexcept {
   switch (hand_off) {
   case HandOff::not_attempted:     return "not_attempted";
   case HandOff::handed_to_session: return "handed_to_session";
-  case HandOff::stored_not_sent:   return "stored_not_sent";
+  case HandOff::submission_unconfirmed: return "submission_unconfirmed";
   case HandOff::refused:           return "refused";
   }
   return "unknown";
@@ -945,7 +948,8 @@ HandOff classify_hand_off(bool engine_accepted, bool logged_on_before, bool logg
   if (!engine_accepted) {
     return HandOff::refused;
   }
-  return logged_on_before && logged_on_after ? HandOff::handed_to_session : HandOff::stored_not_sent;
+  return logged_on_before && logged_on_after ? HandOff::handed_to_session
+                                               : HandOff::submission_unconfirmed;
 }
 
 std::string_view to_string(ExternalBusiness verdict) noexcept {
