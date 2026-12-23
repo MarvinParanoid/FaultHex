@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -110,8 +111,21 @@ struct FixtureOrder {
   std::string symbol{"TEST"};
   Side side{Side::Buy};
   Quantity order_qty{100};
-  Price price{Price::from_scaled(1000)}; // 10.00
+  Price price{Price::from_scaled(1000)}; // 10.00, a limit
 };
+
+/// What the broker calls the order it accepts, and its acknowledgement.
+struct OrderIdentity {
+  std::string order_id;    ///< 37 on every report about the order
+  std::string ack_exec_id; ///< 17 of the acknowledgement
+};
+
+/// Decides whether an order may be accepted at all. Called under the
+/// ledger's lock with the order as received, before anything moves; a
+/// refusal is returned as is. This is policy -- which orders a broker is
+/// willing to take -- and it is kept apart from the bookkeeping, which is
+/// the same whatever the policy.
+using OrderAdmission = std::function<std::expected<void, LedgerError>(const NewOrder &)>;
 
 /// Broker-side truth: the authoritative record of what was executed.
 ///
@@ -120,13 +134,19 @@ struct FixtureOrder {
 /// this state, and that asymmetry is what the recovery experiment rests on.
 class BrokerLedger {
 public:
+  /// The M0 demo broker: admits exactly the fixture order and nothing else.
   explicit BrokerLedger(FixtureOrder fixture = {});
+  /// A broker with its own admission rule, used by `serve`. The ledger's
+  /// invariants are the same either way; only the question "may this order
+  /// be accepted" differs.
+  BrokerLedger(OrderIdentity identity, OrderAdmission admission);
 
   BrokerLedger(const BrokerLedger &) = delete;
   BrokerLedger &operator=(const BrokerLedger &) = delete;
 
-  /// Accepts the one order this fixture knows and returns the acknowledgement
-  /// to send. Anything else is rejected explicitly rather than tolerated.
+  /// Accepts an order the admission rule allows, and returns the
+  /// acknowledgement to send. Anything else is rejected explicitly rather
+  /// than tolerated, and so is any order after the first.
   [[nodiscard]] std::expected<ExecutionReport, LedgerError> accept(const NewOrder &order);
 
   /// Records one execution and returns the report for it.
@@ -152,8 +172,12 @@ public:
 
 private:
   mutable std::mutex mutex_;
-  FixtureOrder fixture_;
+  OrderIdentity identity_;
+  OrderAdmission admission_;
   BrokerSnapshot state_;
+  /// The order as accepted: side and quantity on every later report come
+  /// from here, never from a fixture.
+  NewOrder order_;
   /// Every report this broker has issued, by execution identity, so a
   /// reissue repeats what was actually said rather than rebuilding it.
   ///

@@ -76,8 +76,50 @@ std::string_view to_string(ApplyOutcome outcome) noexcept {
 // BrokerLedger
 // ---------------------------------------------------------------------------
 
+namespace {
+
+std::string describe(const NewOrder &order) {
+  return std::format(
+      "{} {} {} {} qty {} @ {}", order.cl_ord_id, order.symbol, to_string(order.side),
+      to_string(order.ord_type), order.order_qty,
+      order.price ? order.price->to_string() : std::string{"(no price)"});
+}
+
+/// The M0 rule: exactly the fixture order. Anything else is refused loudly
+/// rather than half-handled, so a test that drifts off the fixture fails
+/// instead of quietly measuring something else.
+OrderAdmission fixture_admission(const FixtureOrder &fixture) {
+  NewOrder expected{
+      .cl_ord_id = fixture.cl_ord_id,
+      .symbol = fixture.symbol,
+      .side = fixture.side,
+      .order_qty = fixture.order_qty,
+      .price = fixture.price,
+      .ord_type = OrdType::Limit,
+      .time_in_force = std::nullopt,
+      .exec_inst = std::nullopt,
+  };
+  return [expected = std::move(expected)](const NewOrder &order)
+             -> std::expected<void, LedgerError> {
+    if (order.cl_ord_id != expected.cl_ord_id || order.symbol != expected.symbol
+        || order.side != expected.side || order.order_qty != expected.order_qty
+        || order.price != expected.price || order.ord_type != expected.ord_type) {
+      return fail(LedgerErrorKind::unsupported_order,
+                  std::format("expected {}, got {}", describe(expected), describe(order)));
+    }
+    return {};
+  };
+}
+
+} // namespace
+
 BrokerLedger::BrokerLedger(FixtureOrder fixture)
-    : fixture_(std::move(fixture)) {}
+    : BrokerLedger(OrderIdentity{.order_id = fixture.order_id, .ack_exec_id = "ACK-001"},
+                   fixture_admission(fixture)) {}
+
+BrokerLedger::BrokerLedger(OrderIdentity identity, OrderAdmission admission)
+    : identity_(std::move(identity)),
+      admission_(std::move(admission)) {}
 
 std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder &order) {
   const std::lock_guard lock(mutex_);
@@ -86,35 +128,37 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
         LedgerErrorKind::duplicate_order,
         std::format("already holding {}", state_.cl_ord_id));
   }
-  // The fixture models one order. Anything else is refused loudly rather than
-  // half-handled, so a test that drifts off the fixture fails instead of
-  // quietly measuring something else.
-  if (order.cl_ord_id != fixture_.cl_ord_id || order.symbol != fixture_.symbol
-      || order.side != fixture_.side || order.order_qty != fixture_.order_qty
-      || order.price != fixture_.price) {
-    return fail(
-        LedgerErrorKind::unsupported_order,
-        std::format(
-            "expected {} {} {} qty {} @ {}, got {} {} {} qty {} @ {}",
-            fixture_.cl_ord_id, fixture_.symbol, to_string(fixture_.side), fixture_.order_qty,
-            fixture_.price.to_string(), order.cl_ord_id, order.symbol, to_string(order.side),
-            order.order_qty, order.price.to_string()));
+  // Admission first, then the ledger's own floor, which no admission rule
+  // can lower: an order it could not account for is refused whoever let it
+  // through.
+  if (!admission_) {
+    return fail(LedgerErrorKind::unsupported_order, "no admission rule");
+  }
+  if (auto admitted = admission_(order); !admitted) {
+    return std::unexpected(std::move(admitted.error()));
+  }
+  if (order.cl_ord_id.empty() || order.symbol.empty()) {
+    return fail(LedgerErrorKind::unsupported_order, "ClOrdID and Symbol must not be empty");
+  }
+  if (order.order_qty <= 0) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("order quantity {} is not positive", order.order_qty));
   }
 
   const ExecutionReport acknowledgement{
-      .order_id = fixture_.order_id,
-      .cl_ord_id = fixture_.cl_ord_id,
-      .exec_id = "ACK-001",
+      .order_id = identity_.order_id,
+      .cl_ord_id = order.cl_ord_id,
+      .exec_id = identity_.ack_exec_id,
       .exec_type = ExecType::New,
       .ord_status = OrdStatus::New,
-      .order_qty = fixture_.order_qty,
+      .order_qty = order.order_qty,
       .last_qty = std::nullopt,
       .last_px = std::nullopt,
       .cum_qty = 0,
-      .leaves_qty = fixture_.order_qty,
+      .leaves_qty = order.order_qty,
       .avg_px = Price{},
-      .symbol = fixture_.symbol,
-      .side = fixture_.side,
+      .symbol = order.symbol,
+      .side = order.side,
       .poss_dup = false,
   };
   // `issued_` is the register of execution identities this broker has spent,
@@ -126,13 +170,14 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
         std::format("{} has already been issued", acknowledgement.exec_id));
   }
 
+  order_ = order;
   state_.order_accepted = true;
-  state_.cl_ord_id = fixture_.cl_ord_id;
-  state_.order_id = fixture_.order_id;
-  state_.symbol = fixture_.symbol;
-  state_.original_qty = fixture_.order_qty;
+  state_.cl_ord_id = order.cl_ord_id;
+  state_.order_id = identity_.order_id;
+  state_.symbol = order.symbol;
+  state_.original_qty = order.order_qty;
   state_.executed_qty = 0;
-  state_.leaves_qty = fixture_.order_qty;
+  state_.leaves_qty = order.order_qty;
   state_.order_status = OrdStatus::New;
   state_.last_reported_cum_qty = 0;
   return acknowledgement;
@@ -198,7 +243,7 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
       .leaves_qty = leaves,
       .avg_px = *avg_px,
       .symbol = state_.symbol,
-      .side = Side::Buy,
+      .side = order_.side,
       .poss_dup = false,
   };
 

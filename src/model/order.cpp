@@ -95,6 +95,14 @@ std::string_view to_string(Side side) noexcept {
   return "unknown";
 }
 
+std::string_view to_string(OrdType type) noexcept {
+  switch (type) {
+  case OrdType::Market: return "Market";
+  case OrdType::Limit:  return "Limit";
+  }
+  return "unknown";
+}
+
 std::string_view to_string(ExecType type) noexcept {
   switch (type) {
   case ExecType::New:   return "New";

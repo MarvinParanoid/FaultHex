@@ -238,7 +238,7 @@ Progress drive_common(Topology &topology, Clock::time_point deadline) {
   evidence.note("order_sent", {{"cl_ord_id", order.cl_ord_id},
                                {"symbol", order.symbol},
                                {"order_qty", order.order_qty},
-                               {"price", order.price.to_string()}});
+                               {"price", order.price ? order.price->to_string() : ""}});
 
   if (!broker.wait_order(remaining(deadline))) {
     return std::unexpected("the broker never received the order");

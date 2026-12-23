@@ -87,11 +87,22 @@ FIX44::NewOrderSingle to_fix(const model::NewOrder &order) {
       FIX::ClOrdID(order.cl_ord_id),
       FIX::Side(FIX::Side_BUY),
       FIX::TransactTime(FIX::UtcTimeStamp::now()),
-      FIX::OrdType(FIX::OrdType_LIMIT));
+      FIX::OrdType(order.ord_type == model::OrdType::Market ? FIX::OrdType_MARKET
+                                                            : FIX::OrdType_LIMIT));
   message.set(FIX::HandlInst(FIX::HandlInst_AUTOMATED_EXECUTION_NO_INTERVENTION));
   message.set(FIX::Symbol(order.symbol));
   message.setField(FIX::FIELD::OrderQty, std::to_string(order.order_qty));
-  message.setField(FIX::FIELD::Price, order.price.to_string());
+  // Absent means absent: a market order goes out with no tag 44 at all,
+  // never with 44=0.
+  if (order.price) {
+    message.setField(FIX::FIELD::Price, order.price->to_string());
+  }
+  if (order.time_in_force) {
+    message.setField(FIX::FIELD::TimeInForce, *order.time_in_force);
+  }
+  if (order.exec_inst) {
+    message.setField(FIX::FIELD::ExecInst, *order.exec_inst);
+  }
   return message;
 }
 
@@ -122,7 +133,10 @@ std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &m
   if (!ord_type) {
     return std::unexpected(ord_type.error());
   }
-  if (*ord_type != FIX::OrdType_LIMIT) {
+  switch (*ord_type) {
+  case FIX::OrdType_MARKET: order.ord_type = model::OrdType::Market; break;
+  case FIX::OrdType_LIMIT:  order.ord_type = model::OrdType::Limit; break;
+  default:
     return bad(std::format("OrdType '{}' is not modelled by this fixture", *ord_type));
   }
 
@@ -132,11 +146,22 @@ std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &m
   }
   order.order_qty = *qty;
 
-  const auto limit = price(message, FIX::FIELD::Price);
-  if (!limit) {
-    return std::unexpected(limit.error());
+  // Price is read when present and left absent when not. Whether a limit
+  // order without one is acceptable is the broker's policy to decide, with
+  // the order in hand -- not a parse failure that loses the order.
+  if (message.isSetField(FIX::FIELD::Price)) {
+    const auto limit = price(message, FIX::FIELD::Price);
+    if (!limit) {
+      return std::unexpected(limit.error());
+    }
+    order.price = *limit;
   }
-  order.price = *limit;
+  if (message.isSetField(FIX::FIELD::TimeInForce)) {
+    order.time_in_force = message.getField(FIX::FIELD::TimeInForce);
+  }
+  if (message.isSetField(FIX::FIELD::ExecInst)) {
+    order.exec_inst = message.getField(FIX::FIELD::ExecInst);
+  }
   return order;
 }
 

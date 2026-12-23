@@ -32,7 +32,9 @@ TEST_CASE("the baseline order, ack and partial fill cross the relay", "[experime
   CHECK(received->order_qty == 100);
   // The price survived the round trip exactly. A double would not guarantee
   // this, which is why none is used.
-  CHECK(received->price.to_string() == "10.00");
+  REQUIRE(received->price.has_value()); // a limit order: the price is present
+  CHECK(received->price->to_string() == "10.00");
+  CHECK(received->ord_type == faulthex::model::OrdType::Limit);
 
   // --- the acknowledgement ----------------------------------------------
   REQUIRE(fx.broker().acknowledge().has_value());

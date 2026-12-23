@@ -74,6 +74,12 @@ enum class Side : std::uint8_t {
   Buy, ///< FIX 54=1
 };
 
+/// The order types the fixture accepts (FIX 40).
+enum class OrdType : std::uint8_t {
+  Market, ///< 40=1: executed at the profile's price; carries no limit
+  Limit,  ///< 40=2: carries a limit price (44)
+};
+
 /// The subset of ExecType(150) the M0 fixture produces.
 enum class ExecType : std::uint8_t {
   New,   ///< 150=0
@@ -93,16 +99,26 @@ enum class OrdStatus : std::uint8_t {
 };
 
 [[nodiscard]] std::string_view to_string(Side side) noexcept;
+[[nodiscard]] std::string_view to_string(OrdType type) noexcept;
 [[nodiscard]] std::string_view to_string(ExecType type) noexcept;
 [[nodiscard]] std::string_view to_string(OrdStatus status) noexcept;
 
 /// NewOrderSingle, reduced to what the fixture accepts.
+///
+/// `price` is optional because a market order has none, and an absent price
+/// is not a price of zero: a limit of 0.00 is a statement about the order,
+/// its absence is the lack of one. TimeInForce and ExecInst are recorded as
+/// received -- raw FIX values -- so that evidence can say what was asked for;
+/// whether a value is acceptable is a policy question, not a model one.
 struct NewOrder {
-  std::string cl_ord_id; ///< 11
-  std::string symbol;    ///< 55
-  Side side{Side::Buy};  ///< 54
-  Quantity order_qty{};  ///< 38
-  Price price;           ///< 44
+  std::string cl_ord_id;               ///< 11
+  std::string symbol;                  ///< 55
+  Side side{Side::Buy};                ///< 54
+  Quantity order_qty{};                ///< 38
+  std::optional<Price> price{};        ///< 44, absent on a market order
+  OrdType ord_type{OrdType::Limit};    ///< 40
+  std::optional<std::string> time_in_force{}; ///< 59, as received
+  std::optional<std::string> exec_inst{};     ///< 18, as received
 
   friend bool operator==(const NewOrder &, const NewOrder &) = default;
 };
@@ -133,7 +149,7 @@ struct ExecutionReport {
 };
 
 enum class LedgerErrorKind : std::uint8_t {
-  unsupported_order,      ///< not the one synthetic order this fixture accepts
+  unsupported_order,      ///< refused by the ledger's admission rule
   duplicate_order,        ///< the fixture already holds an order
   unknown_order,          ///< a report arrived for an order never sent
   unsupported_report,     ///< an ExecType the fixture does not model
