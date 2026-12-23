@@ -8,9 +8,14 @@
 #include "faulthex/build_info.hpp"
 #include "faulthex/exit_code.hpp"
 #include "faulthex/experiment/scenario.hpp"
+#include "faulthex/serve/config.hpp"
+#include "faulthex/serve/runner.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <charconv>
+#include <csignal>
+#include <cstdio>
 #include <chrono>
 #include <expected>
 #include <filesystem>
@@ -20,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -32,6 +38,8 @@ constexpr std::string_view kUsage =
     "\n"
     "Usage:\n"
     "  faulthex demo <scenario> --out DIR [--client MODE] [--timeout SECONDS]\n"
+    "  faulthex serve --config FILE --out DIR\n"
+    "  faulthex serve --help\n"
     "  faulthex --version\n"
     "  faulthex --help\n"
     "\n"
@@ -62,11 +70,63 @@ constexpr std::string_view kUsage =
     "  summary.json   the verdict and every check behind it\n"
     "  quickfix/      the two engines' own stores and logs\n"
     "\n"
+    "Serve:\n"
+    "  A local FIX 4.4 acceptor on 127.0.0.1 for your own synthetic initiator.\n"
+    "  See 'faulthex serve --help'.\n"
+    "\n"
     "Exit codes:\n"
     "  0   PASS   required evidence collected, invariants hold\n"
     "  1   FAIL   required evidence collected, business invariant violated\n"
     "  2   ERROR  I/O, timeout, missing evidence, inconclusive run\n"
     "  64  USAGE  invalid command line or configuration\n";
+
+constexpr std::string_view kServeUsage =
+    "faulthex serve - a broker-only FIX 4.4 acceptor for one external initiator\n"
+    "\n"
+    "Usage:\n"
+    "  faulthex serve --config FILE --out DIR\n"
+    "\n"
+    "Listens on 127.0.0.1 at the configured port and waits for the configured\n"
+    "initiator to log on. The first NewOrderSingle the profile accepts is\n"
+    "answered with an ExecutionReport New and an ExecutionReport Filled at the\n"
+    "profile's price; the run then waits for the initiator's Logout.\n"
+    "\n"
+    "Only synthetic sessions on the local machine are in scope. All FIX traffic\n"
+    "is stored in the run directory (QuickFIX store and logs): never use real\n"
+    "credentials, accounts or identifiers.\n"
+    "\n"
+    "Options:\n"
+    "  --config FILE  the serve configuration (JSON). Checked before anything\n"
+    "                 listens; see examples/serve/new-then-fill.json.\n"
+    "  --out DIR      the run's directory. Required. Refused if it exists and\n"
+    "                 is not empty, or is in use by another run.\n"
+    "\n"
+    "Artifacts written to --out:\n"
+    "  config.json    the configuration as understood (normalized)\n"
+    "  manifest.json  what was run, against which pinned dependencies\n"
+    "  events.jsonl   every evidence event, in order, with ids\n"
+    "  summary.json   the simulator verdict, the session, the order, the\n"
+    "                 reports issued, the broker ledger, every check\n"
+    "  quickfix/      the acceptor's own store and logs\n"
+    "\n"
+    "Verdicts:\n"
+    "  Simulator result          PASS / FAIL / ERROR, about the simulator\n"
+    "  External business verdict always NOT EVALUATED: serve does not observe\n"
+    "                            how your application handled the reports\n"
+    "\n"
+    "Exit codes:\n"
+    "  0   PASS   the simulator completed its profile\n"
+    "  1   FAIL   the initiator violated the profile or the protocol\n"
+    "              (incompatible order, second order, a reject)\n"
+    "  2   ERROR  no verdict: listen failure, timeout, lost connection,\n"
+    "              internal or artifact failure\n"
+    "  64  USAGE  invalid command line, configuration or output directory\n";
+
+/// Set by SIGINT / SIGTERM; the serve run notices it and ends as
+/// `interrupted`, writing its artifacts first.
+std::atomic<bool> g_stop_requested{false};
+
+extern "C" void request_stop(int) { g_stop_requested.store(true); }
 
 /// A usage error carries the message the user needs; nothing else is printed.
 struct Usage {
@@ -189,6 +249,120 @@ void report(const experiment::Outcome &outcome) {
   }
 }
 
+std::string upper(std::string_view text) {
+  std::string out{text};
+  for (char &c : out) {
+    c = c == '_' ? ' ' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+struct ServeArgs {
+  std::filesystem::path config;
+  std::filesystem::path out;
+};
+
+std::expected<ServeArgs, Usage> parse_serve(const std::vector<std::string_view> &args) {
+  ServeArgs parsed;
+  bool config_given = false;
+  bool out_given = false;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    const auto flag = args[i];
+    if (i + 1 >= args.size() && (flag == "--config" || flag == "--out")) {
+      return std::unexpected(Usage{std::format("{} needs a value", flag)});
+    }
+    if (flag == "--config" && !config_given) {
+      parsed.config = std::filesystem::path{args[++i]};
+      config_given = true;
+    } else if (flag == "--out" && !out_given) {
+      parsed.out = std::filesystem::path{args[++i]};
+      out_given = true;
+    } else if (flag == "--config" || flag == "--out") {
+      return std::unexpected(Usage{std::format("{} given twice", flag)});
+    } else {
+      return std::unexpected(Usage{std::format("unrecognised option '{}'", flag)});
+    }
+  }
+  if (!config_given) {
+    return std::unexpected(Usage{"--config FILE is required"});
+  }
+  if (!out_given) {
+    return std::unexpected(Usage{"--out DIR is required"});
+  }
+  return parsed;
+}
+
+/// Prints and flushes, so that a process reading this one's stdout through
+/// a pipe sees "Listening" when it happens, not when the buffer fills.
+void line(std::string_view text) {
+  std::println("{}", text);
+  std::fflush(stdout);
+}
+
+int run_serve(const std::vector<std::string_view> &args) {
+  if (args.size() == 2 && (args[1] == "--help" || args[1] == "-h")) {
+    std::print("{}", kServeUsage);
+    return faulthex::to_int(ExitCode::pass);
+  }
+  const auto parsed = parse_serve(args);
+  if (!parsed) {
+    std::println(stderr, "faulthex serve: {}", parsed.error().message);
+    std::print(stderr, "{}", kServeUsage);
+    return faulthex::to_int(ExitCode::usage);
+  }
+  const auto config = faulthex::serve::load_config(parsed->config);
+  if (!config) {
+    const auto &error = config.error();
+    std::println(stderr, "faulthex serve: configuration {}: {}{}{}", parsed->config.string(),
+                 error.parameter, error.parameter.empty() ? "" : " ", error.message);
+    return faulthex::to_int(ExitCode::usage);
+  }
+
+  g_stop_requested.store(false);
+  std::signal(SIGINT, request_stop);
+  std::signal(SIGTERM, request_stop);
+
+  // The banner is printed with the run's first line, so that a refused
+  // output directory -- a usage error, before any run -- prints none.
+  bool started = false;
+  const auto banner = [&] {
+    if (!std::exchange(started, true)) {
+      line("FaultHex");
+      line("Mode: serve");
+      line(std::format("Profile: {}", config->profile.name));
+      line("");
+    }
+  };
+
+  const faulthex::serve::ServeOptions options{.config = *config,
+                                              .config_file = parsed->config,
+                                              .out = parsed->out,
+                                              .stop_requested = &g_stop_requested};
+  const auto outcome = faulthex::serve::serve(options, [&](std::string_view text) {
+    banner();
+    line(text);
+  });
+  if (outcome.refused_output) {
+    std::println(stderr, "faulthex serve: {}", outcome.summary);
+    return faulthex::to_int(ExitCode::usage);
+  }
+  banner();
+
+  line("");
+  for (const auto &check : outcome.checks) {
+    if (!check.satisfied) {
+      line(std::format("  [XX] {:<9} {:<32} {}", to_string(check.kind), check.id, check.observed));
+    }
+  }
+  line(std::format("Termination: {}", to_string(outcome.termination)));
+  line(std::format("Simulator result: {}", upper_name(outcome.simulator)));
+  line(std::format("External business verdict: {}", upper(to_string(outcome.external_business))));
+  line(outcome.summary);
+  line("");
+  line(std::format("Artifacts: {}", outcome.artifacts.string()));
+  return faulthex::to_int(to_exit_code(outcome.simulator));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -204,6 +378,10 @@ int main(int argc, char **argv) {
       std::print("{}", kUsage);
       return faulthex::to_int(ExitCode::pass);
     }
+  }
+
+  if (!args.empty() && args[0] == "serve") {
+    return run_serve(args);
   }
 
   const auto options = parse(args);

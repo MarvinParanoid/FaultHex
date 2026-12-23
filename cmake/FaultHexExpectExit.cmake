@@ -6,6 +6,10 @@
 #
 # Usage:
 #   cmake -DFAULTHEX_EXPECT_EXIT=<n> -DFAULTHEX_COMMAND=<cmd;arg;...> -P FaultHexExpectExit.cmake
+#
+# Optional, checked in addition to the exit code, never instead of it:
+#   FAULTHEX_EXPECT_STATUS  the status summary.json in FAULTHEX_CLEAN_DIR must state
+#   FAULTHEX_EXPECT_OUTPUT  a regular expression stdout or stderr must match
 
 if(NOT DEFINED FAULTHEX_EXPECT_EXIT)
   message(FATAL_ERROR "FAULTHEX_EXPECT_EXIT is required")
@@ -46,5 +50,15 @@ if(DEFINED FAULTHEX_EXPECT_STATUS)
   string(JSON status GET "${summary_text}" "status")
   if(NOT status STREQUAL FAULTHEX_EXPECT_STATUS)
     message(FATAL_ERROR "summary.json says '${status}', expected '${FAULTHEX_EXPECT_STATUS}'")
+  endif()
+endif()
+
+# What the user was told, where the exit code alone cannot say which refusal
+# it was (every usage and configuration error is 64).
+if(DEFINED FAULTHEX_EXPECT_OUTPUT)
+  if(NOT "${out}${err}" MATCHES "${FAULTHEX_EXPECT_OUTPUT}")
+    message(STATUS "stdout:\n${out}")
+    message(STATUS "stderr:\n${err}")
+    message(FATAL_ERROR "the output does not match '${FAULTHEX_EXPECT_OUTPUT}'")
   endif()
 endif()

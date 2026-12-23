@@ -41,4 +41,4 @@ add_subdirectory(serve)
 
 add_executable(faulthex cli/main.cpp)
 faulthex_add_target_defaults(faulthex)
-target_link_libraries(faulthex PRIVATE faulthex::build_info faulthex::experiment)
+target_link_libraries(faulthex PRIVATE faulthex::build_info faulthex::experiment faulthex::serve)

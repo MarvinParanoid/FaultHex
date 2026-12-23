@@ -79,6 +79,52 @@ add_test(NAME cli.error.deadline_is_not_a_verdict COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(cli.error.deadline_is_not_a_verdict PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 
+# `faulthex serve`: the command-line and configuration contract. Every refusal
+# here is 64 and happens before anything listens; the message names what was
+# wrong, so each test also asserts the message. A run that would listen is
+# not started from here: the serve runs are in the integration tests, on
+# ephemeral ports.
+function(faulthex_add_serve_usage_test name expected_output)
+  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND}
+    -DFAULTHEX_EXPECT_EXIT=64
+    "-DFAULTHEX_EXPECT_OUTPUT=${expected_output}"
+    "-DFAULTHEX_COMMAND=$<TARGET_FILE:faulthex>;serve;${ARGN}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexExpectExit.cmake"
+  )
+  set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+endfunction()
+
+set(FAULTHEX_SERVE_EXAMPLE "${PROJECT_SOURCE_DIR}/examples/serve/new-then-fill.json")
+set(FAULTHEX_SERVE_BAD "${CMAKE_CURRENT_SOURCE_DIR}/data/serve")
+set(FAULTHEX_SERVE_UNUSED "${CMAKE_CURRENT_BINARY_DIR}/serve-unused")
+
+faulthex_add_cli_test(cli.serve.help 0 serve --help)
+faulthex_add_serve_usage_test(cli.serve.usage.no_arguments "--config FILE is required")
+faulthex_add_serve_usage_test(cli.serve.usage.missing_out "--out DIR is required"
+  --config ${FAULTHEX_SERVE_EXAMPLE})
+faulthex_add_serve_usage_test(cli.serve.usage.missing_value "--out needs a value"
+  --config ${FAULTHEX_SERVE_EXAMPLE} --out)
+faulthex_add_serve_usage_test(cli.serve.usage.duplicate_option "--config given twice"
+  --config ${FAULTHEX_SERVE_EXAMPLE} --config ${FAULTHEX_SERVE_EXAMPLE} --out ${FAULTHEX_SERVE_UNUSED})
+faulthex_add_serve_usage_test(cli.serve.usage.unknown_option "unrecognised option '--port'"
+  --config ${FAULTHEX_SERVE_EXAMPLE} --out ${FAULTHEX_SERVE_UNUSED} --port 1)
+faulthex_add_serve_usage_test(cli.serve.config.missing_file "not a readable file"
+  --config ${FAULTHEX_SERVE_BAD}/does-not-exist.json --out ${FAULTHEX_SERVE_UNUSED})
+faulthex_add_serve_usage_test(cli.serve.config.malformed "not valid JSON \\(syntax error at byte"
+  --config ${FAULTHEX_SERVE_BAD}/malformed.json --out ${FAULTHEX_SERVE_UNUSED})
+faulthex_add_serve_usage_test(cli.serve.config.invalid_port "session.listen_port must be between 1 and 65535"
+  --config ${FAULTHEX_SERVE_BAD}/invalid-port.json --out ${FAULTHEX_SERVE_UNUSED})
+faulthex_add_serve_usage_test(cli.serve.config.unknown_key "session.password is not a known parameter"
+  --config ${FAULTHEX_SERVE_BAD}/unknown-key.json --out ${FAULTHEX_SERVE_UNUSED})
+faulthex_add_serve_usage_test(cli.serve.config.number_for_decimal "profile.fill_price must be a string"
+  --config ${FAULTHEX_SERVE_BAD}/number-price.json --out ${FAULTHEX_SERVE_UNUSED})
+# A previous run's directory is never reused, and a path that cannot be a
+# directory is refused -- both before anything listens.
+faulthex_add_serve_usage_test(cli.serve.out.non_empty "already exists and is not empty"
+  --config ${FAULTHEX_SERVE_EXAMPLE} --out ${PROJECT_SOURCE_DIR})
+faulthex_add_serve_usage_test(cli.serve.out.below_a_file "cannot create"
+  --config ${FAULTHEX_SERVE_EXAMPLE} --out ${CMAKE_CURRENT_BINARY_DIR}/cli-blocker/serve)
+
 # Output content, separate from the exit code.
 add_test(NAME cli.version_reports_pins COMMAND faulthex --version)
 set_tests_properties(cli.version_reports_pins PROPERTIES

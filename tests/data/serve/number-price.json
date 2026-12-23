@@ -1,0 +1,29 @@
+{
+  "session": {
+    "begin_string": "FIX.4.4",
+    "sender_comp_id": "SIM_BROKER",
+    "target_comp_id": "SIM_INITIATOR",
+    "listen_port": 19876,
+    "allow_user_defined_fields": true,
+    "check_latency": true
+  },
+  "profile": {
+    "name": "new-then-fill",
+    "accept": {
+      "sides": [
+        "buy"
+      ],
+      "ord_types": [
+        "market",
+        "limit"
+      ],
+      "max_qty": "1000"
+    },
+    "fill_price": 100.0
+  },
+  "timeouts_seconds": {
+    "logon": 600,
+    "order": 600,
+    "logout": 60
+  }
+}
