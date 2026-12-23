@@ -51,6 +51,49 @@ BrokerEngine::BrokerEngine(std::string settings, model::FixtureOrder fixture)
     : ledger_(std::move(fixture)),
       impl_(std::make_unique<Impl>(settings)) {}
 
+BrokerEngine::BrokerEngine(std::string settings, model::OrderIdentity identity,
+                           model::OrderAdmission admission)
+    : ledger_(std::move(identity), std::move(admission)),
+      impl_(std::make_unique<Impl>(settings)) {}
+
+void BrokerEngine::bump() {
+  generation_ += 1;
+  condition_.notify_all();
+}
+
+std::uint64_t BrokerEngine::generation() const {
+  return with_lock([this] { return generation_; });
+}
+
+bool BrokerEngine::wait_change(std::uint64_t seen, std::chrono::milliseconds timeout) const {
+  return wait_for([&] { return generation_ != seen; }, timeout);
+}
+
+std::vector<InboundOrder> BrokerEngine::inbound_orders() const {
+  return with_lock([this] { return inbound_; });
+}
+
+std::optional<LogonDetails> BrokerEngine::logon_details() const {
+  return with_lock([this] { return logon_; });
+}
+
+bool BrokerEngine::logged_on() const {
+  return with_lock([this] { return logged_on_; });
+}
+
+std::expected<void, std::string> BrokerEngine::logout(const std::string &reason) {
+  const auto id = with_lock([this] { return session_; });
+  if (!id) {
+    return std::unexpected("no session has been created");
+  }
+  FIX::Session *session = FIX::Session::lookupSession(*id);
+  if (session == nullptr) {
+    return std::unexpected("the session is no longer registered");
+  }
+  session->logout(reason);
+  return {};
+}
+
 BrokerEngine::~BrokerEngine() { stop(); }
 
 std::expected<StartedBroker, std::string> start_broker(
@@ -190,23 +233,61 @@ std::optional<model::NewOrder> BrokerEngine::received_order() const {
 void BrokerEngine::onCreate(const FIX::SessionID &id) {
   const std::lock_guard lock(mutex_);
   session_ = id;
-  condition_.notify_all();
+  bump();
 }
 
 void BrokerEngine::onLogon(const FIX::SessionID &id) {
   const std::lock_guard lock(mutex_);
   session_ = id;
   counters_.logons += 1;
-  condition_.notify_all();
+  logged_on_ = true;
+  bump();
 }
 
 void BrokerEngine::onLogout(const FIX::SessionID &) {
   const std::lock_guard lock(mutex_);
   counters_.logouts += 1;
-  condition_.notify_all();
+  logged_on_ = false;
+  bump();
 }
 
-void BrokerEngine::toAdmin(FIX::Message &, const FIX::SessionID &) {}
+namespace {
+
+std::string msg_type_of(const FIX::Message &message) {
+  const auto &header = message.getHeader();
+  return header.isSetField(FIX::FIELD::MsgType) ? header.getField(FIX::FIELD::MsgType)
+                                                : std::string{};
+}
+
+bool flag_set(const FIX::FieldMap &fields, int tag) {
+  return fields.isSetField(tag) && fields.getField(tag) == "Y";
+}
+
+std::uint64_t seq_num_of(const FIX::Message &message) {
+  const auto &header = message.getHeader();
+  if (header.isSetField(FIX::FIELD::MsgSeqNum)) {
+    if (const auto parsed = parse_quantity(header.getField(FIX::FIELD::MsgSeqNum)); parsed) {
+      return static_cast<std::uint64_t>(*parsed);
+    }
+  }
+  return 0;
+}
+
+} // namespace
+
+void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
+  // Read-only: what the session engine is about to send on its own account.
+  const auto type = msg_type_of(message);
+  const std::lock_guard lock(mutex_);
+  if (type == FIX::MsgType_Logout) {
+    counters_.logouts_sent += 1;
+  } else if (type == FIX::MsgType_Reject) {
+    counters_.session_rejects_sent += 1;
+  } else {
+    return; // nothing a waiter cares about
+  }
+  bump();
+}
 
 void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
   // QuickFIX routes retransmissions through toApp as well as original sends,
@@ -239,13 +320,18 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
     }
   }
 
+  const bool business_reject = msg_type_of(message) == FIX::MsgType_BusinessMessageReject;
+
   const std::lock_guard lock(mutex_);
   counters_.app_messages_out += 1;
+  if (business_reject) {
+    counters_.business_rejects_sent += 1;
+  }
   if (poss_dup) {
     counters_.app_messages_resent += 1;
     resent_.push_back(std::move(record));
   }
-  condition_.notify_all();
+  bump();
 }
 
 std::vector<ResentMessage> BrokerEngine::resent() const {
@@ -260,11 +346,32 @@ bool BrokerEngine::wait_logons(std::size_t count, std::chrono::milliseconds time
   return wait_for([&] { return counters_.logons >= count; }, timeout);
 }
 
-void BrokerEngine::fromAdmin(const FIX::Message &, const FIX::SessionID &)
+void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &)
     EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon) {
+  const auto type = msg_type_of(message);
+  std::optional<LogonDetails> logon;
+  if (type == FIX::MsgType_Logon) {
+    LogonDetails details;
+    if (message.isSetField(FIX::FIELD::HeartBtInt)) {
+      if (const auto parsed = parse_quantity(message.getField(FIX::FIELD::HeartBtInt)); parsed) {
+        details.heartbeat_seconds = static_cast<int>(*parsed);
+      }
+    }
+    details.reset_seq_num = flag_set(message, FIX::FIELD::ResetSeqNumFlag);
+    details.seq_num = seq_num_of(message);
+    logon = details;
+  }
+
   const std::lock_guard lock(mutex_);
   counters_.admin_messages_in += 1;
-  condition_.notify_all();
+  if (logon) {
+    logon_ = logon;
+  } else if (type == FIX::MsgType_Logout) {
+    counters_.logouts_received += 1;
+  } else if (type == FIX::MsgType_Reject) {
+    counters_.session_rejects_received += 1;
+  }
+  bump();
 }
 
 void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id)
@@ -273,28 +380,49 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
         FIX::IncorrectDataFormat,
         FIX::IncorrectTagValue,
         FIX::UnsupportedMessageType) {
-  // Copy, record, notify. Nothing is sent from here: the reply is the test's
-  // decision, issued from its own thread.
+  // Copy, record, notify. Nothing is sent from here: the reply is the
+  // caller's decision, issued from its own thread.
   const auto msg_type = message.getHeader().getField(FIX::FIELD::MsgType);
-  auto parsed = msg_type == "D" ? from_fix_order(message)
-                                : std::expected<model::NewOrder, std::string>{std::unexpect,
-                                                                              std::format(
-                                                                                  "MsgType {} is "
-                                                                                  "not modelled "
-                                                                                  "by this fixture",
-                                                                                  msg_type)};
+  if (msg_type != FIX::MsgType_NewOrderSingle) {
+    const bool business_reject = msg_type == FIX::MsgType_BusinessMessageReject;
+    {
+      const std::lock_guard lock(mutex_);
+      counters_.app_messages_in += 1;
+      session_ = id;
+      if (business_reject) {
+        counters_.business_rejects_received += 1;
+      } else {
+        counters_.unsupported_messages_in += 1;
+        errors_.push_back(std::format("MsgType {} is not modelled by this fixture", msg_type));
+      }
+      bump();
+    }
+    if (!business_reject) {
+      // QuickFIX answers this with a BusinessMessageReject (380=3), which is
+      // the standard answer to a message type the application does not
+      // support. Thrown outside the lock.
+      throw FIX::UnsupportedMessageType(msg_type);
+    }
+    return;
+  }
+
+  InboundOrder inbound{.order = from_fix_order(message),
+                       .poss_dup = flag_set(message.getHeader(), FIX::FIELD::PossDupFlag),
+                       .poss_resend = flag_set(message.getHeader(), FIX::FIELD::PossResend),
+                       .seq_num = seq_num_of(message)};
 
   const std::lock_guard lock(mutex_);
   counters_.app_messages_in += 1;
   session_ = id;
-  if (!parsed) {
-    errors_.push_back(std::move(parsed.error()));
+  if (!inbound.order) {
+    errors_.push_back(inbound.order.error());
   } else if (order_) {
-    errors_.push_back(std::format("a second order arrived: {}", parsed->cl_ord_id));
+    errors_.push_back(std::format("a second order arrived: {}", inbound.order->cl_ord_id));
   } else {
-    order_ = std::move(*parsed);
+    order_ = *inbound.order;
   }
-  condition_.notify_all();
+  inbound_.push_back(std::move(inbound));
+  bump();
 }
 
 // ---------------------------------------------------------------------------

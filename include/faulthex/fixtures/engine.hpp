@@ -50,6 +50,37 @@ struct EngineCounters {
   /// anything the relay observed.
   std::size_t app_messages_resent{};
   std::size_t admin_messages_in{};
+  /// Logout messages, by direction. Which came first says who ended the
+  /// session; a session that ended with neither was lost, not logged out.
+  std::size_t logouts_received{};
+  std::size_t logouts_sent{};
+  /// Session-level Reject (35=3) and BusinessMessageReject (35=j), by
+  /// direction. A reject this engine sent was QuickFIX refusing something
+  /// the counterparty sent; one it received is the counterparty refusing
+  /// something of ours.
+  std::size_t session_rejects_sent{};
+  std::size_t session_rejects_received{};
+  std::size_t business_rejects_sent{};
+  std::size_t business_rejects_received{};
+  /// Application messages of a type the broker does not handle. Each one is
+  /// answered by QuickFIX with a BusinessMessageReject.
+  std::size_t unsupported_messages_in{};
+};
+
+/// One NewOrderSingle as it reached the application: the order, or why it
+/// could not be read as one, and the delivery flags it carried.
+struct InboundOrder {
+  std::expected<model::NewOrder, std::string> order;
+  bool poss_dup{};    ///< 43=Y in the header
+  bool poss_resend{}; ///< 97=Y in the header
+  std::uint64_t seq_num{};
+};
+
+/// What the counterparty's Logon proposed.
+struct LogonDetails {
+  int heartbeat_seconds{};  ///< 108
+  bool reset_seq_num{};     ///< 141=Y
+  std::uint64_t seq_num{};  ///< 34 of the Logon
 };
 
 /// An outbound application message the engine retransmitted by itself.
@@ -101,6 +132,10 @@ protected:
 class BrokerEngine : public FIX::Application, public Waitable {
 public:
   BrokerEngine(std::string settings, model::FixtureOrder fixture = {});
+  /// A broker whose ledger takes orders by `admission` rather than by
+  /// matching a fixture -- the serve broker.
+  BrokerEngine(std::string settings, model::OrderIdentity identity,
+               model::OrderAdmission admission);
   ~BrokerEngine() override;
 
   BrokerEngine(const BrokerEngine &) = delete;
@@ -144,6 +179,27 @@ public:
   /// second logon, so this is how a test waits for one.
   [[nodiscard]] bool wait_logons(std::size_t count, std::chrono::milliseconds timeout) const;
 
+  /// Every NewOrderSingle the application received, in order, the first
+  /// included. `received_order()` is still the first one only.
+  [[nodiscard]] std::vector<InboundOrder> inbound_orders() const;
+  /// The most recent Logon the counterparty sent, if any.
+  [[nodiscard]] std::optional<LogonDetails> logon_details() const;
+  /// Whether the session is logged on right now: a Logon happened and no
+  /// Logout or disconnect has followed it.
+  [[nodiscard]] bool logged_on() const;
+
+  /// Asks QuickFIX to end the session with a Logout. Returns once the request
+  /// is made; the counterparty's answer arrives as a callback.
+  [[nodiscard]] std::expected<void, std::string> logout(const std::string &reason);
+
+  /// Every callback bumps this. A waiter reads it, inspects whatever state
+  /// it cares about, and then waits for it to move -- no polling, and no
+  /// event lost between the inspection and the wait.
+  [[nodiscard]] std::uint64_t generation() const;
+  /// Blocks until the generation differs from `seen` or the timeout passes.
+  /// True if it moved.
+  [[nodiscard]] bool wait_change(std::uint64_t seen, std::chrono::milliseconds timeout) const;
+
   // FIX::Application
   void onCreate(const FIX::SessionID &) override;
   void onLogon(const FIX::SessionID &) override;
@@ -163,6 +219,8 @@ public:
 private:
   struct Impl;
   [[nodiscard]] std::expected<void, std::string> send(const model::ExecutionReport &report);
+  /// Under the lock: records that something happened, and wakes waiters.
+  void bump();
 
   model::BrokerLedger ledger_;
   std::unique_ptr<Impl> impl_;
@@ -171,6 +229,10 @@ private:
   std::vector<ResentMessage> resent_;
   std::optional<FIX::SessionID> session_;
   std::optional<model::NewOrder> order_;
+  std::vector<InboundOrder> inbound_;
+  std::optional<LogonDetails> logon_;
+  bool logged_on_{};
+  std::uint64_t generation_{};
 };
 
 /// A started broker and the port it is listening on.

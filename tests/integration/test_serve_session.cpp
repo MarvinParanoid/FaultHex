@@ -1,0 +1,322 @@
+// P1.1-B -- what the pinned QuickFIX actually does with an external
+// initiator's orders under the serve acceptor's settings.
+//
+// These are not a description of what QuickFIX is supposed to do; they pin
+// what this build does: which variants of a NewOrderSingle reach the broker
+// application, which ones the session layer refuses before it, and what the
+// broker records about each. Real loopback sockets, the stock FIX 4.4
+// dictionary with validation on, and an initiator that shares no mapping code
+// with the broker.
+
+#include "synthetic_initiator.hpp"
+
+#include "faulthex/fixtures/engine.hpp"
+#include "faulthex/fixtures/run_directory.hpp"
+#include "faulthex/fixtures/session_config.hpp"
+#include "faulthex/serve/profile.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+using namespace std::chrono_literals;
+using namespace faulthex;
+using faulthex::test::SyntheticInitiator;
+
+namespace {
+
+constexpr auto kTimeout = 20s;
+
+/// Waits until `pred` -- which may call any of the broker's locking
+/// accessors -- holds. It reads the generation first and then waits for it
+/// to move, so an event between the check and the wait is not lost.
+template <typename Pred>
+bool eventually(const fixtures::BrokerEngine &broker, Pred pred, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    const auto seen = broker.generation();
+    if (pred()) {
+      return true;
+    }
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (left <= 0ms || !broker.wait_change(seen, left)) {
+      return pred();
+    }
+  }
+}
+
+serve::Profile profile() {
+  return serve::Profile{
+      .name = std::string{serve::kNewThenFill},
+      .accept = serve::AcceptRules{.sides = {model::Side::Buy},
+                                   .ord_types = {model::OrdType::Market, model::OrdType::Limit},
+                                   .max_qty = 1000},
+      .fill_price = model::Price::from_scaled(10'000),
+  };
+}
+
+/// A serve broker and a synthetic initiator, logged on to each other.
+struct Session {
+  explicit Session(bool allow_user_defined_fields = true, bool reset_on_logon = false)
+      : dir(std::filesystem::temp_directory_path(), "faulthex-serve-session",
+            fixtures::RunDirectory::OnDestroy::remove) {
+    std::string last_error;
+    for (int attempt = 0; attempt < 8 && !broker; ++attempt) {
+      const auto probed = fixtures::reserve_ephemeral_port();
+      REQUIRE(probed.has_value());
+      auto engine = std::make_unique<fixtures::BrokerEngine>(
+          fixtures::serve_acceptor_settings(
+              dir.broker_store(), dir.broker_log(), FAULTHEX_FIX44_DICTIONARY,
+              fixtures::AcceptorSession{.sender_comp_id = test::kSimBroker,
+                                        .target_comp_id = test::kSimInitiator,
+                                        .listen_port = *probed,
+                                        .allow_user_defined_fields = allow_user_defined_fields,
+                                        .check_latency = true}),
+          model::OrderIdentity{.order_id = "SIM-ORD-1", .ack_exec_id = "SIM-EXEC-1"},
+          serve::admission(profile()));
+      try {
+        if (engine->start() == *probed) {
+          broker = std::move(engine);
+          port = *probed;
+        }
+      } catch (const std::exception &e) {
+        last_error = e.what(); // the probed port was taken; try another
+      }
+    }
+    INFO(last_error);
+    REQUIRE(broker);
+
+    initiator = std::make_unique<SyntheticInitiator>(test::InitiatorOptions{
+        .store = dir.client_store(),
+        .log = dir.client_log(),
+        .dictionary = FAULTHEX_FIX44_DICTIONARY,
+        .port = port,
+        .reset_on_logon = reset_on_logon});
+    initiator->start();
+    REQUIRE(initiator->wait_logon(kTimeout));
+    REQUIRE(broker->wait_logon(kTimeout));
+  }
+
+  ~Session() {
+    initiator->stop();
+    broker->stop();
+  }
+
+  /// Sends one message and waits until the broker either received an order
+  /// or the session layer refused something -- whichever the message causes.
+  void deliver(const FIX::Message &message) {
+    const auto before = broker->counters();
+    const auto orders = broker->inbound_orders().size();
+    REQUIRE(initiator->send(message));
+    REQUIRE(eventually(
+        *broker,
+        [&] {
+          const auto now = broker->counters();
+          return broker->inbound_orders().size() > orders
+              || now.session_rejects_sent > before.session_rejects_sent
+              || now.business_rejects_sent > before.business_rejects_sent;
+        },
+        kTimeout));
+  }
+
+  fixtures::RunDirectory dir;
+  std::unique_ptr<fixtures::BrokerEngine> broker;
+  std::uint16_t port{};
+  std::unique_ptr<SyntheticInitiator> initiator;
+};
+
+} // namespace
+
+TEST_CASE("serve: a standard synthetic order reaches the broker intact",
+          "[serve][session][p1.1]") {
+  Session s;
+  s.deliver(test::synthetic_order());
+
+  const auto inbound = s.broker->inbound_orders();
+  REQUIRE(inbound.size() == 1);
+  REQUIRE(inbound[0].order.has_value());
+  const auto &order = *inbound[0].order;
+  CHECK(order.cl_ord_id == "SYN-ORD-0001");
+  CHECK(order.symbol == "SYNX");
+  CHECK(order.side == model::Side::Buy);
+  CHECK(order.order_qty == 100);
+  CHECK(order.ord_type == model::OrdType::Market);
+  CHECK_FALSE(order.price.has_value()); // a market order carries none
+  CHECK(order.time_in_force == "4");
+  CHECK(order.exec_inst == "G");
+  CHECK_FALSE(inbound[0].poss_dup);
+  CHECK_FALSE(inbound[0].poss_resend);
+  CHECK_FALSE(serve::check(profile(), order).has_value());
+  CHECK(s.broker->counters().session_rejects_sent == 0);
+
+  // The heartbeat interval in force is the initiator's, from its Logon.
+  const auto logon = s.broker->logon_details();
+  REQUIRE(logon.has_value());
+  CHECK(logon->heartbeat_seconds == 7);
+}
+
+TEST_CASE("serve: an order with a standard Parties group is accepted", "[serve][session][p1.1]") {
+  Session s;
+  auto order = test::synthetic_order();
+  test::add_parties(order);
+  s.deliver(order);
+  const auto inbound = s.broker->inbound_orders();
+  REQUIRE(inbound.size() == 1);
+  CHECK(inbound[0].order.has_value());
+  CHECK(s.broker->counters().session_rejects_sent == 0);
+}
+
+TEST_CASE("serve: a user-defined field is accepted only when the configuration allows it",
+          "[serve][session][p1.1]") {
+  const bool allowed = GENERATE(true, false);
+  CAPTURE(allowed);
+  Session s{allowed};
+  auto order = test::synthetic_order();
+  order.setField(test::kSyntheticUserTag, "SYN-VALUE");
+  s.deliver(order);
+
+  if (allowed) {
+    REQUIRE(s.broker->inbound_orders().size() == 1);
+    CHECK(s.broker->inbound_orders()[0].order.has_value());
+    CHECK(s.broker->counters().session_rejects_sent == 0);
+  } else {
+    // Refused by the session layer before the application sees it: the
+    // dictionary does not define the tag, and user-defined fields are
+    // validated.
+    CHECK(s.broker->inbound_orders().empty());
+    CHECK(s.broker->counters().session_rejects_sent == 1);
+    CHECK(s.initiator->wait_rejects(1, kTimeout));
+    CHECK(s.initiator->rejects_received() == 1);
+  }
+}
+
+TEST_CASE("serve: an order missing a required standard field never reaches the broker",
+          "[serve][session][p1.1]") {
+  const int missing = GENERATE(FIX::FIELD::TransactTime, FIX::FIELD::OrdType, FIX::FIELD::Side);
+  CAPTURE(missing);
+  Session s;
+  auto order = test::synthetic_order();
+  order.removeField(missing);
+  s.deliver(order);
+  CHECK(s.broker->inbound_orders().empty());
+  CHECK(s.broker->counters().session_rejects_sent == 1);
+}
+
+TEST_CASE("serve: Price is optional on the wire and its absence is kept",
+          "[serve][session][p1.1]") {
+  SECTION("a market order without Price") {
+    Session s;
+    s.deliver(test::synthetic_order());
+    const auto order = s.broker->inbound_orders().at(0).order;
+    REQUIRE(order.has_value());
+    CHECK_FALSE(order->price.has_value());
+  }
+
+  SECTION("a limit order without Price reaches the broker, and the profile refuses it") {
+    Session s;
+    auto limit = test::synthetic_order();
+    limit.setField(FIX::FIELD::OrdType, "2");
+    limit.removeField(FIX::FIELD::TimeInForce);
+    s.deliver(limit);
+    const auto order = s.broker->inbound_orders().at(0).order;
+    REQUIRE(order.has_value());
+    CHECK(order->ord_type == model::OrdType::Limit);
+    CHECK_FALSE(order->price.has_value());
+    const auto violation = serve::check(profile(), *order);
+    REQUIRE(violation.has_value());
+    CHECK(violation->code == "missing_limit_price");
+  }
+
+  SECTION("a limit order with a Price keeps it exactly") {
+    Session s;
+    auto limit = test::synthetic_order();
+    limit.setField(FIX::FIELD::OrdType, "2");
+    limit.setField(FIX::FIELD::Price, "100.25");
+    s.deliver(limit);
+    const auto order = s.broker->inbound_orders().at(0).order;
+    REQUIRE(order.has_value());
+    REQUIRE(order->price.has_value());
+    CHECK(order->price->to_string() == "100.25");
+    CHECK_FALSE(serve::check(profile(), *order).has_value());
+  }
+}
+
+TEST_CASE("serve: orders the model cannot represent are recorded as unreadable",
+          "[serve][session][p1.1]") {
+  struct Variant {
+    int tag;
+    const char *value;
+  };
+  const auto v = GENERATE(Variant{FIX::FIELD::Side, "2"},        // Sell
+                          Variant{FIX::FIELD::OrdType, "3"},     // Stop
+                          Variant{FIX::FIELD::OrderQty, "100.5"}, // fractional
+                          Variant{FIX::FIELD::OrderQty, "-5"});
+  CAPTURE(v.tag, v.value);
+  Session s;
+  auto order = test::synthetic_order();
+  order.setField(v.tag, v.value);
+  if (v.tag == FIX::FIELD::OrdType && std::string{v.value} == "3") {
+    order.setField(FIX::FIELD::StopPx, "100.00"); // so the message itself is well formed
+  }
+  s.deliver(order);
+  const auto inbound = s.broker->inbound_orders();
+  REQUIRE(inbound.size() == 1);
+  CHECK_FALSE(inbound[0].order.has_value());
+  CHECK_FALSE(s.broker->snapshot().order_accepted);
+}
+
+TEST_CASE("serve: a message type the broker does not handle gets a BusinessMessageReject",
+          "[serve][session][p1.1]") {
+  Session s;
+  FIX::Message cancel;
+  cancel.getHeader().setField(FIX::FIELD::MsgType, FIX::MsgType_OrderCancelRequest);
+  cancel.setField(FIX::FIELD::OrigClOrdID, "SYN-ORD-0001");
+  cancel.setField(FIX::FIELD::ClOrdID, "SYN-CXL-0001");
+  cancel.setField(FIX::FIELD::Symbol, "SYNX");
+  cancel.setField(FIX::FIELD::Side, "1");
+  cancel.setField(FIX::FIELD::TransactTime,
+                  FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3));
+  cancel.setField(FIX::FIELD::OrderQty, "100");
+  s.deliver(cancel);
+  const auto counters = s.broker->counters();
+  CHECK(counters.unsupported_messages_in == 1);
+  CHECK(counters.business_rejects_sent == 1);
+  CHECK(s.broker->inbound_orders().empty());
+  REQUIRE(s.initiator->wait_app(1, kTimeout));
+  CHECK(test::tag_text(s.initiator->received().at(0), FIX::FIELD::MsgType) == "j");
+  CHECK(test::tag_text(s.initiator->received().at(0), FIX::FIELD::BusinessRejectReason) == "3");
+}
+
+TEST_CASE("serve: Logon with and without ResetSeqNumFlag", "[serve][session][p1.1]") {
+  const bool reset = GENERATE(false, true);
+  CAPTURE(reset);
+  Session s{true, reset};
+  const auto logon = s.broker->logon_details();
+  REQUIRE(logon.has_value());
+  CHECK(logon->reset_seq_num == reset);
+  CHECK(logon->seq_num == 1);
+  CHECK(s.broker->logged_on());
+}
+
+TEST_CASE("serve: the initiator's Logout is recorded as the initiator's", "[serve][session][p1.1]") {
+  Session s;
+  REQUIRE(s.initiator->logout(kTimeout));
+  REQUIRE(eventually(*s.broker, [&] { return !s.broker->logged_on(); }, kTimeout));
+  const auto counters = s.broker->counters();
+  CHECK(counters.logouts_received == 1);
+  CHECK(counters.logouts_sent == 1); // the acceptor's answering Logout
+}
+
+TEST_CASE("serve: a Logout the broker starts is recorded as the broker's", "[serve][session][p1.1]") {
+  Session s;
+  REQUIRE(s.broker->logout("synthetic run complete").has_value());
+  REQUIRE(eventually(*s.broker, [&] { return !s.broker->logged_on(); }, kTimeout));
+  const auto counters = s.broker->counters();
+  CHECK(counters.logouts_sent == 1);
+  CHECK(counters.logouts_received == 1); // the initiator's answer
+}
