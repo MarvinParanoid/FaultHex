@@ -4,6 +4,7 @@
 # never creates a client, a client ledger or a relay.
 add_library(faulthex_serve STATIC
   evidence_text.cpp
+  identity.cpp
   profile.cpp
   config.cpp
   runner.cpp

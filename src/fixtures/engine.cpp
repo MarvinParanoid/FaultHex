@@ -263,6 +263,37 @@ bool flag_set(const FIX::FieldMap &fields, int tag) {
   return fields.isSetField(tag) && fields.getField(tag) == "Y";
 }
 
+/// Every field of `map` and of its repeating groups, depth first, each with
+/// its path ("453[0].448"). The engine already holds the body in a fixed
+/// order, so the same content always yields the same list.
+void collect(const FIX::FieldMap &map, const std::string &prefix, std::vector<BodyField> &out) {
+  for (auto field = map.begin(); field != map.end(); ++field) {
+    out.push_back(BodyField{.path = prefix + std::to_string(field->getTag()), .value = field->getString()});
+  }
+  for (auto group = map.g_begin(); group != map.g_end(); ++group) {
+    std::size_t index = 0;
+    for (const FIX::FieldMap *entry : group->second) {
+      collect(*entry, std::format("{}{}[{}].", prefix, group->first, index++), out);
+    }
+  }
+}
+
+OrderBody body_of(const FIX::Message &message) {
+  OrderBody body;
+  try {
+    collect(message, "", body.fields);
+    if (message.isSetField(FIX::FIELD::ClOrdID)) {
+      body.cl_ord_id = message.getField(FIX::FIELD::ClOrdID);
+    }
+    body.captured = true;
+  } catch (const std::exception &) {
+    // Without the body nothing can be said about a later delivery; the
+    // classification then refuses to call it a repeat.
+    body = OrderBody{};
+  }
+  return body;
+}
+
 std::uint64_t seq_num_of(const FIX::Message &message) {
   const auto &header = message.getHeader();
   if (header.isSetField(FIX::FIELD::MsgSeqNum)) {
@@ -421,7 +452,8 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
   InboundOrder inbound{.order = read(),
                        .poss_dup = flag_set(message.getHeader(), FIX::FIELD::PossDupFlag),
                        .poss_resend = flag_set(message.getHeader(), FIX::FIELD::PossResend),
-                       .seq_num = seq_num_of(message)};
+                       .seq_num = seq_num_of(message),
+                       .body = body_of(message)};
 
   const std::lock_guard lock(mutex_);
   counters_.app_messages_in += 1;

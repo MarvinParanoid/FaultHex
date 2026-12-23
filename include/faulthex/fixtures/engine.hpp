@@ -75,6 +75,9 @@ struct InboundOrder {
   bool poss_dup{};    ///< 43=Y in the header
   bool poss_resend{}; ///< 97=Y in the header
   std::uint64_t seq_num{};
+  /// The whole body as received, for telling a repeated delivery from a
+  /// different order under the same ClOrdID. In memory only.
+  OrderBody body;
 };
 
 /// What the counterparty's Logon proposed.

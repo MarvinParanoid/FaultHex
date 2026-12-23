@@ -1,6 +1,7 @@
 #include "faulthex/serve/runner.hpp"
 
 #include "faulthex/serve/evidence_text.hpp"
+#include "faulthex/serve/identity.hpp"
 
 #include "experiment/checks.hpp"
 
@@ -12,8 +13,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <format>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -174,6 +177,62 @@ json to_json(const model::BrokerSnapshot &s, TextNotes &text) {
   const auto avg = model::average_price(s.executed_cost, s.executed_qty);
   out["avg_px"] = avg ? json(avg->to_string()) : json(nullptr);
   return out;
+}
+
+/// The tags whose values the structured artifacts may carry (F-10): the
+/// fields the model represents. Every other field is described by its tag
+/// number alone.
+constexpr std::array<int, 8> kModelledTags{11, 55, 54, 40, 38, 44, 59, 18};
+
+/// What an order consisted of, without the values of anything the model does
+/// not represent (G10): its tags, its repeating groups and how many entries
+/// each had. "453.802" names a group nested in another.
+json structure_json(const fixtures::OrderBody &body) {
+  if (!body.captured) {
+    return json{{"captured", false}};
+  }
+  std::set<int> tags;
+  std::set<int> unmodelled;
+  std::set<std::string> group_paths;
+  std::map<std::string, std::set<std::string>> entries; // group -> distinct entry prefixes
+  for (const auto &field : body.fields) {
+    std::string collapsed;
+    std::string group;
+    std::string entry;
+    std::size_t start = 0;
+    for (;;) {
+      const auto open = field.path.find('[', start);
+      if (open == std::string::npos) {
+        break;
+      }
+      const auto close = field.path.find(']', open);
+      group += (group.empty() ? "" : ".") + field.path.substr(start, open - start);
+      entry = field.path.substr(0, close + 1);
+      entries[group].insert(entry);
+      start = close + 2; // past "]."
+    }
+    const auto leaf = field.path.substr(start);
+    const int tag = std::stoi(leaf);
+    if (group.empty()) {
+      tags.insert(tag);
+      if (std::ranges::find(kModelledTags, tag) == kModelledTags.end()) {
+        unmodelled.insert(tag);
+      }
+    } else {
+      group_paths.insert(group + "." + leaf);
+    }
+  }
+  json groups = json::object();
+  for (const auto &[group, distinct] : entries) {
+    groups[group] = distinct.size();
+  }
+  return json{{"captured", true},
+              {"field_count", body.fields.size()},
+              {"tags", tags},
+              {"unmodelled_tags", unmodelled},
+              {"group_entries", groups},
+              {"group_fields", group_paths},
+              {"values_recorded_for", kModelledTags}};
 }
 
 json to_json(const fixtures::EngineCounters &c) {
@@ -351,19 +410,30 @@ void Run::take_later_orders(const fixtures::BrokerEngine &engine) {
     const auto &later = inbound[inbound_taken_];
     json event{{"seq_num", later.seq_num},
                {"poss_dup", later.poss_dup},
-               {"poss_resend", later.poss_resend}};
-    LaterOrder kind = LaterOrder::second_order;
-    if (later.order && seen_.first && seen_.first->order) {
-      kind = classify_later(*seen_.first->order, *later.order);
+               {"poss_resend", later.poss_resend},
+               {"structure", structure_json(later.body)}};
+    if (later.order) {
       event["order"] = to_json(*later.order, text_, "later_orders.order");
-    } else if (!later.order) {
+    } else {
       event["unreadable"] = to_json(later.order.error(), text_, "later_orders");
     }
-    event["classification"] =
-        kind == LaterOrder::repeated_delivery ? "repeated_delivery" : "second_order";
-    if (kind == LaterOrder::repeated_delivery) {
+    // Two separate steps (D-3): what the content says, then what the broker
+    // does. The model's view must agree too: both read and equal, or both
+    // unreadable for the same reason.
+    const auto &first = *seen_.first;
+    const auto comparison = compare(first.body, later.body);
+    const bool modelled_equal =
+        (first.order && later.order && classify_later(*first.order, *later.order) == LaterOrder::repeated_delivery)
+        || (!first.order && !later.order && first.order.error() == later.order.error());
+    const auto decision = decide(comparison.kind, modelled_equal);
+    event["correspondence"] = to_string(comparison.kind);
+    event["differing_fields"] = comparison.differing_fields;
+    event["transact_time_differs"] = comparison.transact_time_differs;
+    const bool repeat = decision == LaterDecision::ignore_as_repeat;
+    event["classification"] = repeat ? "repeated_delivery" : "second_order";
+    if (repeat) {
       seen_.repeated_deliveries += 1;
-      say("Repeated delivery of the accepted order ignored");
+      say("Repeated delivery of the order already received ignored");
     } else {
       seen_.second_orders += 1;
       say("Second order refused: one order per run; it is not executed");
@@ -381,7 +451,8 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
 
   json event{{"seq_num", first.seq_num},
              {"poss_dup", first.poss_dup},
-             {"poss_resend", first.poss_resend}};
+             {"poss_resend", first.poss_resend},
+             {"structure", structure_json(first.body)}};
   if (first.order) {
     event["order"] = to_json(*first.order, text_, "order");
     seen_.violation = check(options_.config.profile, *first.order);
@@ -411,6 +482,10 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     say(std::format("Order refused: {} ({})", seen_.violation->code, seen_.violation->detail));
     seen_.termination = Termination::profile_violation;
     broker_logout(engine, std::format("profile violation: {}", seen_.violation->code));
+    // Anything that arrived before the session ended is classified too: a
+    // repeat of the refused order is not refused a second time (F-08, E
+    // before B), and nothing after it is executed.
+    take_later_orders(engine);
     return;
   }
 
@@ -772,7 +847,8 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
   if (seen_.first) {
     order = json{{"seq_num", seen_.first->seq_num},
                  {"poss_dup", seen_.first->poss_dup},
-                 {"poss_resend", seen_.first->poss_resend}};
+                 {"poss_resend", seen_.first->poss_resend},
+                 {"structure", structure_json(seen_.first->body)}};
     if (seen_.first->order) {
       order["fields"] = to_json(*seen_.first->order, text_, "order");
     } else {

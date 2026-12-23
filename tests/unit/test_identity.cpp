@@ -1,0 +1,154 @@
+// P1.1.1 (G1, F-07, F-08, D-3): is a later order the one already received?
+//
+// An identifier alone is not identity. These tests pin the four degrees of
+// correspondence, that insufficient information is never a repeat, and that
+// classifying and deciding are separate steps.
+
+#include "faulthex/serve/identity.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+using faulthex::fixtures::BodyField;
+using faulthex::fixtures::OrderBody;
+using faulthex::serve::compare;
+using faulthex::serve::Correspondence;
+using faulthex::serve::decide;
+using faulthex::serve::LaterDecision;
+
+namespace {
+
+OrderBody body(std::vector<BodyField> fields) {
+  OrderBody out;
+  out.captured = true;
+  for (const auto &f : fields) {
+    if (f.path == "11") {
+      out.cl_ord_id = f.value;
+    }
+  }
+  out.fields = std::move(fields);
+  return out;
+}
+
+OrderBody order(const std::string &cl_ord_id = "SYN-ORD-1", const std::string &transact_time = "20261223-10:00:00.000",
+                const std::string &account = "SYN-ACCT-1") {
+  return body({{"1", account},
+               {"11", cl_ord_id},
+               {"38", "100"},
+               {"40", "1"},
+               {"54", "1"},
+               {"55", "SYNX"},
+               {"60", transact_time},
+               {"453", "1"},
+               {"453[0].448", "SYN-TRADER-1"},
+               {"453[0].447", "D"},
+               {"453[0].452", "11"}});
+}
+
+} // namespace
+
+TEST_CASE("identity: the four degrees of correspondence", "[p1.1.1][identity]") {
+  SECTION("every field agrees") {
+    const auto c = compare(order(), order());
+    CHECK(c.kind == Correspondence::identical);
+    CHECK(c.differing_fields.empty());
+    CHECK_FALSE(c.transact_time_differs);
+  }
+  SECTION("only TransactTime differs") {
+    const auto c = compare(order(), order("SYN-ORD-1", "20261223-10:00:05.000"));
+    CHECK(c.kind == Correspondence::same_intent);
+    CHECK(c.differing_fields == std::vector<std::string>{"60"});
+    CHECK(c.transact_time_differs);
+  }
+  SECTION("a field the model does not represent differs") {
+    const auto c = compare(order(), order("SYN-ORD-1", "20261223-10:00:00.000", "SYN-ACCT-2"));
+    CHECK(c.kind == Correspondence::content_differs);
+    CHECK(c.differing_fields == std::vector<std::string>{"1"});
+  }
+  SECTION("TransactTime and another field differ: not the same intent") {
+    const auto c = compare(order(), order("SYN-ORD-1", "20261223-10:00:05.000", "SYN-ACCT-2"));
+    CHECK(c.kind == Correspondence::content_differs);
+    CHECK(c.transact_time_differs);
+  }
+  SECTION("a field inside a repeating group differs") {
+    auto later = order();
+    later.fields[8].value = "SYN-TRADER-2";
+    const auto c = compare(order(), later);
+    CHECK(c.kind == Correspondence::content_differs);
+    CHECK(c.differing_fields == std::vector<std::string>{"453[0].448"});
+  }
+  SECTION("a field present on one side only") {
+    auto later = order();
+    later.fields.push_back({"58", "SYN-TEXT"});
+    const auto c = compare(order(), later);
+    CHECK(c.kind == Correspondence::content_differs);
+    CHECK(c.differing_fields == std::vector<std::string>{"58"});
+  }
+  SECTION("another ClOrdID") {
+    CHECK(compare(order(), order("SYN-ORD-2")).kind == Correspondence::different_order);
+  }
+}
+
+TEST_CASE("identity: insufficient information is never a repeat", "[p1.1.1][identity]") {
+  OrderBody unread; // captured == false
+  CHECK(compare(unread, order()).kind == Correspondence::unclassifiable);
+  CHECK(compare(order(), unread).kind == Correspondence::unclassifiable);
+  CHECK(compare(unread, unread).kind == Correspondence::unclassifiable);
+
+  // No ClOrdID on either side: the same content does not make them one order.
+  auto no_id = order();
+  no_id.cl_ord_id.reset();
+  CHECK(compare(no_id, no_id).kind == Correspondence::different_order);
+
+  for (const auto kind : {Correspondence::unclassifiable, Correspondence::different_order,
+                          Correspondence::content_differs}) {
+    CHECK(decide(kind, true) == LaterDecision::refuse_as_second_order);
+  }
+}
+
+TEST_CASE("identity: classification and decision are separate", "[p1.1.1][identity]") {
+  CHECK(decide(Correspondence::identical, true) == LaterDecision::ignore_as_repeat);
+  CHECK(decide(Correspondence::same_intent, true) == LaterDecision::ignore_as_repeat);
+  // The body agreeing is not enough if the model reads the two differently.
+  CHECK(decide(Correspondence::identical, false) == LaterDecision::refuse_as_second_order);
+  CHECK(decide(Correspondence::same_intent, false) == LaterDecision::refuse_as_second_order);
+}
+
+TEST_CASE("identity: a repeat iff everything but TransactTime agrees (seeded property)",
+          "[p1.1.1][identity][property]") {
+  // Reproducible: the seed is fixed and printed on failure.
+  constexpr std::uint32_t kSeed = 20261223;
+  std::mt19937 rng(kSeed);
+  CAPTURE(kSeed);
+  const std::vector<std::string> paths{"1", "38", "40", "44", "54", "55", "58", "59", "60", "453[0].448"};
+  for (int round = 0; round < 2000; ++round) {
+    CAPTURE(round);
+    auto a = order();
+    auto b = order();
+    std::set<std::string> changed;
+    const int changes = static_cast<int>(rng() % 3);
+    for (int i = 0; i < changes; ++i) {
+      const auto &path = paths[rng() % paths.size()];
+      bool found = false;
+      for (auto &f : b.fields) {
+        if (f.path == path) {
+          f.value += "X";
+          found = true;
+        }
+      }
+      if (!found) {
+        b.fields.push_back({path, "SYN-ADDED"});
+      }
+      changed.insert(path);
+    }
+    const auto c = compare(a, b);
+    const bool only_time = changed.size() == 1 && changed.contains("60");
+    const bool repeat = decide(c.kind, true) == LaterDecision::ignore_as_repeat;
+    CHECK(repeat == (changed.empty() || only_time));
+    CHECK(c.differing_fields.size() == changed.size());
+  }
+}

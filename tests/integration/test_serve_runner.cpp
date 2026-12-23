@@ -1156,3 +1156,152 @@ TEST_CASE("serve: a ClOrdID that is not valid UTF-8 keeps the run's evidence and
   }
   CHECK(warned);
 }
+
+// ---------------------------------------------------------------------------
+// P1.1.1: later orders are compared on their content, not their identifier (G1)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Every structured artifact of a run, as text, for checks that a value
+/// never reached any of them.
+std::string structured_artifacts(const std::filesystem::path &out) {
+  std::string all;
+  for (const char *name : {"config.json", "manifest.json", "summary.json", "events.jsonl"}) {
+    std::ifstream in(out / name, std::ios::binary);
+    all.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  return all;
+}
+
+} // namespace
+
+TEST_CASE("serve: the same ClOrdID with a different Account is a second order (C1)",
+          "[serve][runner][p1.1.1][g1]") {
+  // Intentional change C1: P1.1 compared the modelled fields only and called
+  // this a repeated delivery. The same identifier is not the same content.
+  ServeRun run({});
+  auto initiator = run.initiator();
+  auto first = test::synthetic_order("SYN-ORD-ACCT", "SYNX", "100");
+  first.setField(FIX::FIELD::Account, "SYN-ACCT-1");
+  REQUIRE(initiator->send(first));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  auto other = test::synthetic_order("SYN-ORD-ACCT", "SYNX", "100");
+  other.setField(FIX::FIELD::Account, "SYN-ACCT-2");
+  REQUIRE(initiator->send(other));
+  REQUIRE(run.wait_printed("Second order refused"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  const auto *single = find_check(outcome, "profile.single_order");
+  REQUIRE(single != nullptr);
+  CHECK_FALSE(single->satisfied);
+  CHECK(initiator->received().size() == 2);
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("later_orders").size() == 1);
+  const auto &later = summary.at("later_orders")[0];
+  CHECK(later.at("classification") == "second_order");
+  CHECK(later.at("correspondence") == "content_differs");
+  CHECK(std::ranges::find(later.at("differing_fields"), json("1")) != later.at("differing_fields").end());
+  // The accepted execution is untouched.
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  CHECK(summary.at("broker_ledger").at("executed_qty") == 100);
+  // Which field differed is evidence; what it said is not.
+  const auto artifacts = structured_artifacts(run.out());
+  CHECK(artifacts.find("SYN-ACCT-1") == std::string::npos);
+  CHECK(artifacts.find("SYN-ACCT-2") == std::string::npos);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: an application resend with a new TransactTime is the same order (D-3)",
+          "[serve][runner][p1.1.1][g1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  auto first = test::synthetic_order("SYN-ORD-RESEND", "SYNX", "100");
+  first.setField(FIX::FIELD::TransactTime, "20261223-10:00:00.000");
+  REQUIRE(initiator->send(first));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  auto resent = test::synthetic_order("SYN-ORD-RESEND", "SYNX", "100");
+  resent.setField(FIX::FIELD::TransactTime, "20261223-10:00:07.000");
+  resent.getHeader().setField(FIX::FIELD::PossResend, "Y");
+  REQUIRE(initiator->send(resent));
+  REQUIRE(run.wait_printed("Repeated delivery"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(initiator->received().size() == 2); // nothing new was sent for it
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("later_orders").size() == 1);
+  const auto &later = summary.at("later_orders")[0];
+  CHECK(later.at("classification") == "repeated_delivery");
+  CHECK(later.at("correspondence") == "same_intent");
+  CHECK(later.at("transact_time_differs") == true);
+  CHECK(later.at("differing_fields") == json::array({"60"}));
+  CHECK(later.at("poss_resend") == true);
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  CHECK(summary.at("broker_ledger").at("executed_qty") == 100);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: an identical repeat is classified identical and executes nothing",
+          "[serve][runner][p1.1.1][g1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  const auto order = test::synthetic_order("SYN-ORD-SAME-2", "SYNX", "100");
+  REQUIRE(initiator->send(order));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  REQUIRE(initiator->send(order));
+  REQUIRE(initiator->send(order));
+  REQUIRE(run.wait_printed("Repeated delivery"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("later_orders").size() == 2);
+  for (const auto &later : summary.at("later_orders")) {
+    CHECK(later.at("classification") == "repeated_delivery");
+    CHECK(later.at("correspondence") == "identical");
+    CHECK(later.at("differing_fields").empty());
+  }
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  CHECK(summary.at("broker_ledger").at("unique_exec_ids").size() == 1);
+  CHECK(initiator->received().size() == 2);
+}
+
+TEST_CASE("serve: the order's structure is recorded without the values of unmodelled fields (G10)",
+          "[serve][runner][p1.1.1][g10][privacy]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  auto order = test::synthetic_order("SYN-ORD-STRUCT", "SYNX", "100");
+  order.setField(FIX::FIELD::Account, "SYN-ACCT-PRIVATE");
+  test::add_parties(order);
+  order.setField(test::kSyntheticUserTag, "SYN-USER-PRIVATE");
+  REQUIRE(initiator->send(order));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  const auto structure = read_json(run.out() / "summary.json").at("order").at("structure");
+  CHECK(structure.at("captured") == true);
+  const auto has = [](const json &list, int tag) { return std::ranges::find(list, json(tag)) != list.end(); };
+  CHECK(has(structure.at("tags"), 1));
+  CHECK(has(structure.at("tags"), 453));
+  CHECK(has(structure.at("tags"), test::kSyntheticUserTag));
+  CHECK(has(structure.at("unmodelled_tags"), 1));
+  CHECK_FALSE(has(structure.at("unmodelled_tags"), 11));
+  CHECK(structure.at("group_entries").at("453") == 1);
+  CHECK(std::ranges::find(structure.at("group_fields"), json("453.448")) != structure.at("group_fields").end());
+  const auto artifacts = structured_artifacts(run.out());
+  for (const char *value : {"SYN-ACCT-PRIVATE", "SYN-USER-PRIVATE", "SYN-TRADER-1"}) {
+    CAPTURE(value);
+    CHECK(artifacts.find(value) == std::string::npos);
+  }
+}
