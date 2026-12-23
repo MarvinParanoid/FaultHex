@@ -14,6 +14,7 @@
 // the demo broker; the profile hands the ledger an admission rule and tells
 // the runner what to execute.
 
+#include "faulthex/fixtures/order_read.hpp"
 #include "faulthex/model/ledger.hpp"
 #include "faulthex/model/order.hpp"
 
@@ -62,6 +63,16 @@ struct ProfileViolation {
 /// price is recorded but not used. ExecInst is recorded and not judged.
 [[nodiscard]] std::optional<ProfileViolation> check(const Profile &profile,
                                                     const model::NewOrder &order);
+
+/// The profile's answer to an order that could not be read at all.
+///
+/// A correct FIX value the model does not represent is the profile not
+/// covering it, under the same code `check` would use: Side=2 Sell is
+/// unsupported_side, OrdType=3 Stop is unsupported_ord_type. A missing tag is
+/// missing_required_field; an invalid representation is malformed_value.
+/// An internal conversion failure is not the initiator's doing and is no
+/// violation: nothing is returned, and the caller reports an internal error.
+[[nodiscard]] std::optional<ProfileViolation> check_unreadable(const fixtures::OrderReadError &error);
 
 /// The admission rule BrokerLedger applies: `check`, with a violation turned
 /// into a refusal. The ledger's own floor -- one order, positive quantity --

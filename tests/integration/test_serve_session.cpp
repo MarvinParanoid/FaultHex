@@ -246,16 +246,19 @@ TEST_CASE("serve: Price is optional on the wire and its absence is kept",
   }
 }
 
-TEST_CASE("serve: orders the model cannot represent are recorded as unreadable",
+TEST_CASE("serve: an order outside the model is classified at the mapping boundary",
           "[serve][session][p1.1]") {
+  // Revised in P1.1-C (review): these used to be one undifferentiated
+  // "unreadable". A correct FIX value the model does not represent is the
+  // profile not covering it, and is reported under the profile's own code.
   struct Variant {
     int tag;
     const char *value;
+    const char *code;
   };
-  const auto v = GENERATE(Variant{FIX::FIELD::Side, "2"},        // Sell
-                          Variant{FIX::FIELD::OrdType, "3"},     // Stop
-                          Variant{FIX::FIELD::OrderQty, "100.5"}, // fractional
-                          Variant{FIX::FIELD::OrderQty, "-5"});
+  const auto v = GENERATE(Variant{FIX::FIELD::Side, "2", "unsupported_side"},        // Sell
+                          Variant{FIX::FIELD::OrdType, "3", "unsupported_ord_type"}, // Stop
+                          Variant{FIX::FIELD::OrderQty, "100.5", "unsupported_quantity"});
   CAPTURE(v.tag, v.value);
   Session s;
   auto order = test::synthetic_order();
@@ -266,7 +269,31 @@ TEST_CASE("serve: orders the model cannot represent are recorded as unreadable",
   s.deliver(order);
   const auto inbound = s.broker->inbound_orders();
   REQUIRE(inbound.size() == 1);
-  CHECK_FALSE(inbound[0].order.has_value());
+  REQUIRE_FALSE(inbound[0].order.has_value());
+  const auto &error = inbound[0].order.error();
+  CHECK(error.kind == fixtures::OrderReadError::Kind::unsupported_value);
+  CHECK(error.tag == v.tag);
+  CHECK(error.value == v.value);
+  const auto violation = serve::check_unreadable(error);
+  REQUIRE(violation.has_value());
+  CHECK(violation->code == v.code);
+  CHECK_FALSE(s.broker->snapshot().order_accepted);
+}
+
+TEST_CASE("serve: a negative quantity is read and refused by the profile, not unreadable",
+          "[serve][session][p1.1]") {
+  // Revised in P1.1-C: "-5" is a correct FIX quantity the profile refuses.
+  Session s;
+  auto order = test::synthetic_order();
+  order.setField(FIX::FIELD::OrderQty, "-5");
+  s.deliver(order);
+  const auto inbound = s.broker->inbound_orders();
+  REQUIRE(inbound.size() == 1);
+  REQUIRE(inbound[0].order.has_value());
+  CHECK(inbound[0].order->order_qty == -5);
+  const auto violation = serve::check(profile(), *inbound[0].order);
+  REQUIRE(violation.has_value());
+  CHECK(violation->code == "quantity_not_positive");
   CHECK_FALSE(s.broker->snapshot().order_accepted);
 }
 

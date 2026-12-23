@@ -53,6 +53,24 @@ std::optional<ProfileViolation> check(const Profile &profile, const model::NewOr
   return std::nullopt;
 }
 
+std::optional<ProfileViolation> check_unreadable(const fixtures::OrderReadError &error) {
+  using Kind = fixtures::OrderReadError::Kind;
+  switch (error.kind) {
+  case Kind::unsupported_value:
+    switch (error.tag) {
+    case 54: return ProfileViolation{"unsupported_side", error.detail};
+    case 40: return ProfileViolation{"unsupported_ord_type", error.detail};
+    case 38: return ProfileViolation{"unsupported_quantity", error.detail};
+    case 44: return ProfileViolation{"unsupported_price", error.detail};
+    default: return ProfileViolation{"unsupported_value", error.detail};
+    }
+  case Kind::missing_field:   return ProfileViolation{"missing_required_field", error.detail};
+  case Kind::malformed_value: return ProfileViolation{"malformed_value", error.detail};
+  case Kind::internal:        return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 model::OrderAdmission admission(const Profile &profile) {
   return [profile](const model::NewOrder &order) -> std::expected<void, model::LedgerError> {
     if (auto violation = check(profile, order)) {

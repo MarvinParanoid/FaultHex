@@ -406,7 +406,19 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
     return;
   }
 
-  InboundOrder inbound{.order = from_fix_order(message),
+  // A conversion that throws is the fixture's own failure, not the
+  // initiator's, and is recorded as such rather than as a bad order.
+  const auto read = [&]() -> std::expected<model::NewOrder, OrderReadError> {
+    try {
+      return from_fix_order(message);
+    } catch (const std::exception &e) {
+      return std::unexpected(OrderReadError{.kind = OrderReadError::Kind::internal,
+                                            .tag = 0,
+                                            .value = {},
+                                            .detail = std::format("reading the order failed: {}", e.what())});
+    }
+  };
+  InboundOrder inbound{.order = read(),
                        .poss_dup = flag_set(message.getHeader(), FIX::FIELD::PossDupFlag),
                        .poss_resend = flag_set(message.getHeader(), FIX::FIELD::PossResend),
                        .seq_num = seq_num_of(message)};
@@ -415,7 +427,7 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
   counters_.app_messages_in += 1;
   session_ = id;
   if (!inbound.order) {
-    errors_.push_back(inbound.order.error());
+    errors_.push_back(inbound.order.error().detail);
   } else if (order_) {
     errors_.push_back(std::format("a second order arrived: {}", inbound.order->cl_ord_id));
   } else {

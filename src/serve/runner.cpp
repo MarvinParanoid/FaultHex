@@ -116,6 +116,13 @@ json to_json(const model::NewOrder &o) {
   return out;
 }
 
+json to_json(const fixtures::OrderReadError &e) {
+  return json{{"kind", fixtures::to_string(e.kind)},
+              {"tag", e.tag},
+              {"value", e.value},
+              {"detail", e.detail}};
+}
+
 json to_json(const model::BrokerSnapshot &s) {
   json out{{"order_accepted", s.order_accepted},
            {"cl_ord_id", s.cl_ord_id},
@@ -294,7 +301,7 @@ void Run::take_later_orders(const fixtures::BrokerEngine &engine) {
       kind = classify_later(*seen_.first->order, *later.order);
       event["order"] = to_json(*later.order);
     } else if (!later.order) {
-      event["unreadable"] = later.order.error();
+      event["unreadable"] = to_json(later.order.error());
     }
     event["classification"] =
         kind == LaterOrder::repeated_delivery ? "repeated_delivery" : "second_order";
@@ -323,10 +330,19 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     event["order"] = to_json(*first.order);
     seen_.violation = check(options_.config.profile, *first.order);
   } else {
-    event["unreadable"] = first.order.error();
-    seen_.violation = ProfileViolation{"unreadable_order", first.order.error()};
+    event["unreadable"] = to_json(first.order.error());
+    seen_.violation = check_unreadable(first.order.error());
   }
   seen_.order_id = note("order_received", event);
+
+  if (!first.order && !seen_.violation) {
+    // The broker could not read an order for reasons of its own.
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = std::format("the order could not be read: {}", first.order.error().detail);
+    say(std::format("Internal error: {}", seen_.internal_error));
+    broker_logout(engine, "internal error");
+    return;
+  }
 
   if (seen_.violation) {
     note("profile_violation", {{"code", seen_.violation->code}, {"detail", seen_.violation->detail}});
@@ -653,7 +669,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
     if (seen_.first->order) {
       order["fields"] = to_json(*seen_.first->order);
     } else {
-      order["unreadable"] = seen_.first->order.error();
+      order["unreadable"] = to_json(seen_.first->order.error());
     }
     order["violation"] = seen_.violation
                              ? json{{"code", seen_.violation->code}, {"detail", seen_.violation->detail}}

@@ -106,30 +106,86 @@ FIX44::NewOrderSingle to_fix(const model::NewOrder &order) {
   return message;
 }
 
-std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &message) {
+namespace {
+
+using Kind = OrderReadError::Kind;
+
+std::unexpected<OrderReadError> order_error(Kind kind, int tag, std::string value, std::string detail) {
+  return std::unexpected(OrderReadError{
+      .kind = kind, .tag = tag, .value = std::move(value), .detail = std::move(detail)});
+}
+
+/// The enumerated values the FIX 4.4 dictionary defines for Side (54) and
+/// OrdType (40). A value from these lists is correct FIX; whether the model
+/// represents it is a separate question.
+constexpr std::string_view kFix44Sides = "123456789ABCDEFG";
+constexpr std::string_view kFix44OrdTypes = "12346789DEGIJKLMP";
+
+/// A FIX QTY/PRICE representation: an optional '-', digits, an optional
+/// fraction. Only the shape -- not whether the model can hold the value.
+bool fix_decimal(std::string_view value) {
+  if (value.starts_with('-')) {
+    value.remove_prefix(1);
+  }
+  const auto dot = value.find('.');
+  const auto integral = value.substr(0, dot);
+  const auto fraction = dot == std::string_view::npos ? std::string_view{} : value.substr(dot + 1);
+  const auto digits = [](std::string_view part) {
+    return part.find_first_not_of("0123456789") == std::string_view::npos;
+  };
+  return (!integral.empty() || !fraction.empty()) && digits(integral) && digits(fraction);
+}
+
+std::expected<std::string, OrderReadError> required(const FIX::FieldMap &fields, int tag,
+                                                    std::string_view name) {
+  if (!fields.isSetField(tag)) {
+    return order_error(Kind::missing_field, tag, "", std::format("{} ({}) is absent", name, tag));
+  }
+  return fields.getField(tag);
+}
+
+/// One character from a FIX enumeration: malformed if it is not one
+/// character of the enumeration, unsupported if it is but is not `wanted`.
+std::expected<char, OrderReadError> enumerated(const FIX::FieldMap &fields, int tag,
+                                               std::string_view name, std::string_view defined) {
+  auto value = required(fields, tag, name);
+  if (!value) {
+    return std::unexpected(value.error());
+  }
+  if (value->size() != 1 || defined.find(value->front()) == std::string_view::npos) {
+    return order_error(Kind::malformed_value, tag, *value,
+                       std::format("{} ({}) '{}' is not a FIX 4.4 value", name, tag, *value));
+  }
+  return value->front();
+}
+
+} // namespace
+
+std::expected<model::NewOrder, OrderReadError> from_fix_order(const FIX::Message &message) {
   model::NewOrder order;
-  const auto cl_ord_id = text(message, FIX::FIELD::ClOrdID);
+  auto cl_ord_id = required(message, FIX::FIELD::ClOrdID, "ClOrdID");
   if (!cl_ord_id) {
     return std::unexpected(cl_ord_id.error());
   }
-  order.cl_ord_id = *cl_ord_id;
+  order.cl_ord_id = std::move(*cl_ord_id);
 
-  const auto symbol = text(message, FIX::FIELD::Symbol);
+  auto symbol = required(message, FIX::FIELD::Symbol, "Symbol");
   if (!symbol) {
     return std::unexpected(symbol.error());
   }
-  order.symbol = *symbol;
+  order.symbol = std::move(*symbol);
 
-  const auto side = character(message, FIX::FIELD::Side);
+  const auto side = enumerated(message, FIX::FIELD::Side, "Side", kFix44Sides);
   if (!side) {
     return std::unexpected(side.error());
   }
   if (*side != FIX::Side_BUY) {
-    return bad(std::format("Side '{}' is not modelled by this fixture", *side));
+    return order_error(Kind::unsupported_value, FIX::FIELD::Side, std::string(1, *side),
+                       std::format("Side (54) '{}' is valid FIX but only Buy is modelled", *side));
   }
   order.side = model::Side::Buy;
 
-  const auto ord_type = character(message, FIX::FIELD::OrdType);
+  const auto ord_type = enumerated(message, FIX::FIELD::OrdType, "OrdType", kFix44OrdTypes);
   if (!ord_type) {
     return std::unexpected(ord_type.error());
   }
@@ -137,22 +193,41 @@ std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &m
   case FIX::OrdType_MARKET: order.ord_type = model::OrdType::Market; break;
   case FIX::OrdType_LIMIT:  order.ord_type = model::OrdType::Limit; break;
   default:
-    return bad(std::format("OrdType '{}' is not modelled by this fixture", *ord_type));
+    return order_error(Kind::unsupported_value, FIX::FIELD::OrdType, std::string(1, *ord_type),
+                       std::format("OrdType (40) '{}' is valid FIX but only Market and Limit are "
+                                   "modelled",
+                                   *ord_type));
   }
 
-  const auto qty = quantity(message, FIX::FIELD::OrderQty);
+  // OrderQty: a negative or zero quantity is a correct representation of a
+  // value the profile refuses, so it is read and left for the profile to
+  // judge; a fractional one cannot be held in whole shares.
+  const auto qty = required(message, FIX::FIELD::OrderQty, "OrderQty");
   if (!qty) {
     return std::unexpected(qty.error());
   }
-  order.order_qty = *qty;
+  if (!fix_decimal(*qty)) {
+    return order_error(Kind::malformed_value, FIX::FIELD::OrderQty, *qty,
+                       std::format("OrderQty (38) '{}' is not a FIX quantity", *qty));
+  }
+  const bool negative = qty->starts_with('-');
+  const auto magnitude = parse_quantity(std::string_view{*qty}.substr(negative ? 1 : 0));
+  if (!magnitude) {
+    return order_error(Kind::unsupported_value, FIX::FIELD::OrderQty, *qty,
+                       std::format("OrderQty (38) '{}': {}", *qty, magnitude.error()));
+  }
+  order.order_qty = negative ? -*magnitude : *magnitude;
 
   // Price is read when present and left absent when not. Whether a limit
   // order without one is acceptable is the broker's policy to decide, with
   // the order in hand -- not a parse failure that loses the order.
   if (message.isSetField(FIX::FIELD::Price)) {
-    const auto limit = price(message, FIX::FIELD::Price);
+    const auto text_price = message.getField(FIX::FIELD::Price);
+    const auto limit = model::Price::parse(text_price);
     if (!limit) {
-      return std::unexpected(limit.error());
+      return order_error(fix_decimal(text_price) ? Kind::unsupported_value : Kind::malformed_value,
+                         FIX::FIELD::Price, text_price,
+                         std::format("Price (44) '{}': {}", text_price, limit.error()));
     }
     order.price = *limit;
   }

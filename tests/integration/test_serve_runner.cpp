@@ -489,9 +489,9 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
     const char *name;
     const char *code;
   };
-  // A Sell never reaches the profile: the order mapping models Buy only and
-  // refuses it as unreadable, which the run reports under its own code.
-  const auto variant = GENERATE(Variant{"sell", "unreadable_order"},
+  // A Sell is correct FIX the model does not represent: the profile's
+  // unsupported_side, not an unreadable message.
+  const auto variant = GENERATE(Variant{"sell", "unsupported_side"},
                                 Variant{"above max_qty", "quantity_above_max"},
                                 Variant{"limit below the fill price", "limit_not_marketable"});
   INFO(variant.name);
@@ -499,7 +499,7 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   ServeRun run({});
   auto initiator = run.initiator();
   auto order = test::synthetic_order("SYN-ORD-BAD", "SYNX", "100");
-  if (std::string_view{variant.code} == "unreadable_order") {
+  if (std::string_view{variant.code} == "unsupported_side") {
     order.setField(FIX::FIELD::Side, "2");
   } else if (std::string_view{variant.code} == "quantity_above_max") {
     order.setField(FIX::FIELD::OrderQty, "1001");

@@ -13,6 +13,7 @@
 // call from inside a callback is how these harnesses deadlock. Commands
 // (`acknowledge`, `fill`, `send_order`) are issued from the test thread.
 
+#include "faulthex/fixtures/order_read.hpp"
 #include "faulthex/model/ledger.hpp"
 
 #include <quickfix/Application.h>
@@ -70,7 +71,7 @@ struct EngineCounters {
 /// One NewOrderSingle as it reached the application: the order, or why it
 /// could not be read as one, and the delivery flags it carried.
 struct InboundOrder {
-  std::expected<model::NewOrder, std::string> order;
+  std::expected<model::NewOrder, OrderReadError> order;
   bool poss_dup{};    ///< 43=Y in the header
   bool poss_resend{}; ///< 97=Y in the header
   std::uint64_t seq_num{};

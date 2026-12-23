@@ -12,6 +12,7 @@
 // Hand-setting any of them would make the experiment's sequence numbers an
 // artefact of the fixture rather than of the engine under test.
 
+#include "faulthex/fixtures/order_read.hpp"
 #include "faulthex/model/order.hpp"
 
 #include <quickfix/Message.h>
@@ -26,7 +27,10 @@ namespace faulthex::fixtures {
 [[nodiscard]] std::expected<model::Quantity, std::string> parse_quantity(std::string_view text);
 
 [[nodiscard]] FIX44::NewOrderSingle to_fix(const model::NewOrder &order);
-[[nodiscard]] std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &message);
+/// Reads a NewOrderSingle. A failure says which of the four kinds it is (see
+/// order_read.hpp): a correct FIX value the model does not represent is
+/// unsupported_value, never malformed.
+[[nodiscard]] std::expected<model::NewOrder, OrderReadError> from_fix_order(const FIX::Message &message);
 
 /// Supported (ExecType, OrdStatus) pairs, and nothing else:
 ///   New   / New             -> 150=0 39=0
