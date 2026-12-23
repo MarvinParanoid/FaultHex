@@ -123,6 +123,16 @@ patch stack (`cmake/patches/quickfix/README.md`).
 The first configure of a build directory downloads about 22 MB and takes
 roughly 40 seconds.
 
+To connect **your own** synthetic FIX 4.4 initiator instead, run the broker
+alone:
+
+```bash
+./build/gcc/src/faulthex serve --config examples/serve/new-then-fill.json --out runs/serve-001
+```
+
+It listens on `127.0.0.1:19876` as `SIM_BROKER` for `SIM_INITIATOR`. See
+[Your own initiator](#your-own-initiator-faulthex-serve).
+
 ## The three experiments
 
 ```bash
@@ -277,6 +287,48 @@ client ends at 40 and the buggy one at 80, on identical input.
 nothing. Every evidence check is green in the failing run: the FAIL is a proven
 invariant violation, not a timeout or a disconnection wearing its clothes.
 
+## Your own initiator: `faulthex serve`
+
+```bash
+faulthex serve --config FILE --out DIR
+```
+
+`serve` is the broker of a demo without the rest of it: a FIX 4.4 acceptor on
+`127.0.0.1` for an initiator you run yourself. It waits for your Logon, takes
+one NewOrderSingle, answers with an ExecutionReport *New* and an
+ExecutionReport *Filled* at the configured price, and waits for your Logout.
+
+```
+your initiator  --- Logon ------------------------>  serve
+                --- NewOrderSingle (Buy 100) ----->
+                <-- ExecutionReport New  (39=0) ---
+                <-- ExecutionReport Filled (39=2) -   LastQty 100, CumQty 100,
+                --- Logout ----------------------->   LeavesQty 0, AvgPx 100.00
+```
+
+| | `demo` | `serve` |
+|-|--------|---------|
+| Client side | FaultHex's own engine and ledger | your application |
+| Relay and fault | yes | no |
+| Order | fixed by the scenario | yours, checked against a profile |
+| Verdict | about the client: PASS / FAIL / ERROR | about the simulator: PASS / FAIL / ERROR; the business verdict is **NOT EVALUATED** |
+
+The last row is the important one. `serve` cannot see what your application
+did with the reports, so a `serve` PASS says the simulator did its part
+correctly, with evidence, and nothing about your application's position.
+
+The configuration is a small, strict JSON file (`examples/serve/new-then-fill.json`):
+CompIDs, port, accepted sides and order types, `max_qty`, the fill price, and
+timeouts. Exit codes are the demo's: 0 PASS, 1 FAIL (the initiator violated
+the profile or the protocol), 2 ERROR (no verdict), 64 (unusable command line,
+configuration or output directory). `docs/serve.md` has the configuration
+reference, the lifecycle, the evidence, the supported messages and
+troubleshooting.
+
+First-version limits: one order per run, Buy only, Market and Limit, whole
+shares, one complete fill at a fixed price, no cancel or replace, loopback
+only, synthetic data only.
+
 ## Reading a result
 
 Three claims, in three renderings of one verdict — the terminal line, the
@@ -369,16 +421,18 @@ both. The broker's bind address comes from a patch to QuickFIX
 binds `INADDR_ANY` (`docs/M0-deviations.md`, C8, closed in M0.9). That is the
 extent of the isolation claim: nothing here has had a security review.
 
-- **No external system under test.** Both FIX engines are FaultHex's own
-  fixtures. You cannot point this at another party's gateway, and nothing here
-  constitutes a finding about any third-party trading platform.
+- **No external system under test in `demo`.** Both FIX engines are
+  FaultHex's own fixtures. `serve` accepts a synthetic initiator of your own
+  on the loopback address, and does not evaluate it. You cannot point either
+  at another party's gateway, and nothing here constitutes a finding about
+  any third-party trading platform.
 - **Not production software.** No stability guarantee, no supported upgrade
   path, no security review.
 - **Linux and Windows x86_64 only.** Windows builds with MSVC, see
   `docs/adr/0003-windows-native-port.md`. Four journal tests need a POSIX FIFO
   and are skipped on Windows, with the reason in the test output.
-- **One session, one connection, three scenarios.** No scenario language, no
-  TLS, no multi-session topology, no GUI.
+- **One session, one connection, three scenarios and one serve profile.** No
+  scenario language, no TLS, no multi-session topology, no GUI.
 - **FIX 4.4 only**, against the stock dictionary, with validation always on.
 - **Synthetic data throughout.** No production systems, no real accounts, no
   credentials.
@@ -469,7 +523,8 @@ cmake --install build/gcc --component faulthex --prefix <dir>
 
 This installs `bin/faulthex` (`faulthex.exe` on Windows),
 `share/faulthex/FIX44.xml`, and `share/doc/faulthex` with the licences, the
-notice and the QuickFIX patches. The installed binary uses the dictionary
+notice, the QuickFIX patches, `serve.md` and the serve example configuration
+(`share/doc/faulthex/examples/serve/new-then-fill.json`). The installed binary uses the dictionary
 beside it. Pass `--component faulthex`: without it CMake also installs what
 QuickFIX's own build declares (headers, a static library). On Windows the
 binary links the C runtime statically and imports only system DLLs.
@@ -487,7 +542,9 @@ src/model/      broker and client ledgers — pure domain, no FIX, no sockets
 src/fixtures/   the QuickFIX acceptor and initiator, and FIX44 ⇄ domain mapping
 src/trace/      the run journal and the relay-to-journal adapter
 src/experiment/ the scenario runner and the pass/fail/error classification
+src/serve/      `faulthex serve`: configuration, the new-then-fill profile, the run
 src/cli/        the command line
+examples/       a serve configuration to start from
 tests/          unit tests, plus integration tests over real loopback TCP
 ```
 
@@ -497,6 +554,10 @@ tests/          unit tests, plus integration tests over real loopback TCP
   built against, with justification, and every review finding accepted rather
   than fixed. The specification itself is owner-maintained, lives outside this
   repository, and is not a project artifact.
+- `docs/serve.md` — `faulthex serve`: configuration, lifecycle, exit codes,
+  evidence, supported messages, troubleshooting
+- `docs/order-model.md` — order states, quantity invariants, `Filled` as a
+  terminal state, `AvgPx` and its rounding
 - `docs/protocol-notes.md` — the FIX 4.4 exchange actually observed, including
   the native retransmission, and why a session replay and a duplicate
   application report are not the same thing
@@ -504,6 +565,8 @@ tests/          unit tests, plus integration tests over real loopback TCP
 - `docs/adr/0002-project-name.md` — the rename from the working title
 - `docs/adr/0003-windows-native-port.md`: the Windows build and the patched
   QuickFIX
+- `docs/adr/0004-serve-broker-only.md` — why `serve` runs the broker alone,
+  and why it does not judge the external application
 - `docs/M1-backlog.md` — what the M0.7 review found and did not fix, with
   priorities and the condition under which each can be called closed
 - `docs/upstream/QF-01-quickfix-thread-safety.md` — the QuickFIX races, the

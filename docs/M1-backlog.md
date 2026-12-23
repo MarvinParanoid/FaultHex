@@ -193,7 +193,7 @@ deciding what an absent boolean should mean for every reader, not just this
 one. *Closed when* a `boolean_at` returning `std::optional<bool>` exists and
 every site that reads a flag states which way it fails.
 
-## B-12 · P2 · The model cannot express a completed order
+## B-12 · P2 · The model cannot express a completed order — closed (P1.1)
 
 *Source:* deviation C26, raised as FH-R04. *Where:*
 `include/faulthex/model/order.hpp`, `OrdStatus`.
@@ -209,9 +209,14 @@ invariant, and scenarios that make it worth having. *Closed when* an order can
 be filled completely, the FIX 4.4 mapping round-trips `39=2`, and at least one
 scenario exercises it end to end.
 
-*Status (P1.1):* the first two conditions are met -- both ledgers model
-`Filled` and the mapping round-trips `39=2` (C26, revised). Stays open until
-the end-to-end scenario of `faulthex serve` exercises a filled order.
+*Status: closed in P1.1.* All three conditions are met. Both ledgers model
+`Filled` as a terminal state and the mapping round-trips `39=2` (C26,
+revised; `docs/order-model.md`). The end-to-end tests of `faulthex serve`
+exercise a filled order over real loopback FIX against an independent
+synthetic initiator. That initiator applies the *New* and *Filled* reports to
+its own `ClientLedger` and agrees with the saved broker ledger, in process
+(`tests/integration/test_serve_runner.cpp`, three order variants) and with
+the CLI binary as a separate process (`cli.serve.e2e.*`).
 
 ## B-13 · P2 · Four journal tests do not run on Windows
 

@@ -1,0 +1,101 @@
+# The order model: states, quantities, `Filled` and `AvgPx`
+
+FaultHex keeps an order's state twice. The **broker ledger** is the truth of
+what the simulated broker did. The **client ledger** is what a client
+application should conclude from the reports it receives. They are derived
+independently and compared, never copied from each other. This page
+describes the model both share. It applies to `faulthex demo` and to
+`faulthex serve` alike. `serve` keeps only the broker ledger (see
+`docs/serve.md`).
+
+## States
+
+| `OrdStatus` | FIX `39` | Meaning |
+|-------------|----------|---------|
+| `PendingNew` | — | client side only: sent, not yet acknowledged. Never on the wire |
+| `New` | `0` | acknowledged, nothing executed |
+| `PartiallyFilled` | `1` | something executed, something left |
+| `Filled` | `2` | everything executed. **Terminal** |
+
+The reports the broker sends, and the only status pairs the FIX mapping
+accepts in either direction:
+
+| Report | `ExecType` (150) | `OrdStatus` (39) |
+|--------|------------------|------------------|
+| acknowledgement | `0` New | `0` New |
+| execution, order not complete | `F` Trade | `1` PartiallyFilled |
+| execution that completes the order | `F` Trade | `2` Filled |
+
+Any other pair is refused on the way out and on the way in. So is a pair that
+contradicts its own quantities: `Filled` with `LeavesQty > 0`, or
+`PartiallyFilled` with `LeavesQty = 0`.
+
+## Quantity invariants
+
+On both ledgers, at every moment:
+
+```
+0 <= executed_qty <= original_qty
+leaves_qty = original_qty - executed_qty
+```
+
+and the status follows from the quantities: `New` while nothing is executed,
+`PartiallyFilled` while `0 < executed_qty < original_qty`, `Filled` when
+`executed_qty = original_qty`.
+
+- An execution that would take `executed_qty` past `original_qty` is refused
+  (`quantity_out_of_bounds`), before any state changes: 101 of 100 never
+  happens.
+- An execution with `LastQty <= 0` is refused.
+- The client accumulates its total from `LastQty`, and its status from its
+  own total. It never adopts the broker's `CumQty` or `OrdStatus`. A client
+  that copied them would agree with the broker by construction.
+
+## `Filled` is terminal
+
+Once an order is `Filled`, a **new** execution against it is refused as
+`order_closed`. Trade corrections, busts and cancellations are not modelled.
+
+Identity is checked before state, so a terminal order still behaves correctly
+under repeats:
+
+- a repeat of an execution or acknowledgement already accepted is a
+  duplicate, ignored without changing anything;
+- a different story under an `ExecID` already used is a conflict;
+- an acknowledgement that arrives late, after executions, rolls nothing back;
+- only an execution never seen before is `order_closed`, and since it is
+  refused it is not remembered.
+
+The broker keeps every report it issued and can issue each one again
+unchanged, for a session-level resend, after `Filled` as before it.
+
+## `AvgPx` and rounding
+
+Prices have two decimal places. Each ledger keeps the **exact** cost of what
+it executed:
+
+```
+executed_cost = Σ LastQty × LastPx        (in hundredths, int64)
+AvgPx         = executed_cost / executed_qty, rounded half-up to 0.01
+```
+
+- Rounding happens once, on the exact total. An average is never recomputed
+  from an earlier, already rounded average, so it does not drift over many
+  executions.
+- Half-up on the last decimal place, which for these non-negative values is
+  also half away from zero: 30 at 100.00 and 70 at 100.01 cost 1 000 070
+  hundredths, and 1 000 070 / 100 = 10 000.7, so `AvgPx` is 100.01.
+- The division uses quotient and remainder in `int64`, with no wider type,
+  so it gives the same result with every compiler.
+- A cost that would not fit in `int64` (about 9.2 × 10^16 currency units) is
+  refused as `quantity_out_of_bounds`, not wrapped. The `serve` configuration
+  refuses a `max_qty` whose cost at `fill_price` would not fit.
+- The client computes its own `executed_cost` from `LastQty` and `LastPx`,
+  and does not take the broker's `AvgPx`. A trade report without `LastPx` is
+  refused.
+
+With a single execution, as in `serve`'s `new-then-fill`, `AvgPx` equals
+`LastPx` exactly.
+
+The history of this model, and why `Filled` arrived only in P1.1, is deviation
+C26 in `docs/M0-deviations.md`.

@@ -44,7 +44,7 @@ C14 and C15.
 | C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
 | C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
 | C23 | L | §10 | CI builds on GCC 14 / Clang 19, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
-| C26 | L | §6, §9 | The fixture models partial fills only; a fill that would close the order is refused by both ledgers | **revised (P1.1)**: `Filled` is modelled; a new execution on a filled order is `order_closed` |
+| C26 | L | §6, §9 | The fixture models partial fills only; a fill that would close the order is refused by both ledgers | **lifted (P1.1)**: `Filled` is modelled and terminal; a new execution on a filled order is `order_closed`; B-12 closed |
 | C28 | C | §3 | Native Windows build with MSVC, against QuickFIX with a verified patch stack | **done (M0.9)** |
 
 ---
