@@ -1,0 +1,861 @@
+#include "faulthex/serve/runner.hpp"
+
+#include "experiment/checks.hpp"
+
+#include "faulthex/build_info.hpp"
+#include "faulthex/fixtures/engine.hpp"
+#include "faulthex/fixtures/session_config.hpp"
+#include "faulthex/trace/journal.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <format>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace faulthex::serve {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using experiment::Check;
+using experiment::CheckKind;
+using experiment::Status;
+using nlohmann::json;
+using namespace std::chrono_literals;
+
+constexpr const char *kListenAddress = "127.0.0.1";
+
+/// How long the broker waits for its own Logout to be answered before it
+/// stops the acceptor anyway. Bounded, so teardown is bounded.
+constexpr auto kLogoutGrace = 10s;
+
+// ---------------------------------------------------------------------------
+// The output directory
+// ---------------------------------------------------------------------------
+
+/// Takes the run's directory for this process alone.
+///
+/// The directory may not exist yet, or may exist empty. Ownership is then
+/// claimed by creating `quickfix/` inside it, which the file system does
+/// atomically: of two processes given the same --out, exactly one creates it
+/// and the other is refused, so no two runs ever share a session store.
+std::expected<void, std::string> claim(const std::filesystem::path &out) {
+  std::error_code ec;
+  if (std::filesystem::exists(out, ec)) {
+    if (!std::filesystem::is_directory(out, ec)) {
+      return std::unexpected(std::format("{} exists and is not a directory", out.string()));
+    }
+    if (!std::filesystem::is_empty(out, ec)) {
+      return std::unexpected(std::format(
+          "{} already exists and is not empty; refusing to overwrite a previous run", out.string()));
+    }
+  }
+  std::filesystem::create_directories(out, ec);
+  if (ec) {
+    return std::unexpected(std::format("cannot create {}: {}", out.string(), ec.message()));
+  }
+  if (!std::filesystem::create_directory(out / "quickfix", ec) || ec) {
+    return std::unexpected(std::format(
+        "{} is being used by another run; refusing to share its session store",
+        out.string()));
+  }
+  for (const char *sub : {"quickfix/store", "quickfix/log"}) {
+    std::filesystem::create_directories(out / sub, ec);
+    if (ec) {
+      return std::unexpected(std::format("cannot create {}: {}", (out / sub).string(), ec.message()));
+    }
+  }
+  return {};
+}
+
+/// An identity for this run's broker-side ids. Time-based, to the
+/// millisecond, so that ids from two runs do not collide in an initiator
+/// that remembers ExecIDs across runs.
+std::string run_tag() {
+  const auto now = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+  std::string tag = std::format("{:%Y%m%d%H%M%S}", now);
+  std::erase(tag, '.');
+  return tag;
+}
+
+// ---------------------------------------------------------------------------
+// Serialisation
+// ---------------------------------------------------------------------------
+
+json to_json(const model::ExecutionReport &r) {
+  json out{{"order_id", r.order_id},
+           {"cl_ord_id", r.cl_ord_id},
+           {"exec_id", r.exec_id},
+           {"exec_type", model::to_string(r.exec_type)},
+           {"ord_status", model::to_string(r.ord_status)},
+           {"side", model::to_string(r.side)},
+           {"symbol", r.symbol},
+           {"order_qty", r.order_qty},
+           {"cum_qty", r.cum_qty},
+           {"leaves_qty", r.leaves_qty},
+           {"avg_px", r.avg_px.to_string()}};
+  out["last_qty"] = r.last_qty ? json(*r.last_qty) : json(nullptr);
+  out["last_px"] = r.last_px ? json(r.last_px->to_string()) : json(nullptr);
+  return out;
+}
+
+json to_json(const model::NewOrder &o) {
+  json out{{"cl_ord_id", o.cl_ord_id},
+           {"symbol", o.symbol},
+           {"side", model::to_string(o.side)},
+           {"ord_type", model::to_string(o.ord_type)},
+           {"order_qty", o.order_qty}};
+  out["price"] = o.price ? json(o.price->to_string()) : json(nullptr);
+  out["time_in_force"] = o.time_in_force ? json(*o.time_in_force) : json(nullptr);
+  out["exec_inst"] = o.exec_inst ? json(*o.exec_inst) : json(nullptr);
+  return out;
+}
+
+json to_json(const model::BrokerSnapshot &s) {
+  json out{{"order_accepted", s.order_accepted},
+           {"cl_ord_id", s.cl_ord_id},
+           {"order_id", s.order_id},
+           {"symbol", s.symbol},
+           {"order_status", model::to_string(s.order_status)},
+           {"original_qty", s.original_qty},
+           {"executed_qty", s.executed_qty},
+           {"leaves_qty", s.leaves_qty},
+           {"applied_execution_count", s.applied_execution_count},
+           {"unique_exec_ids", s.unique_exec_ids},
+           {"executed_cost", s.executed_cost}};
+  const auto avg = model::average_price(s.executed_cost, s.executed_qty);
+  out["avg_px"] = avg ? json(avg->to_string()) : json(nullptr);
+  return out;
+}
+
+json to_json(const fixtures::EngineCounters &c) {
+  return json{{"logons", c.logons},
+              {"logouts", c.logouts},
+              {"logouts_received", c.logouts_received},
+              {"logouts_sent", c.logouts_sent},
+              {"app_messages_in", c.app_messages_in},
+              {"app_messages_out", c.app_messages_out},
+              {"app_messages_requested", c.app_messages_requested},
+              {"app_messages_resent", c.app_messages_resent},
+              {"session_rejects_sent", c.session_rejects_sent},
+              {"session_rejects_received", c.session_rejects_received},
+              {"business_rejects_sent", c.business_rejects_sent},
+              {"business_rejects_received", c.business_rejects_received},
+              {"unsupported_messages_in", c.unsupported_messages_in}};
+}
+
+json to_json(const Check &check) {
+  return json{{"id", check.id},
+              {"kind", experiment::to_string(check.kind)},
+              {"statement", check.statement},
+              {"satisfied", check.satisfied},
+              {"observed", check.observed},
+              {"evidence", check.evidence}};
+}
+
+// ---------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------
+
+/// Everything the run learned, filled in as it goes. The checks at the end
+/// read only this; nothing is re-derived from live objects afterwards.
+struct Observed {
+  bool listening{};
+  std::string listen_error;
+  std::optional<fixtures::LogonDetails> logon;
+  std::optional<fixtures::InboundOrder> first;
+  std::optional<ProfileViolation> violation;
+  bool order_accepted{};
+  std::string accept_error;
+  bool ack_sent{};
+  std::string ack_error;
+  bool fill_recorded{};
+  bool fill_sent{};
+  std::string fill_error;
+  std::size_t repeated_deliveries{};
+  std::size_t second_orders{};
+  std::vector<json> later_orders;
+  Termination termination{Termination::internal_error};
+  std::string internal_error;
+
+  // Journal ids backing each claim.
+  std::uint64_t listening_id{}, logon_id{}, order_id{}, accepted_id{}, ack_id{}, recorded_id{},
+      fill_id{}, end_id{};
+};
+
+enum class Woke : std::uint8_t { condition, timeout, stopped };
+
+/// Waits for `pred` against the engine, until `deadline`. The engine's
+/// generation counter makes this an event wait, not a poll: the predicate is
+/// re-read only when a callback has changed something. The wait is cut into
+/// slices of at most 200 ms solely so a stop request is noticed promptly.
+template <typename Pred>
+Woke await(const fixtures::BrokerEngine &engine, Pred pred, Clock::time_point deadline,
+           const std::atomic<bool> *stop) {
+  for (;;) {
+    const auto seen = engine.generation();
+    if (pred()) {
+      return Woke::condition;
+    }
+    if (stop != nullptr && stop->load()) {
+      return Woke::stopped;
+    }
+    const auto now = Clock::now();
+    if (now >= deadline) {
+      return Woke::timeout;
+    }
+    const auto slice = std::min<Clock::duration>(deadline - now, 200ms);
+    (void)engine.wait_change(seen, std::chrono::duration_cast<std::chrono::milliseconds>(slice) + 1ms);
+  }
+}
+
+/// How the session ended, from what was exchanged rather than from who
+/// asked: a Logout received before one was sent was the initiator's; one sent
+/// first was the broker's; none at all was a lost connection.
+Termination ended_by(const fixtures::EngineCounters &c, bool broker_asked) {
+  if (broker_asked && c.logouts_sent > 0) {
+    return Termination::broker_initiated_logout;
+  }
+  if (c.logouts_received > 0) {
+    return Termination::initiator_logout;
+  }
+  return Termination::connection_lost;
+}
+
+class Run {
+public:
+  Run(const ServeOptions &options, const ProgressSink &progress)
+      : options_(options), progress_(progress), journal_(options.out) {}
+
+  ServeOutcome execute();
+
+private:
+  void say(std::string_view line) const {
+    if (progress_) {
+      progress_(line);
+    }
+  }
+  std::uint64_t note(std::string_view type, const json &context) {
+    return journal_.record(type, context);
+  }
+  [[nodiscard]] Clock::time_point after(std::chrono::seconds s) const { return Clock::now() + s; }
+
+  void session(fixtures::BrokerEngine &engine);
+  void handle_order(fixtures::BrokerEngine &engine);
+  void wait_logout(fixtures::BrokerEngine &engine);
+  void take_later_orders(const fixtures::BrokerEngine &engine);
+  void broker_logout(fixtures::BrokerEngine &engine, const std::string &reason);
+
+  std::vector<Check> checks(const fixtures::EngineCounters &counters,
+                            const model::BrokerSnapshot &ledger, bool journal_ok,
+                            const std::string &journal_detail);
+  void step_checks(std::vector<Check> &out, const fixtures::EngineCounters &counters,
+                   const model::BrokerSnapshot &ledger) const;
+  json summary(const ServeOutcome &outcome, const fixtures::EngineCounters &counters,
+               const model::BrokerSnapshot &ledger, const std::vector<json> &reports) const;
+  json manifest() const;
+
+  const ServeOptions &options_;
+  const ProgressSink &progress_;
+  trace::Journal journal_;
+  Observed seen_;
+  std::size_t inbound_taken_{};
+  bool broker_asked_logout_{};
+  std::string tag_{run_tag()};
+  std::string order_id_{std::format("SIM-ORD-{}", tag_)};
+  std::string ack_exec_id_{std::format("SIM-EXEC-{}-1", tag_)};
+  std::string fill_exec_id_{std::format("SIM-EXEC-{}-2", tag_)};
+};
+
+void Run::broker_logout(fixtures::BrokerEngine &engine, const std::string &reason) {
+  broker_asked_logout_ = true;
+  if (const auto asked = engine.logout(reason); !asked) {
+    note("broker_logout_failed", {{"detail", asked.error()}});
+    return;
+  }
+  note("broker_logout_requested", {{"reason", reason}});
+  (void)await(engine, [&] { return !engine.logged_on(); }, after(kLogoutGrace), nullptr);
+}
+
+void Run::take_later_orders(const fixtures::BrokerEngine &engine) {
+  const auto inbound = engine.inbound_orders();
+  for (; inbound_taken_ < inbound.size(); ++inbound_taken_) {
+    const auto &later = inbound[inbound_taken_];
+    json event{{"seq_num", later.seq_num},
+               {"poss_dup", later.poss_dup},
+               {"poss_resend", later.poss_resend}};
+    LaterOrder kind = LaterOrder::second_order;
+    if (later.order && seen_.first && seen_.first->order) {
+      kind = classify_later(*seen_.first->order, *later.order);
+      event["order"] = to_json(*later.order);
+    } else if (!later.order) {
+      event["unreadable"] = later.order.error();
+    }
+    event["classification"] =
+        kind == LaterOrder::repeated_delivery ? "repeated_delivery" : "second_order";
+    if (kind == LaterOrder::repeated_delivery) {
+      seen_.repeated_deliveries += 1;
+      say("Repeated delivery of the accepted order ignored");
+    } else {
+      seen_.second_orders += 1;
+      say("Second order refused: one order per run; it is not executed");
+    }
+    note("later_order", event);
+    seen_.later_orders.push_back(std::move(event));
+  }
+}
+
+void Run::handle_order(fixtures::BrokerEngine &engine) {
+  const auto inbound = engine.inbound_orders();
+  seen_.first = inbound.front();
+  inbound_taken_ = 1;
+  const auto &first = *seen_.first;
+
+  json event{{"seq_num", first.seq_num},
+             {"poss_dup", first.poss_dup},
+             {"poss_resend", first.poss_resend}};
+  if (first.order) {
+    event["order"] = to_json(*first.order);
+    seen_.violation = check(options_.config.profile, *first.order);
+  } else {
+    event["unreadable"] = first.order.error();
+    seen_.violation = ProfileViolation{"unreadable_order", first.order.error()};
+  }
+  seen_.order_id = note("order_received", event);
+
+  if (seen_.violation) {
+    note("profile_violation", {{"code", seen_.violation->code}, {"detail", seen_.violation->detail}});
+    say(std::format("Order refused: {} ({})", seen_.violation->code, seen_.violation->detail));
+    seen_.termination = Termination::profile_violation;
+    broker_logout(engine, std::format("profile violation: {}", seen_.violation->code));
+    return;
+  }
+
+  // ORDER ACCEPTED, then ACKNOWLEDGED: the ledger's acceptance and the send
+  // are separate facts with separate evidence. acknowledge() does both; which
+  // one failed is read back from the ledger.
+  const auto acked = engine.acknowledge();
+  const auto after_accept = engine.snapshot();
+  seen_.order_accepted = after_accept.order_accepted;
+  if (seen_.order_accepted) {
+    seen_.accepted_id = note("order_accepted", {{"broker_ledger", to_json(after_accept)}});
+    const auto &order = *first.order;
+    say("Order accepted");
+    say(std::format("  ClOrdID: {}", order.cl_ord_id));
+    say(std::format("  Symbol: {}", order.symbol));
+    say(std::format("  Quantity: {}", order.order_qty));
+  } else {
+    seen_.accept_error = acked ? "the ledger did not record the order" : acked.error();
+  }
+  if (acked) {
+    seen_.ack_sent = true;
+    seen_.ack_id = note("report_sent", {{"exec_id", ack_exec_id_},
+                                        {"exec_type", "New"},
+                                        {"source", "send_api"},
+                                        {"counters", to_json(engine.counters())}});
+    say("Acknowledgement issued");
+  } else {
+    seen_.ack_error = acked.error();
+    note("report_send_failed", {{"exec_id", ack_exec_id_}, {"detail", acked.error()}});
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = std::format("the acknowledgement was not sent: {}", acked.error());
+    return;
+  }
+
+  // FILLED, then REPORT SENT.
+  const auto plan = planned_fill(options_.config.profile, *first.order);
+  const auto filled = engine.fill(fill_exec_id_, plan.qty, plan.price);
+  const auto after_fill = engine.snapshot();
+  seen_.fill_recorded = after_fill.order_status == model::OrdStatus::Filled;
+  if (seen_.fill_recorded) {
+    seen_.recorded_id = note("execution_recorded", {{"broker_ledger", to_json(after_fill)}});
+  }
+  if (filled) {
+    seen_.fill_sent = true;
+    seen_.fill_id = note("report_sent", {{"exec_id", fill_exec_id_},
+                                         {"exec_type", "Trade"},
+                                         {"ord_status", "Filled"},
+                                         {"source", "send_api"},
+                                         {"counters", to_json(engine.counters())}});
+    say("Execution issued");
+    if (const auto report = engine.issued_report(fill_exec_id_)) {
+      say(std::format("  LastQty: {}", report->last_qty.value_or(0)));
+      say(std::format("  LastPx: {}", report->last_px ? report->last_px->to_string() : "-"));
+      say(std::format("  AvgPx: {}", report->avg_px.to_string()));
+      say(std::format("  CumQty: {}", report->cum_qty));
+      say(std::format("  LeavesQty: {}", report->leaves_qty));
+    }
+  } else {
+    seen_.fill_error = filled.error();
+    note("report_send_failed", {{"exec_id", fill_exec_id_}, {"detail", filled.error()}});
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = std::format("the execution was not reported: {}", filled.error());
+  }
+}
+
+void Run::wait_logout(fixtures::BrokerEngine &engine) {
+  say("Waiting for Logout");
+  const auto deadline = after(options_.config.timeouts.logout);
+  for (;;) {
+    const auto taken = inbound_taken_;
+    const auto woke = await(
+        engine,
+        [&] { return !engine.logged_on() || engine.inbound_orders().size() > taken; }, deadline,
+        options_.stop_requested);
+    take_later_orders(engine);
+    if (woke == Woke::condition && engine.logged_on()) {
+      continue; // a later order arrived; keep waiting for the logout
+    }
+    if (woke == Woke::condition) {
+      seen_.termination = ended_by(engine.counters(), broker_asked_logout_);
+    } else if (woke == Woke::timeout) {
+      seen_.termination = Termination::observation_window_elapsed;
+      note("observation_window_elapsed", {{"logout_timeout_s", options_.config.timeouts.logout.count()}});
+      broker_logout(engine, "observation window elapsed");
+    } else {
+      seen_.termination = Termination::interrupted;
+      broker_logout(engine, "interrupted");
+    }
+    return;
+  }
+}
+
+void Run::session(fixtures::BrokerEngine &engine) {
+  const auto &config = options_.config;
+
+  // LISTENING: the acceptor really bound the configured port.
+  try {
+    const auto bound = engine.start();
+    if (bound != config.session.listen_port) {
+      seen_.listen_error =
+          std::format("the acceptor bound {} instead of {}", bound, config.session.listen_port);
+    } else {
+      seen_.listening = true;
+    }
+  } catch (const std::exception &e) {
+    seen_.listen_error = std::format("cannot listen on {}:{}: {}", kListenAddress,
+                                     config.session.listen_port, e.what());
+  }
+  if (!seen_.listening) {
+    note("listen_failed", {{"detail", seen_.listen_error}});
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = seen_.listen_error;
+    return;
+  }
+  seen_.listening_id = note("listening", {{"address", kListenAddress},
+                                          {"port", config.session.listen_port}});
+  say(std::format("Listening: {}:{}", kListenAddress, config.session.listen_port));
+  say("Waiting for FIX Logon");
+
+  // SESSION READY: QuickFIX completed a Logon with the configured identity
+  // (it refuses any other CompIDs before the application hears of them).
+  switch (await(engine, [&] { return engine.logged_on(); }, after(config.timeouts.logon),
+                options_.stop_requested)) {
+  case Woke::condition: break;
+  case Woke::timeout:
+    note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()}});
+    seen_.termination = Termination::logon_timeout;
+    say("No Logon before the logon timeout");
+    return;
+  case Woke::stopped:
+    seen_.termination = Termination::interrupted;
+    return;
+  }
+  seen_.logon = engine.logon_details();
+  json logon{{"sender_comp_id", config.session.sender_comp_id},
+             {"target_comp_id", config.session.target_comp_id}};
+  if (seen_.logon) {
+    logon["heartbeat_seconds"] = seen_.logon->heartbeat_seconds;
+    logon["reset_seq_num"] = seen_.logon->reset_seq_num;
+    logon["seq_num"] = seen_.logon->seq_num;
+  }
+  seen_.logon_id = note("session_established", logon);
+  say("Session established");
+  say("Waiting for order");
+
+  // An order, or the session ending without one.
+  switch (await(engine,
+                [&] { return !engine.inbound_orders().empty() || !engine.logged_on(); },
+                after(config.timeouts.order), options_.stop_requested)) {
+  case Woke::condition: break;
+  case Woke::timeout:
+    note("order_timeout", {{"order_timeout_s", config.timeouts.order.count()}});
+    say("No order before the order timeout");
+    broker_logout(engine, "no order before the order timeout");
+    seen_.termination = Termination::order_timeout;
+    return;
+  case Woke::stopped:
+    seen_.termination = Termination::interrupted;
+    broker_logout(engine, "interrupted");
+    return;
+  }
+  if (engine.inbound_orders().empty()) {
+    seen_.termination = ended_by(engine.counters(), broker_asked_logout_);
+    note("session_ended_before_order", {{"termination", to_string(seen_.termination)}});
+    say("The session ended before any order arrived");
+    return;
+  }
+
+  handle_order(engine);
+  if (seen_.violation || !seen_.internal_error.empty()) {
+    return;
+  }
+  wait_logout(engine);
+}
+
+std::vector<Check> Run::checks(const fixtures::EngineCounters &counters,
+                               const model::BrokerSnapshot &ledger, bool journal_ok,
+                               const std::string &journal_detail) {
+  std::vector<Check> out;
+  step_checks(out, counters, ledger);
+  // Whatever step the run reached, how it ended and whether its evidence was
+  // written are always stated.
+  const auto end = seen_.end_id;
+  out.push_back(Check{.id = "serve.run_completed",
+                      .kind = CheckKind::evidence,
+                      .statement = "the run reached its end rather than being cut short",
+                      .satisfied = seen_.termination != Termination::interrupted
+                                && seen_.termination != Termination::internal_error,
+                      .observed = std::string{to_string(seen_.termination)},
+                      .evidence = end != 0 ? std::vector<std::uint64_t>{end} : std::vector<std::uint64_t>{}});
+  out.push_back(Check{.id = "journal.complete",
+                      .kind = CheckKind::evidence,
+                      .statement = "every evidence event was written to the run's artifacts",
+                      .satisfied = journal_ok,
+                      .observed = journal_detail,
+                      .evidence = {}});
+  return out;
+}
+
+void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &counters,
+                      const model::BrokerSnapshot &ledger) const {
+  const auto add = [&](CheckKind kind, std::string id, std::string statement, bool satisfied,
+                       std::string observed, std::vector<std::uint64_t> evidence) {
+    std::erase(evidence, 0U);
+    out.push_back(Check{.id = std::move(id),
+                        .kind = kind,
+                        .statement = std::move(statement),
+                        .satisfied = satisfied,
+                        .observed = std::move(observed),
+                        .evidence = std::move(evidence)});
+  };
+  const auto &config = options_.config;
+
+  add(CheckKind::evidence, "serve.listening",
+      std::format("the acceptor was listening on {}:{}", kListenAddress, config.session.listen_port),
+      seen_.listening, seen_.listening ? "bound" : seen_.listen_error, {seen_.listening_id});
+  if (!seen_.listening) {
+    return;
+  }
+  add(CheckKind::evidence, "serve.session_established",
+      std::format("{} logged on as {}", config.session.target_comp_id,
+                  config.session.sender_comp_id) + "'s counterparty",
+      seen_.logon_id != 0,
+      seen_.logon ? std::format("HeartBtInt={} ResetSeqNumFlag={}", seen_.logon->heartbeat_seconds,
+                                seen_.logon->reset_seq_num ? "Y" : "N")
+                  : std::string{"no Logon"},
+      {seen_.logon_id});
+  if (seen_.logon_id == 0) {
+    return;
+  }
+  add(CheckKind::evidence, "serve.order_received", "a NewOrderSingle reached the broker",
+      seen_.first.has_value(),
+      seen_.first ? "received" : std::format("none; the run ended by {}", to_string(seen_.termination)),
+      {seen_.order_id});
+  if (!seen_.first) {
+    return;
+  }
+  add(CheckKind::invariant, "profile.order_compatible",
+      std::format("the order satisfies the {} profile", config.profile.name), !seen_.violation,
+      seen_.violation ? std::format("{}: {}", seen_.violation->code, seen_.violation->detail)
+                      : std::string{"compatible"},
+      {seen_.order_id});
+  if (!seen_.violation) {
+    add(CheckKind::evidence, "serve.order_accepted", "the broker ledger accepted the order",
+        seen_.order_accepted, seen_.order_accepted ? "accepted" : seen_.accept_error,
+        {seen_.accepted_id});
+    add(CheckKind::evidence, "serve.acknowledgement_sent",
+        "an ExecutionReport New was handed to the FIX session", seen_.ack_sent,
+        seen_.ack_sent ? ack_exec_id_ : seen_.ack_error, {seen_.ack_id});
+    add(CheckKind::evidence, "serve.execution_recorded",
+        "the broker ledger recorded the full execution", seen_.fill_recorded,
+        std::format("status={} executed={} leaves={}", model::to_string(ledger.order_status),
+                    ledger.executed_qty, ledger.leaves_qty),
+        {seen_.recorded_id});
+    add(CheckKind::evidence, "serve.execution_sent",
+        "an ExecutionReport Filled was handed to the FIX session", seen_.fill_sent,
+        seen_.fill_sent ? fill_exec_id_ : seen_.fill_error, {seen_.fill_id});
+
+    const auto plan_price = config.profile.fill_price;
+    const auto avg = model::average_price(ledger.executed_cost, ledger.executed_qty);
+    const bool consistent = ledger.order_status == model::OrdStatus::Filled
+                         && ledger.executed_qty == ledger.original_qty && ledger.leaves_qty == 0
+                         && ledger.applied_execution_count == 1 && avg && *avg == plan_price;
+    add(CheckKind::invariant, "broker.execution_consistent",
+        "the order was executed once, in full, at the profile's price", consistent,
+        std::format("executions={} executed={}/{} leaves={} avg_px={}", ledger.applied_execution_count,
+                    ledger.executed_qty, ledger.original_qty, ledger.leaves_qty,
+                    avg ? avg->to_string() : "-"),
+        {seen_.recorded_id});
+  }
+  add(CheckKind::invariant, "profile.single_order",
+      "no second, different order was sent in the same run", seen_.second_orders == 0,
+      std::format("second orders={} repeated deliveries={}", seen_.second_orders,
+                  seen_.repeated_deliveries),
+      {});
+  const auto rejects = counters.session_rejects_sent + counters.session_rejects_received
+                     + counters.business_rejects_sent + counters.business_rejects_received;
+  add(CheckKind::invariant, "protocol.nothing_was_rejected",
+      "neither side rejected a message, and no unsupported message was sent",
+      rejects == 0 && counters.unsupported_messages_in == 0,
+      std::format("session rejects sent={} received={} business rejects sent={} received={} "
+                  "unsupported={}",
+                  counters.session_rejects_sent, counters.session_rejects_received,
+                  counters.business_rejects_sent, counters.business_rejects_received,
+                  counters.unsupported_messages_in),
+      {});
+}
+
+json Run::manifest() const {
+  const auto &build = build_info();
+  const auto &config = options_.config;
+  return json{
+      {"tool", "faulthex"},
+      {"version", build.faulthex_version},
+      {"mode", "serve"},
+      {"profile", config.profile.name},
+      {"config_file", options_.config_file.filename().string()},
+      {"artifacts", options_.out.string()},
+      {"listen", {{"address", kListenAddress}, {"port", config.session.listen_port}}},
+      {"pins",
+       {{"quickfix", build.quickfix_commit},
+        {"quickfix_patch_stack", build.quickfix_patch_stack},
+        {"quickfix_patch_range", build.quickfix_patch_range},
+        {"quickfix_patch_count", build.quickfix_patch_count},
+        {"asio", build.asio_commit},
+        {"json", build.json_commit}}},
+      {"build", {{"compiler", build.compiler}, {"type", build.build_type}}},
+      {"dictionary", std::filesystem::path{build.fix44_dictionary}.filename().string()}};
+}
+
+json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &counters,
+                  const model::BrokerSnapshot &ledger, const std::vector<json> &reports) const {
+  json order = nullptr;
+  if (seen_.first) {
+    order = json{{"seq_num", seen_.first->seq_num},
+                 {"poss_dup", seen_.first->poss_dup},
+                 {"poss_resend", seen_.first->poss_resend}};
+    if (seen_.first->order) {
+      order["fields"] = to_json(*seen_.first->order);
+    } else {
+      order["unreadable"] = seen_.first->order.error();
+    }
+    order["violation"] = seen_.violation
+                             ? json{{"code", seen_.violation->code}, {"detail", seen_.violation->detail}}
+                             : json(nullptr);
+  }
+  json logon = nullptr;
+  if (seen_.logon) {
+    logon = json{{"heartbeat_seconds", seen_.logon->heartbeat_seconds},
+                 {"reset_seq_num", seen_.logon->reset_seq_num},
+                 {"seq_num", seen_.logon->seq_num}};
+  }
+  json checks = json::array();
+  for (const auto &check : outcome.checks) {
+    checks.push_back(to_json(check));
+  }
+  return json{
+      {"mode", "serve"},
+      {"status", experiment::to_string(outcome.simulator)},
+      {"summary", outcome.summary},
+      {"profile", options_.config.profile.name},
+      {"simulator", {{"status", experiment::to_string(outcome.simulator)}}},
+      {"external_business",
+       {{"status", to_string(outcome.external_business)},
+        {"reason", "serve observes only the simulated broker; the external application's "
+                   "handling of the reports is not observed in this mode"}}},
+      {"termination", {{"reason", to_string(outcome.termination)}}},
+      {"session",
+       {{"listen_address", kListenAddress},
+        {"listen_port", options_.config.session.listen_port},
+        {"sender_comp_id", options_.config.session.sender_comp_id},
+        {"target_comp_id", options_.config.session.target_comp_id},
+        {"logon", logon},
+        {"counters", to_json(counters)}}},
+      {"order", order},
+      {"later_orders", seen_.later_orders},
+      {"reports", reports},
+      {"broker_ledger", to_json(ledger)},
+      {"events_recorded", journal_.events_recorded()},
+      {"checks", checks}};
+}
+
+std::string summarise(Status status, const std::vector<Check> &checks, Termination termination) {
+  switch (status) {
+  case Status::pass:
+    return std::format("serve: the simulator completed new-then-fill (ended by {})",
+                       to_string(termination));
+  case Status::fail: {
+    const auto violated = std::ranges::find_if(
+        checks, [](const Check &c) { return c.kind == CheckKind::invariant && !c.satisfied; });
+    if (violated == checks.end()) {
+      return "serve: the scenario or profile was violated";
+    }
+    return std::format("serve: {} does not hold -- expected that {}; observed {}", violated->id,
+                       violated->statement, violated->observed);
+  }
+  case Status::error: {
+    const auto missing = std::ranges::find_if(
+        checks, [](const Check &c) { return c.kind == CheckKind::evidence && !c.satisfied; });
+    if (missing == checks.end()) {
+      return std::format("serve: the run could not be completed ({})", to_string(termination));
+    }
+    return std::format("serve: no verdict -- could not establish that {}; observed {}",
+                       missing->statement, missing->observed);
+  }
+  }
+  return "unknown status";
+}
+
+ServeOutcome Run::execute() {
+  const auto &config = options_.config;
+  note("serve_initializing", {{"profile", config.profile.name},
+                              {"listen_port", config.session.listen_port},
+                              {"sender_comp_id", config.session.sender_comp_id},
+                              {"target_comp_id", config.session.target_comp_id}});
+  const auto config_written = journal_.write_json("config.json", json::parse(normalized_json(config)));
+
+  fixtures::EngineCounters counters;
+  model::BrokerSnapshot ledger;
+  std::vector<json> reports;
+  {
+    fixtures::BrokerEngine engine(
+        fixtures::serve_acceptor_settings(
+            options_.out / "quickfix" / "store", options_.out / "quickfix" / "log",
+            fix44_dictionary_path(),
+            fixtures::AcceptorSession{.sender_comp_id = config.session.sender_comp_id,
+                                      .target_comp_id = config.session.target_comp_id,
+                                      .listen_port = config.session.listen_port,
+                                      .allow_user_defined_fields = config.session.allow_user_defined_fields,
+                                      .check_latency = config.session.check_latency}),
+        model::OrderIdentity{.order_id = order_id_, .ack_exec_id = ack_exec_id_},
+        admission(config.profile));
+
+    if (!config_written) {
+      seen_.termination = Termination::internal_error;
+      seen_.internal_error = std::format("config.json could not be written: {}", config_written.error());
+    } else {
+      session(engine);
+    }
+
+    // Stop the acceptor before reading the final state: stop() returns once
+    // QuickFIX's threads are done, so no callback can still be in flight
+    // when the counters are read or when the engine is destroyed.
+    engine.stop();
+    counters = engine.counters();
+    ledger = engine.snapshot();
+    for (const auto &id : {ack_exec_id_, fill_exec_id_}) {
+      if (const auto report = engine.issued_report(id)) {
+        reports.push_back(to_json(*report));
+      }
+    }
+  }
+  seen_.end_id = note("serve_complete", {{"termination", to_string(seen_.termination)},
+                                         {"counters", to_json(counters)},
+                                         {"broker_ledger", to_json(ledger)}});
+
+  const auto finished = journal_.finish();
+  ServeOutcome outcome;
+  outcome.artifacts = options_.out;
+  outcome.termination = seen_.termination;
+  outcome.checks = checks(counters, ledger, finished.has_value(),
+                          finished ? std::format("{} events recorded", journal_.events_recorded())
+                                   : finished.error());
+  outcome.simulator = experiment::classify(outcome.checks);
+  outcome.summary = summarise(outcome.simulator, outcome.checks, seen_.termination);
+  if (!seen_.internal_error.empty() && outcome.simulator == Status::error) {
+    outcome.summary = std::format("serve: {}", seen_.internal_error);
+  }
+
+  // No relay ran, so nothing was written to the wire streams: removing the
+  // two empty files keeps the artifacts from suggesting a wire capture.
+  std::error_code ec;
+  for (const char *name : {"wire.c2b.fix", "wire.b2c.fix"}) {
+    const auto path = options_.out / name;
+    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) == 0) {
+      std::filesystem::remove(path, ec);
+    }
+  }
+
+  for (const auto &[name, document] :
+       {std::pair{"manifest.json", manifest()},
+        std::pair{"summary.json", summary(outcome, counters, ledger, reports)}}) {
+    if (const auto written = journal_.write_json(name, document); !written) {
+      outcome.checks.push_back(Check{
+          .id = "result.recorded",
+          .kind = CheckKind::evidence,
+          .statement = "the run's verdict and manifest were written to its artifacts",
+          .satisfied = false,
+          .observed = written.error(),
+          .evidence = {}});
+      outcome.simulator = Status::error;
+      outcome.summary = std::format("serve: the result could not be recorded: {}", written.error());
+      return outcome;
+    }
+  }
+  return outcome;
+}
+
+} // namespace
+
+std::string_view to_string(Termination termination) noexcept {
+  switch (termination) {
+  case Termination::initiator_logout:           return "initiator_logout";
+  case Termination::broker_initiated_logout:    return "broker_initiated_logout";
+  case Termination::observation_window_elapsed: return "observation_window_elapsed";
+  case Termination::logon_timeout:              return "logon_timeout";
+  case Termination::order_timeout:              return "order_timeout";
+  case Termination::connection_lost:            return "connection_lost";
+  case Termination::profile_violation:          return "profile_violation";
+  case Termination::internal_error:             return "internal_error";
+  case Termination::interrupted:                return "interrupted";
+  }
+  return "unknown";
+}
+
+std::string_view to_string(ExternalBusiness verdict) noexcept {
+  switch (verdict) {
+  case ExternalBusiness::not_evaluated: return "not_evaluated";
+  }
+  return "unknown";
+}
+
+ServeOutcome serve(const ServeOptions &options, const ProgressSink &progress) noexcept try {
+  if (const auto claimed = claim(options.out); !claimed) {
+    ServeOutcome refused;
+    refused.refused_output = true;
+    refused.simulator = Status::error;
+    refused.summary = claimed.error();
+    refused.artifacts = options.out;
+    return refused;
+  }
+  Run run(options, progress);
+  return run.execute();
+} catch (const std::exception &e) {
+  ServeOutcome failed;
+  failed.summary = std::format("serve: the run could not be set up: {}", e.what());
+  failed.artifacts = options.out;
+  return failed;
+} catch (...) {
+  ServeOutcome failed;
+  failed.summary = "serve: the run could not be set up";
+  failed.artifacts = options.out;
+  return failed;
+}
+
+} // namespace faulthex::serve

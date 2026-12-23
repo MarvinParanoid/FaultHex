@@ -1,0 +1,743 @@
+// P1.1-C -- the serve run, end to end in-process: the lifecycle, the
+// termination reasons, the verdicts and the artifacts.
+//
+// serve() runs on its own thread exactly as the CLI calls it; the other side
+// is either the synthetic initiator (an independent QuickFIX initiator that
+// shares no mapping code with the broker) or, where a test needs to break the
+// connection without a Logout, a raw TCP client that writes FIX by hand.
+// Each test asserts the outcome, the termination reason AND what the
+// artifacts say, because the terminal and the artifacts disagreeing would be
+// a defect of its own.
+
+#include "synthetic_initiator.hpp"
+
+#include "faulthex/fixtures/engine.hpp"
+#include "faulthex/fixtures/run_directory.hpp"
+#include "faulthex/serve/config.hpp"
+#include "faulthex/serve/runner.hpp"
+
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/write.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <quickfix/fix44/OrderCancelRequest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+using namespace faulthex;
+using experiment::Status;
+using nlohmann::json;
+using serve::Termination;
+using test::SyntheticInitiator;
+
+namespace {
+
+constexpr auto kTimeout = 20s;
+
+struct Timeouts {
+  int logon = 20;
+  int order = 20;
+  int logout = 20;
+};
+
+/// The example configuration's shape, on a given port, with given timeouts.
+std::string config_text(std::uint16_t port, Timeouts t, bool allow_user_defined_fields = true) {
+  const json document{
+      {"session",
+       {{"begin_string", "FIX.4.4"},
+        {"sender_comp_id", test::kSimBroker},
+        {"target_comp_id", test::kSimInitiator},
+        {"listen_port", port},
+        {"allow_user_defined_fields", allow_user_defined_fields},
+        {"check_latency", true}}},
+      {"profile",
+       {{"name", "new-then-fill"},
+        {"accept", {{"sides", {"buy"}}, {"ord_types", {"market", "limit"}}, {"max_qty", "1000"}}},
+        {"fill_price", "100.00"}}},
+      {"timeouts_seconds", {{"logon", t.logon}, {"order", t.order}, {"logout", t.logout}}}};
+  return document.dump(2);
+}
+
+json read_json(const std::filesystem::path &path) {
+  std::ifstream in(path);
+  REQUIRE(in.good());
+  return json::parse(in);
+}
+
+std::vector<json> read_events(const std::filesystem::path &path) {
+  std::ifstream in(path);
+  REQUIRE(in.good());
+  std::vector<json> out;
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty()) {
+      out.push_back(json::parse(line));
+    }
+  }
+  return out;
+}
+
+const experiment::Check *find_check(const serve::ServeOutcome &outcome, std::string_view id) {
+  for (const auto &check : outcome.checks) {
+    if (check.id == id) {
+      return &check;
+    }
+  }
+  return nullptr;
+}
+
+/// One serve run on a background thread, listening on a fresh loopback port.
+class ServeRun {
+public:
+  explicit ServeRun(Timeouts timeouts, std::optional<std::uint16_t> fixed_port = std::nullopt)
+      : dir_(std::filesystem::temp_directory_path(), "faulthex-serve-runner",
+             fixtures::RunDirectory::OnDestroy::remove) {
+    // A probed port can be taken again between the probe and the bind; that
+    // shows up as a listen failure, and only then is another port tried.
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      std::uint16_t port = 0;
+      if (fixed_port) {
+        port = *fixed_port;
+      } else {
+        const auto probed = fixtures::reserve_ephemeral_port();
+        REQUIRE(probed.has_value());
+        port = *probed;
+      }
+      auto parsed = serve::parse_config(config_text(port, timeouts));
+      REQUIRE(parsed.has_value());
+      config_ = *parsed;
+      out_ = dir_.root() / std::format("run-{}", attempt);
+      launch();
+      if (fixed_port || wait_listening()) {
+        return;
+      }
+      join();
+    }
+    FAIL("serve never listened on a probed port");
+  }
+
+  ~ServeRun() {
+    stop_.store(true);
+    join();
+  }
+
+  ServeRun(const ServeRun &) = delete;
+  ServeRun &operator=(const ServeRun &) = delete;
+
+  [[nodiscard]] std::uint16_t port() const { return config_.session.listen_port; }
+  [[nodiscard]] const std::filesystem::path &out() const { return out_; }
+  [[nodiscard]] const fixtures::RunDirectory &dir() const { return dir_; }
+  void request_stop() { stop_.store(true); }
+
+  /// Waits for the run to end and returns its outcome.
+  const serve::ServeOutcome &finish() {
+    join();
+    REQUIRE(outcome_.has_value());
+    return *outcome_;
+  }
+
+  [[nodiscard]] bool printed(std::string_view text) const {
+    const std::lock_guard lock(mutex_);
+    for (const auto &line : lines_) {
+      if (line.find(text) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Waits until the run has printed a line containing `text`.
+  [[nodiscard]] bool wait_printed(std::string_view text) const {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, kTimeout, [&] {
+      for (const auto &line : lines_) {
+        if (line.find(text) != std::string::npos) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  [[nodiscard]] std::unique_ptr<SyntheticInitiator> initiator(bool reset_on_logon = false) const {
+    auto made = std::make_unique<SyntheticInitiator>(test::InitiatorOptions{
+        .store = dir_.client_store(),
+        .log = dir_.client_log(),
+        .dictionary = FAULTHEX_FIX44_DICTIONARY,
+        .port = port(),
+        .reset_on_logon = reset_on_logon});
+    made->start();
+    REQUIRE(made->wait_logon(kTimeout));
+    return made;
+  }
+
+private:
+  void launch() {
+    done_ = false;
+    lines_.clear();
+    outcome_.reset();
+    thread_ = std::thread([this] {
+      const serve::ServeOptions options{.config = config_,
+                                        .config_file = "serve-test.json",
+                                        .out = out_,
+                                        .stop_requested = &stop_};
+      auto result = serve::serve(options, [this](std::string_view line) {
+        const std::lock_guard lock(mutex_);
+        lines_.emplace_back(line);
+        changed_.notify_all();
+      });
+      const std::lock_guard lock(mutex_);
+      outcome_ = std::move(result);
+      done_ = true;
+      changed_.notify_all();
+    });
+  }
+
+  /// True once "Listening" was printed; false if the run ended first.
+  bool wait_listening() {
+    std::unique_lock lock(mutex_);
+    const auto listening = [&] {
+      for (const auto &line : lines_) {
+        if (line.starts_with("Listening:")) {
+          return true;
+        }
+      }
+      return false;
+    };
+    REQUIRE(changed_.wait_for(lock, kTimeout, [&] { return done_ || listening(); }));
+    return listening();
+  }
+
+  void join() {
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  fixtures::RunDirectory dir_;
+  serve::ServeConfig config_;
+  std::filesystem::path out_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+
+  mutable std::mutex mutex_;
+  mutable std::condition_variable changed_;
+  std::vector<std::string> lines_;
+  bool done_{};
+  std::optional<serve::ServeOutcome> outcome_;
+};
+
+/// A FIX peer with no session layer at all: it writes the messages it is
+/// given and can drop the connection without a Logout, which a QuickFIX
+/// initiator never does.
+class RawInitiator {
+public:
+  explicit RawInitiator(std::uint16_t port)
+      : socket_(io_) {
+    socket_.connect(asio::ip::tcp::endpoint{asio::ip::make_address("127.0.0.1"), port});
+  }
+
+  void send(FIX::Message message, std::string_view msg_type) {
+    auto &header = message.getHeader();
+    header.setField(FIX::FIELD::BeginString, "FIX.4.4");
+    header.setField(FIX::FIELD::MsgType, std::string{msg_type});
+    header.setField(FIX::FIELD::SenderCompID, test::kSimInitiator);
+    header.setField(FIX::FIELD::TargetCompID, test::kSimBroker);
+    header.setField(FIX::FIELD::MsgSeqNum, std::to_string(next_seq_++));
+    header.setField(FIX::FIELD::SendingTime,
+                    FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3));
+    const auto bytes = message.toString();
+    asio::write(socket_, asio::buffer(bytes.data(), bytes.size()));
+  }
+
+  void logon() {
+    FIX::Message logon;
+    logon.setField(FIX::FIELD::EncryptMethod, "0");
+    logon.setField(FIX::FIELD::HeartBtInt, "7");
+    send(logon, "A");
+  }
+
+  /// Reads until `count` complete messages have arrived in total; returns
+  /// everything read so far. Bounded by the test's own timeout.
+  std::string read_messages(std::size_t count) {
+    std::array<char, 4096> buf{};
+    while (complete_messages() < count) {
+      std::error_code ec;
+      const auto n = socket_.read_some(asio::buffer(buf), ec);
+      received_.append(buf.data(), n);
+      if (ec) {
+        break;
+      }
+    }
+    return received_;
+  }
+
+  /// Closes the TCP connection: no Logout, no warning.
+  void drop() {
+    std::error_code ignored;
+    socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+    socket_.close(ignored);
+  }
+
+private:
+  [[nodiscard]] std::size_t complete_messages() const {
+    std::size_t n = 0;
+    for (auto at = received_.find("\x01" "10="); at != std::string::npos;
+         at = received_.find("\x01" "10=", at + 1)) {
+      if (received_.find('\x01', at + 1) != std::string::npos) {
+        n += 1;
+      }
+    }
+    return n;
+  }
+
+  asio::io_context io_;
+  asio::ip::tcp::socket socket_;
+  int next_seq_ = 1;
+  std::string received_;
+};
+
+/// The checks every finished run must have in its artifacts, whatever its
+/// verdict: the verdict in summary.json is the one the caller was given.
+void check_artifacts_agree(const serve::ServeOutcome &outcome, const std::filesystem::path &out) {
+  for (const char *name : {"config.json", "manifest.json", "summary.json", "events.jsonl"}) {
+    INFO(name);
+    CHECK(std::filesystem::is_regular_file(out / name));
+  }
+  CHECK(std::filesystem::is_directory(out / "quickfix" / "store"));
+  CHECK(std::filesystem::is_directory(out / "quickfix" / "log"));
+  // No relay ran in serve; empty wire files would suggest a capture.
+  CHECK_FALSE(std::filesystem::exists(out / "wire.c2b.fix"));
+  CHECK_FALSE(std::filesystem::exists(out / "wire.b2c.fix"));
+
+  const auto summary = read_json(out / "summary.json");
+  CHECK(summary.at("mode") == "serve");
+  CHECK(summary.at("status") == std::string{experiment::to_string(outcome.simulator)});
+  CHECK(summary.at("simulator").at("status") == summary.at("status"));
+  CHECK(summary.at("external_business").at("status") == "not_evaluated");
+  CHECK(summary.at("termination").at("reason") == std::string{serve::to_string(outcome.termination)});
+  CHECK(summary.at("summary") == outcome.summary);
+  CHECK(summary.at("checks").size() == outcome.checks.size());
+
+  const auto manifest = read_json(out / "manifest.json");
+  CHECK(manifest.at("mode") == "serve");
+  CHECK(manifest.at("config_file") == "serve-test.json");
+  CHECK(manifest.at("pins").contains("quickfix_patch_stack"));
+
+  const auto events = read_events(out / "events.jsonl");
+  REQUIRE_FALSE(events.empty());
+  CHECK(events.front().at("type") == "serve_initializing");
+  CHECK(events.back().at("type") == "serve_complete");
+}
+
+std::vector<std::string> event_types(const std::filesystem::path &out) {
+  std::vector<std::string> types;
+  for (const auto &event : read_events(out / "events.jsonl")) {
+    types.push_back(event.at("type").get<std::string>());
+  }
+  return types;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// The successful run
+// ---------------------------------------------------------------------------
+
+TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-RUN-1", "SYNX", "100")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+
+  // What arrived on the wire, read as raw tags by the independent initiator.
+  const auto received = initiator->received();
+  REQUIRE(received.size() == 2);
+  const auto &ack = received[0];
+  const auto &fill = received[1];
+  CHECK(test::tag_text(ack, FIX::FIELD::MsgType) == "8");
+  CHECK(test::tag_text(ack, FIX::FIELD::ExecType) == "0");
+  CHECK(test::tag_text(ack, FIX::FIELD::OrdStatus) == "0");
+  CHECK(test::tag_text(ack, FIX::FIELD::ClOrdID) == "SYN-ORD-RUN-1");
+  CHECK(test::tag_text(ack, FIX::FIELD::CumQty) == "0");
+  CHECK(test::tag_text(ack, FIX::FIELD::LeavesQty) == "100");
+  CHECK(test::tag_text(fill, FIX::FIELD::ExecType) == "F");
+  CHECK(test::tag_text(fill, FIX::FIELD::OrdStatus) == "2");
+  CHECK(test::tag_text(fill, FIX::FIELD::LastQty) == "100");
+  CHECK(test::tag_text(fill, FIX::FIELD::LastPx) == "100.00");
+  CHECK(test::tag_text(fill, FIX::FIELD::AvgPx) == "100.00");
+  CHECK(test::tag_text(fill, FIX::FIELD::CumQty) == "100");
+  CHECK(test::tag_text(fill, FIX::FIELD::LeavesQty) == "0");
+  CHECK(test::tag_text(ack, FIX::FIELD::OrderID) == test::tag_text(fill, FIX::FIELD::OrderID));
+  CHECK(test::tag_text(ack, FIX::FIELD::ExecID) != test::tag_text(fill, FIX::FIELD::ExecID));
+
+  REQUIRE(initiator->logout(kTimeout));
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::initiator_logout);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  CHECK_FALSE(outcome.refused_output);
+  for (const auto &check : outcome.checks) {
+    INFO(check.id << ": " << check.observed);
+    CHECK(check.satisfied);
+  }
+  check_artifacts_agree(outcome, run.out());
+
+  // The lifecycle, step by step, in the journal.
+  const std::vector<std::string> expected{
+      "serve_initializing", "listening",          "session_established", "order_received",
+      "order_accepted",     "report_sent",        "execution_recorded",  "report_sent",
+      "serve_complete"};
+  CHECK(event_types(run.out()) == expected);
+
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("order").at("fields").at("cl_ord_id") == "SYN-ORD-RUN-1");
+  CHECK(summary.at("order").at("fields").at("ord_type") == "Market");
+  CHECK(summary.at("order").at("violation").is_null());
+  CHECK(summary.at("reports").size() == 2);
+  CHECK(summary.at("broker_ledger").at("order_status") == "Filled");
+  CHECK(summary.at("broker_ledger").at("avg_px") == "100.00");
+  CHECK(summary.at("session").at("logon").at("heartbeat_seconds") == 7);
+  CHECK(summary.at("session").at("counters").at("logouts_received") == 1);
+  CHECK(summary.at("session").at("counters").at("logouts_sent") == 1); // the reply
+
+  // The configuration as understood is what was recorded.
+  auto recorded = read_json(run.out() / "config.json");
+  CHECK(recorded.at("session").at("listen_port") == run.port());
+  CHECK(recorded.at("profile").at("fill_price") == "100.00");
+
+  CHECK(run.printed("Session established"));
+  CHECK(run.printed("Order accepted"));
+  CHECK(run.printed("Acknowledgement issued"));
+  CHECK(run.printed("Execution issued"));
+  CHECK(run.printed("Waiting for Logout"));
+}
+
+TEST_CASE("serve: a repeated delivery of the accepted order is not a second order",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  const auto order = test::synthetic_order("SYN-ORD-REPEAT", "SYNX", "100");
+  REQUIRE(initiator->send(order));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  REQUIRE(initiator->send(order)); // same ClOrdID, same content
+  // Nothing is answered to it; wait until the run has recorded it.
+  REQUIRE(run.wait_printed("Repeated delivery"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::initiator_logout);
+  CHECK(initiator->received().size() == 2);
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("later_orders").size() == 1);
+  CHECK(summary.at("later_orders")[0].at("classification") == "repeated_delivery");
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+}
+
+TEST_CASE("serve: no Logout after Filled ends the observation window, the broker logs out",
+          "[serve][runner][p1.1]") {
+  ServeRun run({.logout = 1});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(test::synthetic_order()));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  // The simulator did all it promised; the window elapsing is recorded as
+  // what it is, and is not evidence that the initiator processed anything.
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::observation_window_elapsed);
+  check_artifacts_agree(outcome, run.out());
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("session").at("counters").at("logouts_sent") == 1);
+  CHECK(summary.at("external_business").at("status") == "not_evaluated");
+  const auto types = event_types(run.out());
+  CHECK(std::ranges::find(types, "observation_window_elapsed") != types.end());
+  CHECK(std::ranges::find(types, "broker_logout_requested") != types.end());
+}
+
+// ---------------------------------------------------------------------------
+// FAIL: the initiator violated the profile or the protocol
+// ---------------------------------------------------------------------------
+
+TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
+          "[serve][runner][p1.1]") {
+  struct Variant {
+    const char *name;
+    const char *code;
+  };
+  // A Sell never reaches the profile: the order mapping models Buy only and
+  // refuses it as unreadable, which the run reports under its own code.
+  const auto variant = GENERATE(Variant{"sell", "unreadable_order"},
+                                Variant{"above max_qty", "quantity_above_max"},
+                                Variant{"limit below the fill price", "limit_not_marketable"});
+  INFO(variant.name);
+
+  ServeRun run({});
+  auto initiator = run.initiator();
+  auto order = test::synthetic_order("SYN-ORD-BAD", "SYNX", "100");
+  if (std::string_view{variant.code} == "unreadable_order") {
+    order.setField(FIX::FIELD::Side, "2");
+  } else if (std::string_view{variant.code} == "quantity_above_max") {
+    order.setField(FIX::FIELD::OrderQty, "1001");
+  } else {
+    order.setField(FIX::FIELD::OrdType, "2");
+    order.setField(FIX::FIELD::Price, "99.99");
+  }
+  REQUIRE(initiator->send(order));
+
+  const auto &outcome = run.finish(); // the broker logs out on a violation
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  CHECK(outcome.termination == Termination::profile_violation);
+  const auto *compatible = find_check(outcome, "profile.order_compatible");
+  REQUIRE(compatible != nullptr);
+  CHECK_FALSE(compatible->satisfied);
+  CHECK(compatible->observed.starts_with(variant.code));
+  // Steps that never applied are not claimed either way.
+  CHECK(find_check(outcome, "serve.order_accepted") == nullptr);
+  CHECK(initiator->received().empty());
+
+  check_artifacts_agree(outcome, run.out());
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("order").at("violation").at("code") == variant.code);
+  CHECK(summary.at("reports").empty());
+  CHECK(summary.at("broker_ledger").at("order_accepted") == false);
+  CHECK(summary.at("session").at("counters").at("logouts_sent") == 1);
+}
+
+TEST_CASE("serve: a second, different order is refused and the run is a FAIL",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-FIRST", "SYNX", "100")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-SECOND", "SYNX", "100")));
+  REQUIRE(run.wait_printed("Second order refused"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  const auto *single = find_check(outcome, "profile.single_order");
+  REQUIRE(single != nullptr);
+  CHECK_FALSE(single->satisfied);
+  CHECK(initiator->received().size() == 2); // the second was not executed
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("later_orders").size() == 1);
+  CHECK(summary.at("later_orders")[0].at("classification") == "second_order");
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: an unsupported message is rejected and the run is a FAIL",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(test::synthetic_order()));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+
+  FIX44::OrderCancelRequest cancel;
+  cancel.setField(FIX::FIELD::OrigClOrdID, "SYN-ORD-0001");
+  cancel.setField(FIX::FIELD::ClOrdID, "SYN-ORD-0002");
+  cancel.setField(FIX::FIELD::Side, "1");
+  cancel.setField(FIX::FIELD::Symbol, "SYNX");
+  cancel.setField(FIX::FIELD::OrderQty, "100");
+  cancel.setField(FIX::FIELD::TransactTime,
+                  FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3));
+  REQUIRE(initiator->send(cancel));
+  REQUIRE(initiator->wait_app(3, kTimeout)); // the BusinessMessageReject
+  CHECK(test::tag_text(initiator->received()[2], FIX::FIELD::MsgType) == "j");
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  const auto *rejected = find_check(outcome, "protocol.nothing_was_rejected");
+  REQUIRE(rejected != nullptr);
+  CHECK_FALSE(rejected->satisfied);
+  check_artifacts_agree(outcome, run.out());
+}
+
+// ---------------------------------------------------------------------------
+// ERROR: no verdict
+// ---------------------------------------------------------------------------
+
+TEST_CASE("serve: no Logon before the logon timeout is an ERROR", "[serve][runner][p1.1]") {
+  ServeRun run({.logon = 1});
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::logon_timeout);
+  const auto *logon = find_check(outcome, "serve.session_established");
+  REQUIRE(logon != nullptr);
+  CHECK_FALSE(logon->satisfied);
+  check_artifacts_agree(outcome, run.out());
+  CHECK(read_json(run.out() / "summary.json").at("order").is_null());
+}
+
+TEST_CASE("serve: no order before the order timeout is an ERROR, the broker logs out",
+          "[serve][runner][p1.1]") {
+  ServeRun run({.order = 1});
+  auto initiator = run.initiator();
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::order_timeout);
+  const auto *order = find_check(outcome, "serve.order_received");
+  REQUIRE(order != nullptr);
+  CHECK_FALSE(order->satisfied);
+  check_artifacts_agree(outcome, run.out());
+  CHECK(read_json(run.out() / "summary.json").at("session").at("counters").at("logouts_sent") == 1);
+}
+
+TEST_CASE("serve: a connection dropped before any order is an ERROR, not a logout",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  RawInitiator raw(run.port());
+  raw.logon();
+  const auto answer = raw.read_messages(1);
+  REQUIRE(answer.find("\x01" "35=A\x01") != std::string::npos);
+  raw.drop();
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("session").at("counters").at("logouts_received") == 0);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: a connection dropped after Filled is recorded as connection_lost",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  RawInitiator raw(run.port());
+  raw.logon();
+  REQUIRE(raw.read_messages(1).find("\x01" "35=A\x01") != std::string::npos);
+  raw.send(test::synthetic_order("SYN-ORD-DROP", "SYNX", "100"), "D");
+  const auto all = raw.read_messages(3); // Logon, New, Filled
+  REQUIRE(all.find("\x01" "39=2\x01") != std::string::npos);
+  raw.drop();
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  // Both reports were handed to the session, so the simulator's contract is
+  // met; how the session ended is not hidden: it was not a Logout.
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::connection_lost);
+  CHECK(read_json(run.out() / "summary.json").at("session").at("counters").at("logouts_received") == 0);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: a stop request ends the run as interrupted, an ERROR with artifacts",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  run.request_stop();
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::interrupted);
+  const auto *completed = find_check(outcome, "serve.run_completed");
+  REQUIRE(completed != nullptr);
+  CHECK_FALSE(completed->satisfied);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: a port already in use is an ERROR before any session", "[serve][runner][p1.1]") {
+  asio::io_context io;
+  asio::ip::tcp::acceptor holder(io, asio::ip::tcp::endpoint{asio::ip::make_address("127.0.0.1"), 0});
+  const auto taken = holder.local_endpoint().port();
+
+  ServeRun run({}, taken);
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::internal_error);
+  const auto *listening = find_check(outcome, "serve.listening");
+  REQUIRE(listening != nullptr);
+  CHECK_FALSE(listening->satisfied);
+  CHECK(find_check(outcome, "serve.session_established") == nullptr);
+  check_artifacts_agree(outcome, run.out());
+}
+
+// ---------------------------------------------------------------------------
+// The output directory
+// ---------------------------------------------------------------------------
+
+TEST_CASE("serve: an output directory that cannot be owned is refused before listening",
+          "[serve][runner][p1.1]") {
+  const fixtures::RunDirectory dir(std::filesystem::temp_directory_path(), "faulthex-serve-out",
+                                   fixtures::RunDirectory::OnDestroy::remove);
+  auto parsed = serve::parse_config(config_text(1, {}));
+  REQUIRE(parsed.has_value());
+
+  const auto refused = [&](const std::filesystem::path &out) {
+    return serve::serve(serve::ServeOptions{.config = *parsed, .config_file = "c.json", .out = out},
+                        {});
+  };
+
+  SECTION("not empty: a previous run is never overwritten") {
+    const auto out = dir.root() / "previous";
+    std::filesystem::create_directories(out);
+    std::ofstream(out / "summary.json") << "{}\n";
+    const auto outcome = refused(out);
+    CHECK(outcome.refused_output);
+    CHECK(outcome.simulator == Status::error);
+    CHECK(outcome.summary.find("not empty") != std::string::npos);
+    CHECK(std::filesystem::file_size(out / "summary.json") == 3);
+  }
+  SECTION("a regular file") {
+    const auto out = dir.root() / "a-file";
+    std::ofstream(out) << "x";
+    const auto outcome = refused(out);
+    CHECK(outcome.refused_output);
+    CHECK(outcome.summary.find("not a directory") != std::string::npos);
+  }
+  SECTION("below a regular file") {
+    const auto blocker = dir.root() / "blocker";
+    std::ofstream(blocker) << "x";
+    const auto outcome = refused(blocker / "run");
+    CHECK(outcome.refused_output);
+  }
+}
+
+TEST_CASE("serve: two runs given the same output directory never share a session store",
+          "[serve][runner][p1.1]") {
+  ServeRun first({});
+  // The first run owns its directory and is listening; a second run given
+  // the same path is refused without touching it.
+  auto parsed = serve::parse_config(config_text(first.port(), {}));
+  REQUIRE(parsed.has_value());
+  const auto second =
+      serve::serve(serve::ServeOptions{.config = *parsed, .config_file = "c.json", .out = first.out()}, {});
+  CHECK(second.refused_output);
+  first.request_stop();
+  const auto &outcome = first.finish();
+  CHECK(outcome.termination == Termination::interrupted);
+  check_artifacts_agree(outcome, first.out());
+}

@@ -168,6 +168,12 @@ public:
   [[nodiscard]] bool wait_order(std::chrono::milliseconds timeout) const;
 
   [[nodiscard]] model::BrokerSnapshot snapshot() const { return ledger_.snapshot(); }
+  /// A report this broker issued, exactly as issued. Reads the ledger;
+  /// sends nothing.
+  [[nodiscard]] std::expected<model::ExecutionReport, model::LedgerError>
+  issued_report(const std::string &exec_id) const {
+    return ledger_.reissue(exec_id);
+  }
   [[nodiscard]] EngineCounters counters() const;
   [[nodiscard]] std::vector<std::string> errors() const;
   [[nodiscard]] std::optional<model::NewOrder> received_order() const;

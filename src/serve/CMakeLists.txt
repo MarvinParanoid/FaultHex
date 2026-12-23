@@ -5,6 +5,7 @@
 add_library(faulthex_serve STATIC
   profile.cpp
   config.cpp
+  runner.cpp
 )
 add_library(faulthex::serve ALIAS faulthex_serve)
 faulthex_add_target_defaults(faulthex_serve)
@@ -14,5 +15,13 @@ target_link_libraries(faulthex_serve PUBLIC
   faulthex::model
 )
 target_link_libraries(faulthex_serve PRIVATE
+  faulthex::fixtures
+  faulthex::trace
+  faulthex::experiment
+  faulthex::build_info
   nlohmann_json::nlohmann_json
 )
+# The verdict classification (experiment::classify) is the experiment
+# module's own, and is reused rather than restated: ERROR outranks FAIL here
+# exactly as it does in the demo.
+target_include_directories(faulthex_serve PRIVATE "${PROJECT_SOURCE_DIR}/src")

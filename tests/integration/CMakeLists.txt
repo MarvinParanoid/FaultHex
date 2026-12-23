@@ -13,6 +13,7 @@ add_executable(faulthex_integration_tests
   test_listeners.cpp
   test_resources.cpp
   test_serve_session.cpp
+  test_serve_runner.cpp
 )
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
