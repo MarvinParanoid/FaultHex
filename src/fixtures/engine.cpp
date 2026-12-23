@@ -314,6 +314,14 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
     counters_.logouts_sent += 1;
   } else if (type == FIX::MsgType_Reject) {
     counters_.session_rejects_sent += 1;
+  } else if (type == FIX::MsgType_Heartbeat) {
+    counters_.heartbeats_out += 1;
+  } else if (type == FIX::MsgType_TestRequest) {
+    counters_.test_requests_out += 1;
+  } else if (type == FIX::MsgType_ResendRequest) {
+    counters_.resend_requests_out += 1;
+  } else if (type == FIX::MsgType_SequenceReset) {
+    counters_.sequence_resets_out += 1;
   } else {
     return; // nothing a waiter cares about
   }
@@ -401,6 +409,14 @@ void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &
     counters_.logouts_received += 1;
   } else if (type == FIX::MsgType_Reject) {
     counters_.session_rejects_received += 1;
+  } else if (type == FIX::MsgType_Heartbeat) {
+    counters_.heartbeats_in += 1;
+  } else if (type == FIX::MsgType_TestRequest) {
+    counters_.test_requests_in += 1;
+  } else if (type == FIX::MsgType_ResendRequest) {
+    counters_.resend_requests_in += 1;
+  } else if (type == FIX::MsgType_SequenceReset) {
+    counters_.sequence_resets_in += 1;
   }
   bump();
 }

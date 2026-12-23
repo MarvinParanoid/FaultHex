@@ -66,6 +66,17 @@ struct EngineCounters {
   /// Application messages of a type the broker does not handle. Each one is
   /// answered by QuickFIX with a BusinessMessageReject.
   std::size_t unsupported_messages_in{};
+  /// Session-level traffic by type and direction: Heartbeat (0), TestRequest
+  /// (1), ResendRequest (2) and SequenceReset (4). Observation only; no
+  /// check of the demo reads them.
+  std::size_t heartbeats_in{};
+  std::size_t heartbeats_out{};
+  std::size_t test_requests_in{};
+  std::size_t test_requests_out{};
+  std::size_t resend_requests_in{};
+  std::size_t resend_requests_out{};
+  std::size_t sequence_resets_in{};
+  std::size_t sequence_resets_out{};
 };
 
 /// One NewOrderSingle as it reached the application: the order, or why it

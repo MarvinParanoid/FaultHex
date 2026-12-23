@@ -119,6 +119,11 @@ public:
   [[nodiscard]] std::uint64_t events_recorded() const noexcept;
   [[nodiscard]] std::uint64_t bytes_written() const noexcept;
   [[nodiscard]] const std::filesystem::path &directory() const noexcept;
+  /// True when `finish` gave up waiting for the writer. The journal has then
+  /// failed, and how much of it reached the files cannot be known: a reader
+  /// should treat its completeness as unknown rather than as merely
+  /// incomplete.
+  [[nodiscard]] bool writer_abandoned() const noexcept;
 
   /// Drains the queue, flushes and closes. Idempotent, and bounded by
   /// JournalLimits::finish_timeout. Call it before reporting any result: a

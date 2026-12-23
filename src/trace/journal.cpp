@@ -66,6 +66,8 @@ struct Journal::Impl {
   std::string failure;
   bool stopping{false};
   bool finished{false};
+  /// `finish` gave up on the writer: what reached the files is not known.
+  bool abandoned{false};
   /// Set by the writer thread as the last thing it does. `finish` waits on
   /// this rather than on join(), because join() has no deadline and a sink
   /// that stopped accepting data has no deadline either.
@@ -317,6 +319,11 @@ std::uint64_t Journal::bytes_written() const noexcept {
 
 const std::filesystem::path &Journal::directory() const noexcept { return impl_->directory; }
 
+bool Journal::writer_abandoned() const noexcept {
+  const std::lock_guard lock(impl_->mutex);
+  return impl_->abandoned;
+}
+
 std::expected<void, std::string> Journal::finish() noexcept {
   {
     const std::lock_guard lock(impl_->mutex);
@@ -336,6 +343,7 @@ std::expected<void, std::string> Journal::finish() noexcept {
       drained = impl_->drained_signal.wait_for(
           lock, impl_->limits.finish_timeout, [this] { return impl_->drained; });
       if (!drained) {
+        impl_->abandoned = true;
         impl_->fail(std::format(
             "the journal writer did not finish within {} ms; the sink has stopped accepting data",
             impl_->limits.finish_timeout.count()));
