@@ -180,9 +180,11 @@ struct Observed {
   bool order_accepted{};
   std::string accept_error;
   bool ack_sent{};
+  HandOff ack_hand_off{HandOff::not_attempted};
   std::string ack_error;
   bool fill_recorded{};
   bool fill_sent{};
+  HandOff fill_hand_off{HandOff::not_attempted};
   std::string fill_error;
   std::size_t repeated_deliveries{};
   std::size_t second_orders{};
@@ -257,6 +259,12 @@ private:
   void wait_logout(fixtures::BrokerEngine &engine);
   void take_later_orders(const fixtures::BrokerEngine &engine);
   void broker_logout(fixtures::BrokerEngine &engine, const std::string &reason);
+  /// Records what became of one mandatory report; true only if it was
+  /// handed to a logged-on session.
+  bool hand_off(const fixtures::BrokerEngine &engine, HandOff result,
+                const std::expected<void, std::string> &sent, const std::string &exec_id,
+                std::string_view what, std::uint64_t &event_id, std::string &error);
+  [[nodiscard]] std::vector<std::string> warnings(Status status) const;
 
   std::vector<Check> checks(const fixtures::EngineCounters &counters,
                             const model::BrokerSnapshot &ledger, bool journal_ok,
@@ -355,49 +363,51 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
   // ORDER ACCEPTED, then ACKNOWLEDGED: the ledger's acceptance and the send
   // are separate facts with separate evidence. acknowledge() does both; which
   // one failed is read back from the ledger.
+  const bool before_ack = engine.logged_on();
   const auto acked = engine.acknowledge();
+  const bool after_ack = engine.logged_on();
   const auto after_accept = engine.snapshot();
   seen_.order_accepted = after_accept.order_accepted;
-  if (seen_.order_accepted) {
-    seen_.accepted_id = note("order_accepted", {{"broker_ledger", to_json(after_accept)}});
-    const auto &order = *first.order;
-    say("Order accepted");
-    say(std::format("  ClOrdID: {}", order.cl_ord_id));
-    say(std::format("  Symbol: {}", order.symbol));
-    say(std::format("  Quantity: {}", order.order_qty));
-  } else {
+  if (!seen_.order_accepted) {
+    // The profile took the order and the ledger did not: the simulator
+    // disagrees with itself, which is its own error, not the initiator's.
     seen_.accept_error = acked ? "the ledger did not record the order" : acked.error();
-  }
-  if (acked) {
-    seen_.ack_sent = true;
-    seen_.ack_id = note("report_sent", {{"exec_id", ack_exec_id_},
-                                        {"exec_type", "New"},
-                                        {"source", "send_api"},
-                                        {"counters", to_json(engine.counters())}});
-    say("Acknowledgement issued");
-  } else {
-    seen_.ack_error = acked.error();
-    note("report_send_failed", {{"exec_id", ack_exec_id_}, {"detail", acked.error()}});
+    note("order_not_accepted", {{"detail", seen_.accept_error}});
     seen_.termination = Termination::internal_error;
-    seen_.internal_error = std::format("the acknowledgement was not sent: {}", acked.error());
+    seen_.internal_error = std::format("the ledger did not accept a compatible order: {}", seen_.accept_error);
+    broker_logout(engine, "internal error");
     return;
   }
+  seen_.accepted_id = note("order_accepted", {{"order_id", order_id_}, {"broker_ledger", to_json(after_accept)}});
+  say("Order accepted");
+  say(std::format("  ClOrdID: {}", first.order->cl_ord_id));
+  say(std::format("  Symbol: {}", first.order->symbol));
+  say(std::format("  Quantity: {}", first.order->order_qty));
+
+  seen_.ack_hand_off = classify_hand_off(acked.has_value(), before_ack, after_ack);
+  if (!hand_off(engine, seen_.ack_hand_off, acked, ack_exec_id_, "New", seen_.ack_id, seen_.ack_error)) {
+    return;
+  }
+  seen_.ack_sent = true;
+  say("Acknowledgement issued");
 
   // FILLED, then REPORT SENT.
   const auto plan = planned_fill(options_.config.profile, *first.order);
+  const bool before_fill = engine.logged_on();
   const auto filled = engine.fill(fill_exec_id_, plan.qty, plan.price);
+  const bool after_fill_on = engine.logged_on();
   const auto after_fill = engine.snapshot();
   seen_.fill_recorded = after_fill.order_status == model::OrdStatus::Filled;
   if (seen_.fill_recorded) {
     seen_.recorded_id = note("execution_recorded", {{"broker_ledger", to_json(after_fill)}});
   }
-  if (filled) {
+  seen_.fill_hand_off = seen_.fill_recorded
+                            ? classify_hand_off(filled.has_value(), before_fill, after_fill_on)
+                            : HandOff::not_attempted;
+  if (seen_.fill_recorded
+      && hand_off(engine, seen_.fill_hand_off, filled, fill_exec_id_, "Filled", seen_.fill_id,
+                  seen_.fill_error)) {
     seen_.fill_sent = true;
-    seen_.fill_id = note("report_sent", {{"exec_id", fill_exec_id_},
-                                         {"exec_type", "Trade"},
-                                         {"ord_status", "Filled"},
-                                         {"source", "send_api"},
-                                         {"counters", to_json(engine.counters())}});
     say("Execution issued");
     if (const auto report = engine.issued_report(fill_exec_id_)) {
       say(std::format("  LastQty: {}", report->last_qty.value_or(0)));
@@ -406,12 +416,44 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
       say(std::format("  CumQty: {}", report->cum_qty));
       say(std::format("  LeavesQty: {}", report->leaves_qty));
     }
-  } else {
-    seen_.fill_error = filled.error();
-    note("report_send_failed", {{"exec_id", fill_exec_id_}, {"detail", filled.error()}});
+  } else if (!seen_.fill_recorded && seen_.fill_error.empty()) {
+    seen_.fill_error = filled ? "the ledger did not record the execution" : filled.error();
+    note("execution_not_recorded", {{"detail", seen_.fill_error}});
     seen_.termination = Termination::internal_error;
-    seen_.internal_error = std::format("the execution was not reported: {}", filled.error());
+    seen_.internal_error = std::format("the execution was not recorded: {}", seen_.fill_error);
   }
+}
+
+bool Run::hand_off(const fixtures::BrokerEngine &engine, HandOff result,
+                   const std::expected<void, std::string> &sent, const std::string &exec_id,
+                   std::string_view what, std::uint64_t &event_id, std::string &error) {
+  switch (result) {
+  case HandOff::handed_to_session:
+    event_id = note("report_sent", {{"exec_id", exec_id},
+                                    {"report", what},
+                                    {"hand_off", to_string(result)},
+                                    {"counters", to_json(engine.counters())}});
+    return true;
+  case HandOff::stored_not_sent:
+    // The connection went away around the send: QuickFIX kept the report
+    // for a resend that will not happen in this run. Not sent, and not the
+    // simulator's fault: the run ends as the session did, without a verdict.
+    error = "the session was not logged on; the report was stored for resend, not sent";
+    note("report_not_sent", {{"exec_id", exec_id}, {"report", what},
+                             {"hand_off", to_string(result)}, {"detail", error}});
+    seen_.termination = ended_by(engine.counters(), broker_asked_logout_);
+    say(std::format("{} not sent: the session ended", what));
+    return false;
+  case HandOff::refused:
+  case HandOff::not_attempted:
+    error = sent ? std::string{"not attempted"} : sent.error();
+    note("report_send_failed", {{"exec_id", exec_id}, {"report", what},
+                                {"hand_off", to_string(result)}, {"detail", error}});
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = std::format("the {} report was not sent: {}", what, error);
+    return false;
+  }
+  return false;
 }
 
 void Run::wait_logout(fixtures::BrokerEngine &engine) {
@@ -518,7 +560,7 @@ void Run::session(fixtures::BrokerEngine &engine) {
   }
 
   handle_order(engine);
-  if (seen_.violation || !seen_.internal_error.empty()) {
+  if (seen_.violation || !seen_.fill_sent) {
     return;
   }
   wait_logout(engine);
@@ -596,16 +638,20 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
         seen_.order_accepted, seen_.order_accepted ? "accepted" : seen_.accept_error,
         {seen_.accepted_id});
     add(CheckKind::evidence, "serve.acknowledgement_sent",
-        "an ExecutionReport New was handed to the FIX session", seen_.ack_sent,
-        seen_.ack_sent ? ack_exec_id_ : seen_.ack_error, {seen_.ack_id});
+        "an ExecutionReport New was handed to the logged-on FIX session", seen_.ack_sent,
+        std::format("{} {}{}", ack_exec_id_, to_string(seen_.ack_hand_off),
+                    seen_.ack_error.empty() ? "" : ": " + seen_.ack_error),
+        {seen_.ack_id});
     add(CheckKind::evidence, "serve.execution_recorded",
         "the broker ledger recorded the full execution", seen_.fill_recorded,
         std::format("status={} executed={} leaves={}", model::to_string(ledger.order_status),
                     ledger.executed_qty, ledger.leaves_qty),
         {seen_.recorded_id});
     add(CheckKind::evidence, "serve.execution_sent",
-        "an ExecutionReport Filled was handed to the FIX session", seen_.fill_sent,
-        seen_.fill_sent ? fill_exec_id_ : seen_.fill_error, {seen_.fill_id});
+        "an ExecutionReport Filled was handed to the logged-on FIX session", seen_.fill_sent,
+        std::format("{} {}{}", fill_exec_id_, to_string(seen_.fill_hand_off),
+                    seen_.fill_error.empty() ? "" : ": " + seen_.fill_error),
+        {seen_.fill_id});
 
     const auto plan_price = config.profile.fill_price;
     const auto avg = model::average_price(ledger.executed_cost, ledger.executed_qty);
@@ -671,6 +717,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
     } else {
       order["unreadable"] = to_json(seen_.first->order.error());
     }
+    order["order_id"] = seen_.order_accepted ? json(order_id_) : json(nullptr);
     order["violation"] = seen_.violation
                              ? json{{"code", seen_.violation->code}, {"detail", seen_.violation->detail}}
                              : json(nullptr);
@@ -695,7 +742,11 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
        {{"status", to_string(outcome.external_business)},
         {"reason", "serve observes only the simulated broker; the external application's "
                    "handling of the reports is not observed in this mode"}}},
-      {"termination", {{"reason", to_string(outcome.termination)}}},
+      // initiator_logout: the initiator ended the session with its own
+      // Logout. A Logout that only answered the broker's does not count.
+      {"termination", {{"reason", to_string(outcome.termination)},
+                       {"initiator_logout", outcome.termination == Termination::initiator_logout}}},
+      {"warnings", outcome.warnings},
       {"session",
        {{"listen_address", kListenAddress},
         {"listen_port", options_.config.session.listen_port},
@@ -705,10 +756,45 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
         {"counters", to_json(counters)}}},
       {"order", order},
       {"later_orders", seen_.later_orders},
+      {"mandatory_reports",
+       json::array({json{{"report", "New"},
+                         {"exec_id", ack_exec_id_},
+                         {"hand_off", to_string(seen_.ack_hand_off)},
+                         {"detail", seen_.ack_error}},
+                    json{{"report", "Filled"},
+                         {"exec_id", fill_exec_id_},
+                         {"hand_off", to_string(seen_.fill_hand_off)},
+                         {"detail", seen_.fill_error}}})},
+      {"hand_off_meaning",
+       "handed_to_session: the FIX engine accepted the report while the session was logged on. "
+       "It is not evidence that the initiator received or processed it."},
       {"reports", reports},
       {"broker_ledger", to_json(ledger)},
       {"events_recorded", journal_.events_recorded()},
       {"checks", checks}};
+}
+
+std::vector<std::string> Run::warnings(Status status) const {
+  std::vector<std::string> out;
+  if (seen_.termination == Termination::connection_lost && status == Status::pass) {
+    out.emplace_back(
+        "the session ended without a Logout: the connection was lost after both reports were "
+        "handed to the session; that the initiator received them is not established");
+  } else if (seen_.termination == Termination::connection_lost) {
+    out.emplace_back("the session ended without a Logout: the connection was lost");
+  }
+  if (seen_.termination == Termination::observation_window_elapsed) {
+    out.push_back(std::format(
+        "the initiator did not log out within {} s of the Filled report; the broker ended the "
+        "session. The time elapsing is not evidence that the reports were processed",
+        options_.config.timeouts.logout.count()));
+  }
+  if (seen_.repeated_deliveries > 0) {
+    out.push_back(std::format("the accepted order was delivered again {} time(s); it was not "
+                              "executed again",
+                              seen_.repeated_deliveries));
+  }
+  return out;
 }
 
 std::string summarise(Status status, const std::vector<Check> &checks, Termination termination) {
@@ -797,6 +883,7 @@ ServeOutcome Run::execute() {
   if (!seen_.internal_error.empty() && outcome.simulator == Status::error) {
     outcome.summary = std::format("serve: {}", seen_.internal_error);
   }
+  outcome.warnings = warnings(outcome.simulator);
 
   // No relay ran, so nothing was written to the wire streams: removing the
   // two empty files keeps the artifacts from suggesting a wire capture.
@@ -842,6 +929,23 @@ std::string_view to_string(Termination termination) noexcept {
   case Termination::interrupted:                return "interrupted";
   }
   return "unknown";
+}
+
+std::string_view to_string(HandOff hand_off) noexcept {
+  switch (hand_off) {
+  case HandOff::not_attempted:     return "not_attempted";
+  case HandOff::handed_to_session: return "handed_to_session";
+  case HandOff::stored_not_sent:   return "stored_not_sent";
+  case HandOff::refused:           return "refused";
+  }
+  return "unknown";
+}
+
+HandOff classify_hand_off(bool engine_accepted, bool logged_on_before, bool logged_on_after) noexcept {
+  if (!engine_accepted) {
+    return HandOff::refused;
+  }
+  return logged_on_before && logged_on_after ? HandOff::handed_to_session : HandOff::stored_not_sent;
 }
 
 std::string_view to_string(ExternalBusiness verdict) noexcept {

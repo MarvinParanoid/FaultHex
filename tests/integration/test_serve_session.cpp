@@ -14,12 +14,16 @@
 #include "faulthex/fixtures/run_directory.hpp"
 #include "faulthex/fixtures/session_config.hpp"
 #include "faulthex/serve/profile.hpp"
+#include "faulthex/serve/runner.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 
@@ -346,4 +350,37 @@ TEST_CASE("serve: a Logout the broker starts is recorded as the broker's", "[ser
   const auto counters = s.broker->counters();
   CHECK(counters.logouts_sent == 1);
   CHECK(counters.logouts_received == 1); // the initiator's answer
+}
+
+TEST_CASE("serve: QuickFIX accepts a report while logged off and only stores it",
+          "[serve][session][p1.1]") {
+  // Why the runner does not take a successful send call as evidence: with
+  // the session logged off, the call still succeeds -- the report is stored
+  // for a resend and nothing is transmitted.
+  Session s;
+  s.deliver(test::synthetic_order());
+  REQUIRE(s.initiator->logout(kTimeout));
+  REQUIRE(eventually(*s.broker, [&] { return !s.broker->logged_on(); }, kTimeout));
+
+  const auto sent = s.broker->acknowledge();
+  CHECK(sent.has_value()); // the API reports success ...
+  CHECK(serve::classify_hand_off(sent.has_value(), false, s.broker->logged_on())
+        == serve::HandOff::stored_not_sent);
+
+  // ... the report is in the session store, for a resend ...
+  const auto slurp = [](const std::filesystem::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const auto session_file = [&](const std::filesystem::path &dir, std::string_view suffix) {
+    return dir / std::format("FIX.4.4-{}-{}{}", test::kSimBroker, test::kSimInitiator, suffix);
+  };
+  const auto stored = slurp(session_file(s.dir.broker_store(), ".body"));
+  CHECK(stored.find("\x01" "35=8\x01") != std::string::npos);
+  // ... and it was never written to the wire: QuickFIX logs each outgoing
+  // message as it transmits it, and there is no ExecutionReport among them.
+  const auto transmitted = slurp(session_file(s.dir.broker_log(), ".messages.current.log"));
+  CHECK_FALSE(transmitted.empty());
+  CHECK(transmitted.find("\x01" "35=8\x01") == std::string::npos);
+  CHECK(s.initiator->received().empty());
 }

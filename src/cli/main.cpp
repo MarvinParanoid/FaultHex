@@ -355,6 +355,9 @@ int run_serve(const std::vector<std::string_view> &args) {
     }
   }
   line(std::format("Termination: {}", to_string(outcome.termination)));
+  for (const auto &warning : outcome.warnings) {
+    line(std::format("Warning: {}", warning));
+  }
   line(std::format("Simulator result: {}", upper_name(outcome.simulator)));
   line(std::format("External business verdict: {}", upper(to_string(outcome.external_business))));
   line(outcome.summary);

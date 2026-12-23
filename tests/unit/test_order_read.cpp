@@ -5,10 +5,13 @@
 //   malformed_value    not a valid representation of its FIX type
 //   unsupported_value  correct FIX the model does not represent
 //   internal           the conversion failed (no violation: the run's error)
+//
+// and what a run can say about the hand-off of a report to the FIX engine.
 
 #include "fixtures/fix44_mapping.hpp"
 
 #include "faulthex/serve/profile.hpp"
+#include "faulthex/serve/runner.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -108,4 +111,17 @@ TEST_CASE("a zero or negative quantity is read, for the profile to refuse",
 TEST_CASE("an internal conversion failure is not a profile violation", "[serve][mapping][p1.1]") {
   const OrderReadError internal{.kind = Kind::internal, .tag = 0, .value = {}, .detail = "failed"};
   CHECK_FALSE(faulthex::serve::check_unreadable(internal).has_value());
+}
+
+TEST_CASE("only a send around which the session stayed logged on counts as handed over",
+          "[serve][handoff][p1.1]") {
+  using faulthex::serve::classify_hand_off;
+  using faulthex::serve::HandOff;
+  // (engine accepted, logged on before, logged on after)
+  CHECK(classify_hand_off(true, true, true) == HandOff::handed_to_session);
+  CHECK(classify_hand_off(true, true, false) == HandOff::stored_not_sent);
+  CHECK(classify_hand_off(true, false, true) == HandOff::stored_not_sent);
+  CHECK(classify_hand_off(true, false, false) == HandOff::stored_not_sent);
+  CHECK(classify_hand_off(false, true, true) == HandOff::refused);
+  CHECK(classify_hand_off(false, false, false) == HandOff::refused);
 }

@@ -50,6 +50,24 @@ enum class Termination : std::uint8_t {
 enum class ExternalBusiness : std::uint8_t { not_evaluated };
 [[nodiscard]] std::string_view to_string(ExternalBusiness verdict) noexcept;
 
+/// What became of one mandatory ExecutionReport when it was handed to the
+/// FIX engine. QuickFIX's send() also succeeds while the session is not
+/// logged on -- it then stores the message for a later resend and transmits
+/// nothing -- so success of the call alone is not evidence of sending.
+enum class HandOff : std::uint8_t {
+  not_attempted,     ///< the run never got as far as this report
+  handed_to_session, ///< accepted while the session was logged on, before and after
+  stored_not_sent,   ///< accepted, but the session was not logged on throughout
+  refused,           ///< the engine refused it
+};
+[[nodiscard]] std::string_view to_string(HandOff hand_off) noexcept;
+
+/// The classification above, from what the run can observe around one send.
+/// Only handed_to_session counts as evidence that the report was sent; even
+/// that is not evidence the initiator received or processed it.
+[[nodiscard]] HandOff classify_hand_off(bool engine_accepted, bool logged_on_before,
+                                        bool logged_on_after) noexcept;
+
 struct ServeOptions {
   ServeConfig config;
   /// The configuration file as named on the command line. Only its file name
@@ -69,6 +87,9 @@ struct ServeOutcome {
   /// One line, matching summary.json.
   std::string summary;
   std::vector<experiment::Check> checks;
+  /// Things the user must know that do not change the verdict: above all,
+  /// a session that did not end with a Logout. Also in summary.json.
+  std::vector<std::string> warnings;
   std::filesystem::path artifacts;
   /// True when the run never started because the output directory could
   /// not be taken: the caller reports that as a usage error, not a run.

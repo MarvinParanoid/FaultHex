@@ -421,6 +421,36 @@ TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
   CHECK(summary.at("session").at("logon").at("heartbeat_seconds") == 7);
   CHECK(summary.at("session").at("counters").at("logouts_received") == 1);
   CHECK(summary.at("session").at("counters").at("logouts_sent") == 1); // the reply
+  CHECK(summary.at("termination").at("initiator_logout") == true);
+  CHECK(summary.at("warnings").empty());
+
+  // Everything needed to reconstruct the execution is in summary.json, and
+  // agrees with what the initiator read off the wire.
+  const auto &order = summary.at("order");
+  CHECK(order.at("order_id") == test::tag_text(ack, FIX::FIELD::OrderID));
+  CHECK(order.at("fields").at("symbol") == "SYNX");
+  CHECK(order.at("fields").at("side") == "Buy");
+  CHECK(order.at("fields").at("order_qty") == 100);
+  CHECK(order.at("fields").at("time_in_force") == "4");
+  CHECK(order.at("fields").at("exec_inst") == "G");
+  const auto &mandatory = summary.at("mandatory_reports");
+  REQUIRE(mandatory.size() == 2);
+  CHECK(mandatory[0].at("report") == "New");
+  CHECK(mandatory[0].at("exec_id") == test::tag_text(ack, FIX::FIELD::ExecID));
+  CHECK(mandatory[0].at("hand_off") == "handed_to_session");
+  CHECK(mandatory[1].at("report") == "Filled");
+  CHECK(mandatory[1].at("exec_id") == test::tag_text(fill, FIX::FIELD::ExecID));
+  CHECK(mandatory[1].at("hand_off") == "handed_to_session");
+  const auto &filled = summary.at("reports").at(1);
+  CHECK(filled.at("order_id") == test::tag_text(fill, FIX::FIELD::OrderID));
+  CHECK(filled.at("cl_ord_id") == "SYN-ORD-RUN-1");
+  CHECK(filled.at("exec_id") == test::tag_text(fill, FIX::FIELD::ExecID));
+  CHECK(filled.at("ord_status") == "Filled");
+  CHECK(filled.at("last_qty") == 100);
+  CHECK(filled.at("last_px") == "100.00");
+  CHECK(filled.at("cum_qty") == 100);
+  CHECK(filled.at("leaves_qty") == 0);
+  CHECK(filled.at("avg_px") == "100.00");
 
   // The configuration as understood is what was recorded.
   auto recorded = read_json(run.out() / "config.json");
@@ -454,7 +484,42 @@ TEST_CASE("serve: a repeated delivery of the accepted order is not a second orde
   const auto summary = read_json(run.out() / "summary.json");
   REQUIRE(summary.at("later_orders").size() == 1);
   CHECK(summary.at("later_orders")[0].at("classification") == "repeated_delivery");
+  // One execution, CumQty not counted twice, and the reports already issued
+  // keep their identities.
   CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  CHECK(summary.at("broker_ledger").at("executed_qty") == 100);
+  CHECK(summary.at("broker_ledger").at("leaves_qty") == 0);
+  const auto received = initiator->received();
+  REQUIRE(summary.at("reports").size() == 2);
+  for (std::size_t i = 0; i < 2; ++i) {
+    CHECK(summary.at("reports")[i].at("exec_id") == test::tag_text(received[i], FIX::FIELD::ExecID));
+    CHECK(summary.at("reports")[i].at("order_id") == test::tag_text(received[i], FIX::FIELD::OrderID));
+  }
+  CHECK(summary.at("reports")[1].at("cum_qty") == 100);
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("delivered again 1 time") != std::string::npos);
+}
+
+TEST_CASE("serve: the same ClOrdID with a changed quantity is a second order, not a repeat",
+          "[serve][runner][p1.1]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-SAME", "SYNX", "100")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-SAME", "SYNX", "200")));
+  REQUIRE(run.wait_printed("Second order refused"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  CHECK(initiator->received().size() == 2);
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("later_orders").size() == 1);
+  CHECK(summary.at("later_orders")[0].at("classification") == "second_order");
+  CHECK(summary.at("later_orders")[0].at("order").at("order_qty") == 200);
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  CHECK(summary.at("broker_ledger").at("executed_qty") == 100);
 }
 
 TEST_CASE("serve: no Logout after Filled ends the observation window, the broker logs out",
@@ -474,6 +539,10 @@ TEST_CASE("serve: no Logout after Filled ends the observation window, the broker
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("session").at("counters").at("logouts_sent") == 1);
   CHECK(summary.at("external_business").at("status") == "not_evaluated");
+  CHECK(summary.at("termination").at("initiator_logout") == false);
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("did not log out") != std::string::npos);
+  CHECK(summary.at("warnings") == json(outcome.warnings));
   const auto types = event_types(run.out());
   CHECK(std::ranges::find(types, "observation_window_elapsed") != types.end());
   CHECK(std::ranges::find(types, "broker_logout_requested") != types.end());
@@ -524,6 +593,10 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   check_artifacts_agree(outcome, run.out());
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("order").at("violation").at("code") == variant.code);
+  CHECK(summary.at("order").at("order_id").is_null());
+  for (const auto &report : summary.at("mandatory_reports")) {
+    CHECK(report.at("hand_off") == "not_attempted");
+  }
   CHECK(summary.at("reports").empty());
   CHECK(summary.at("broker_ledger").at("order_accepted") == false);
   CHECK(summary.at("session").at("counters").at("logouts_sent") == 1);
@@ -629,6 +702,11 @@ TEST_CASE("serve: a connection dropped before any order is an ERROR, not a logou
   CHECK(outcome.termination == Termination::connection_lost);
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("session").at("counters").at("logouts_received") == 0);
+  for (const auto &report : summary.at("mandatory_reports")) {
+    CHECK(report.at("hand_off") == "not_attempted");
+  }
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
   check_artifacts_agree(outcome, run.out());
 }
 
@@ -649,7 +727,18 @@ TEST_CASE("serve: a connection dropped after Filled is recorded as connection_lo
   // met; how the session ended is not hidden: it was not a Logout.
   CHECK(outcome.simulator == Status::pass);
   CHECK(outcome.termination == Termination::connection_lost);
-  CHECK(read_json(run.out() / "summary.json").at("session").at("counters").at("logouts_received") == 0);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("session").at("counters").at("logouts_received") == 0);
+  CHECK(summary.at("termination").at("initiator_logout") == false);
+  CHECK(summary.at("external_business").at("status") == "not_evaluated");
+  for (const auto &report : summary.at("mandatory_reports")) {
+    CHECK(report.at("hand_off") == "handed_to_session");
+  }
+  // The abnormal end is stated, and delivery is not claimed.
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
+  CHECK(outcome.warnings[0].find("not established") != std::string::npos);
+  CHECK(summary.at("warnings") == json(outcome.warnings));
   check_artifacts_agree(outcome, run.out());
 }
 
