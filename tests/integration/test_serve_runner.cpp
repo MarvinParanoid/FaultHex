@@ -362,6 +362,18 @@ std::pair<std::unique_ptr<RawInitiator>, std::string> answered_reconnect(std::ui
   return {};
 }
 
+/// Proves that the engine has finished handling the Logon `raw` was just
+/// answered for: QuickFIX answers a Logon before it tells the application,
+/// and it handles a connection's next message only after that.
+void confirm_logon_handled(RawInitiator &raw) {
+  FIX::Message test_request;
+  test_request.setField(FIX::FIELD::TestReqID, "SYN-TEST-1");
+  raw.send(test_request, "1");
+  const auto answers = raw.read_messages(2);
+  REQUIRE(answers.find("\x01" "35=0\x01") != std::string::npos);
+  REQUIRE(answers.find("\x01" "112=SYN-TEST-1\x01") != std::string::npos);
+}
+
 /// The checks every finished run must have in its artifacts, whatever its
 /// verdict: the verdict in summary.json is the one the caller was given.
 void check_artifacts_agree(const serve::ServeOutcome &outcome, const std::filesystem::path &out) {
@@ -937,6 +949,72 @@ TEST_CASE("serve: a connection dropped after Filled is recorded as connection_lo
   CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
   CHECK(outcome.warnings[0].find("not established") != std::string::npos);
   CHECK(summary.at("warnings") == json(outcome.warnings));
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: a session that ended before the order stays ended when the initiator logs on again",
+          "[serve][runner][p1.1][w-2]") {
+  // Held before the order wait: the run's session ends, and a new Logon is
+  // accepted, before the run looks. "Logged on now" is true again, but the
+  // session the run established is over.
+  ServeRun run({.order = 3}, std::nullopt, "Waiting for order");
+  RawInitiator raw(run.port());
+  raw.logon();
+  REQUIRE(raw.read_messages(1).find("\x01" "35=A\x01") != std::string::npos);
+  REQUIRE(run.wait_printed("Waiting for order"));
+  raw.drop();
+  auto [second, answer] = answered_reconnect(run.port(), true);
+  REQUIRE(answer.find("\x01" "35=A\x01") != std::string::npos);
+  confirm_logon_handled(*second);
+  run.release();
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  CHECK_FALSE(run.printed("No order before the order timeout"));
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("session").at("counters").at("logons") == 2);
+  for (const auto &report : summary.at("mandatory_reports")) {
+    CHECK(report.at("hand_off") == "not_attempted");
+  }
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("serve: a session that ended after Filled stays ended when the initiator logs on again",
+          "[serve][runner][p1.1][w-2]") {
+  // Held before the wait for the Logout, once both reports were handed to
+  // the session: the connection drops and a new Logon is accepted before the
+  // run looks. The run's session ended without a Logout; it must not wait
+  // out the observation window on the new one.
+  ServeRun run({.logout = 3}, std::nullopt, "Waiting for Logout");
+  RawInitiator raw(run.port());
+  raw.logon();
+  REQUIRE(raw.read_messages(1).find("\x01" "35=A\x01") != std::string::npos);
+  raw.send(test::synthetic_order("SYN-ORD-BACK", "SYNX", "100"), "D");
+  REQUIRE(raw.read_messages(3).find("\x01" "39=2\x01") != std::string::npos);
+  REQUIRE(run.wait_printed("Waiting for Logout"));
+  raw.drop();
+  auto [second, answer] = answered_reconnect(run.port(), true);
+  REQUIRE(answer.find("\x01" "35=A\x01") != std::string::npos);
+  confirm_logon_handled(*second);
+  run.release();
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::connection_lost);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("termination").at("initiator_logout") == false);
+  CHECK(summary.at("external_business").at("status") == "not_evaluated");
+  for (const auto &report : summary.at("mandatory_reports")) {
+    CHECK(report.at("hand_off") == "handed_to_session");
+  }
+  REQUIRE(outcome.warnings.size() == 1);
+  CHECK(outcome.warnings[0].find("without a Logout") != std::string::npos);
+  CHECK(outcome.warnings[0].find("not established") != std::string::npos);
   check_artifacts_agree(outcome, run.out());
 }
 

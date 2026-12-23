@@ -154,7 +154,7 @@ termination reason:
 | `observation_window_elapsed` | no Logout within `logout` seconds of *Filled*; the broker logged out |
 | `logon_timeout` | nobody logged on within `logon` seconds |
 | `order_timeout` | logged on, but no order within `order` seconds; the broker logged out |
-| `connection_lost` | the session ended without a Logout |
+| `connection_lost` | the session ended without a Logout (reconnecting and logging on again does not resume it) |
 | `profile_violation` | the first order is not one the profile takes; the broker logged out |
 | `internal_error` | the simulator itself could not continue (port in use, a send refused, …) |
 | `interrupted` | Ctrl+C or SIGTERM; artifacts are still written |

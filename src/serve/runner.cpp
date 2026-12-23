@@ -236,6 +236,15 @@ Termination ended_by(const fixtures::EngineCounters &c, bool broker_asked) {
   return Termination::connection_lost;
 }
 
+/// Whether the session the run established (its first Logon) is over: logged
+/// off now, or followed by a later Logon, which QuickFIX accepts only once
+/// the earlier session has ended. Unlike "logged on now", this stays true
+/// once it is true, however late the run looks: a disconnect followed by a
+/// new Logon must not read as the same session still going.
+bool first_session_over(const fixtures::BrokerEngine &engine) {
+  return !engine.logged_on() || engine.counters().logons > 1;
+}
+
 class Run {
 public:
   Run(const ServeOptions &options, const ProgressSink &progress)
@@ -464,10 +473,10 @@ void Run::wait_logout(fixtures::BrokerEngine &engine) {
     const auto taken = inbound_taken_;
     const auto woke = await(
         engine,
-        [&] { return !engine.logged_on() || engine.inbound_orders().size() > taken; }, deadline,
-        options_.stop_requested);
+        [&] { return first_session_over(engine) || engine.inbound_orders().size() > taken; },
+        deadline, options_.stop_requested);
     take_later_orders(engine);
-    if (woke == Woke::condition && engine.logged_on()) {
+    if (woke == Woke::condition && !first_session_over(engine)) {
       continue; // a later order arrived; keep waiting for the logout
     }
     if (woke == Woke::condition) {
@@ -542,7 +551,7 @@ void Run::session(fixtures::BrokerEngine &engine) {
 
   // An order, or the session ending without one.
   switch (await(engine,
-                [&] { return !engine.inbound_orders().empty() || !engine.logged_on(); },
+                [&] { return !engine.inbound_orders().empty() || first_session_over(engine); },
                 after(config.timeouts.order), options_.stop_requested)) {
   case Woke::condition: break;
   case Woke::timeout:
