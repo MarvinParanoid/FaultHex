@@ -1,0 +1,90 @@
+#pragma once
+
+// The broker profile `faulthex serve` runs: which orders it takes, and what it
+// answers with.
+//
+// One profile exists, `new-then-fill`: accept the first order that satisfies
+// the acceptance rules, acknowledge it, fill all of it at the profile's
+// price, and stop. There is no matching engine and no market: a limit order
+// is filled only if the fixed fill price is at or better than its limit, and
+// is otherwise not executed at all.
+//
+// This module is policy only. The bookkeeping -- identities, quantities,
+// AvgPx, the terminal state -- is BrokerLedger's, unchanged and shared with
+// the demo broker; the profile hands the ledger an admission rule and tells
+// the runner what to execute.
+
+#include "faulthex/model/ledger.hpp"
+#include "faulthex/model/order.hpp"
+
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+
+namespace faulthex::serve {
+
+inline constexpr std::string_view kNewThenFill = "new-then-fill";
+
+struct AcceptRules {
+  std::set<model::Side> sides{model::Side::Buy};
+  std::set<model::OrdType> ord_types{model::OrdType::Market, model::OrdType::Limit};
+  model::Quantity max_qty{};
+};
+
+struct Profile {
+  std::string name{kNewThenFill};
+  AcceptRules accept;
+  model::Price fill_price;
+};
+
+/// Why an order is not one this profile will take. `code` is stable and
+/// machine-readable; `detail` is for people.
+struct ProfileViolation {
+  std::string code;
+  std::string detail;
+
+  friend bool operator==(const ProfileViolation &, const ProfileViolation &) = default;
+};
+
+/// TimeInForce values the profile accepts when the order carries one: Day,
+/// GTC, IOC and FOK. All four are satisfied by an immediate complete fill.
+/// Values that need more than this profile has -- OPG, GTD with its
+/// ExpireTime, at-the-close -- are refused rather than silently ignored.
+[[nodiscard]] bool supported_time_in_force(std::string_view value) noexcept;
+
+/// The order as this profile sees it: nothing if it would be accepted.
+///
+/// Checked here: non-empty ClOrdID and Symbol, the side, the order type, a
+/// positive quantity no greater than max_qty, a limit price on a limit order
+/// and a limit the fill price satisfies, and a supported TimeInForce. A
+/// market order needs no price; one that carries a price is accepted and the
+/// price is recorded but not used. ExecInst is recorded and not judged.
+[[nodiscard]] std::optional<ProfileViolation> check(const Profile &profile,
+                                                    const model::NewOrder &order);
+
+/// The admission rule BrokerLedger applies: `check`, with a violation turned
+/// into a refusal. The ledger's own floor -- one order, positive quantity --
+/// applies on top.
+[[nodiscard]] model::OrderAdmission admission(const Profile &profile);
+
+/// The one execution new-then-fill records against an accepted order: all of
+/// it, at the profile's price.
+struct PlannedFill {
+  model::Quantity qty{};
+  model::Price price;
+};
+[[nodiscard]] PlannedFill planned_fill(const Profile &profile, const model::NewOrder &order);
+
+/// How a NewOrderSingle that arrives after one has been accepted relates to
+/// it. A repeated delivery of the same order is not a second order, and must
+/// not be treated as one; a different order is a profile violation and is
+/// never executed.
+enum class LaterOrder : std::uint8_t {
+  repeated_delivery, ///< same ClOrdID, same content
+  second_order,      ///< anything else
+};
+[[nodiscard]] LaterOrder classify_later(const model::NewOrder &accepted,
+                                        const model::NewOrder &later) noexcept;
+
+} // namespace faulthex::serve

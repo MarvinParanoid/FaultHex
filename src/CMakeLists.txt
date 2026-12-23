@@ -37,6 +37,7 @@ target_compile_definitions(faulthex_build_info PRIVATE
 # After faulthex::build_info: the experiment stamps every manifest with the
 # same provenance `--version` reports.
 add_subdirectory(experiment)
+add_subdirectory(serve)
 
 add_executable(faulthex cli/main.cpp)
 faulthex_add_target_defaults(faulthex)

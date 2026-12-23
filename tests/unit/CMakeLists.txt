@@ -11,6 +11,7 @@ add_executable(faulthex_unit_tests
   test_properties.cpp
   test_filled.cpp
   test_fix44_mapping.cpp
+  test_serve_profile.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)
 
@@ -26,6 +27,7 @@ target_link_libraries(faulthex_unit_tests PRIVATE
   faulthex::trace
   faulthex::experiment
   faulthex::fixtures
+  faulthex::serve
   faulthex::quickfix
   Catch2::Catch2WithMain
 )
