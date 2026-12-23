@@ -908,7 +908,7 @@ TEST_CASE("serve: a Logon followed at once by a disconnect is seen, however late
   CHECK(run.printed("Session established"));
   const auto events = read_events(run.out() / "events.jsonl");
   const auto has = [&](std::string_view type) {
-    return std::ranges::any_of(events, [&](const json &e) { return e.at("type") == type; });
+    return std::ranges::any_of(events, [&](const json &e) { return e.at("type") == json(type); });
   };
   CHECK(has("session_established"));
   CHECK(has("session_ended_before_order"));
