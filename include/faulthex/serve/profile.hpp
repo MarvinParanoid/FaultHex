@@ -18,6 +18,8 @@
 #include "faulthex/model/ledger.hpp"
 #include "faulthex/model/order.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -26,6 +28,14 @@
 namespace faulthex::serve {
 
 inline constexpr std::string_view kNewThenFill = "new-then-fill";
+/// A session and nothing else: log on, stay logged on for a planned period,
+/// log out. No order is taken and nothing is executed.
+inline constexpr std::string_view kSessionOnly = "session-only";
+
+enum class ProfileKind : std::uint8_t {
+  new_then_fill,
+  session_only,
+};
 
 struct AcceptRules {
   std::set<model::Side> sides{model::Side::Buy};
@@ -35,8 +45,13 @@ struct AcceptRules {
 
 struct Profile {
   std::string name{kNewThenFill};
+  ProfileKind kind{ProfileKind::new_then_fill};
+  /// new-then-fill only.
   AcceptRules accept;
   model::Price fill_price;
+  /// session-only only: how long the session is to stay logged on, from the
+  /// Logon. Zero for new-then-fill.
+  std::chrono::seconds hold{};
 };
 
 /// Why an order is not one this profile will take. `code` is stable and

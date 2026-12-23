@@ -462,12 +462,33 @@ TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
   }
   check_artifacts_agree(outcome, run.out());
 
-  // The lifecycle, step by step, in the journal.
+  // The lifecycle, step by step, in the journal. P1.1.1 (C3) adds a
+  // state_changed event at every transition; the step events and their order
+  // are unchanged.
   const std::vector<std::string> expected{
       "serve_initializing", "listening",          "session_established", "order_received",
       "order_accepted",     "report_sent",        "execution_recorded",  "report_sent",
       "serve_complete"};
-  CHECK(event_types(run.out()) == expected);
+  auto steps = event_types(run.out());
+  std::erase(steps, "state_changed");
+  CHECK(steps == expected);
+  // And the transitions themselves, in the journal and in summary.json (G2).
+  const std::vector<std::string> states{"initializing", "listening", "waiting_logon",
+                                        "session_established", "waiting_order", "order_accepted",
+                                        "acknowledged", "filled", "waiting_logout", "done"};
+  std::vector<std::string> journal_states{"initializing"};
+  for (const auto &event : read_events(run.out() / "events.jsonl")) {
+    if (event.at("type") == "state_changed") {
+      CHECK(event.at("context").at("allowed") == true);
+      journal_states.push_back(event.at("context").at("to").get<std::string>());
+    }
+  }
+  CHECK(journal_states == states);
+  std::vector<std::string> summary_states;
+  for (const auto &entry : read_json(run.out() / "summary.json").at("lifecycle")) {
+    summary_states.push_back(entry.at("state").get<std::string>());
+  }
+  CHECK(summary_states == states);
 
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("order").at("fields").at("cl_ord_id") == "SYN-ORD-RUN-1");
@@ -1303,5 +1324,155 @@ TEST_CASE("serve: the order's structure is recorded without the values of unmode
   for (const char *value : {"SYN-ACCT-PRIVATE", "SYN-USER-PRIVATE", "SYN-TRADER-1"}) {
     CAPTURE(value);
     CHECK(artifacts.find(value) == std::string::npos);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// P1.1.1: the lifecycle and the evidence of every run (G2, G6)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<std::string> lifecycle_of(const std::filesystem::path &out) {
+  std::vector<std::string> states;
+  for (const auto &entry : read_json(out / "summary.json").at("lifecycle")) {
+    states.push_back(entry.at("state").get<std::string>());
+  }
+  return states;
+}
+
+/// The journal and the summary tell one story: every lifecycle entry names
+/// the state_changed event that recorded it, ids rise, and the event count
+/// matches the file.
+void check_journal_agrees(const std::filesystem::path &out) {
+  const auto events = read_events(out / "events.jsonl");
+  const auto summary = read_json(out / "summary.json");
+  CHECK(summary.at("events_recorded") == events.size());
+  CHECK(summary.at("evidence").at("completeness") == "complete");
+  std::uint64_t previous = 0;
+  for (const auto &event : events) {
+    const auto id = event.at("event_id").get<std::uint64_t>();
+    CHECK(id == previous + 1);
+    previous = id;
+    CHECK(event.at("utc").get<std::string>().size() == 21); // YYYYMMDD-HH:MM:SS.sss
+  }
+  const auto &lifecycle = summary.at("lifecycle");
+  REQUIRE_FALSE(lifecycle.empty());
+  CHECK(lifecycle.front().at("state") == "initializing");
+  CHECK(lifecycle.back().at("state") == "done");
+  for (std::size_t i = 1; i < lifecycle.size(); ++i) {
+    const auto id = lifecycle[i].at("event_id").get<std::uint64_t>();
+    REQUIRE(id >= 1);
+    REQUIRE(id <= events.size());
+    const auto &event = events[id - 1];
+    CHECK(event.at("type") == "state_changed");
+    CHECK(event.at("context").at("to") == lifecycle[i].at("state"));
+    CHECK(event.at("context").at("from") == lifecycle[i - 1].at("state"));
+  }
+  const auto *check = static_cast<const json *>(nullptr);
+  for (const auto &c : summary.at("checks")) {
+    if (c.at("id") == "serve.lifecycle_consistent") {
+      check = &c;
+    }
+  }
+  REQUIRE(check != nullptr);
+  CHECK(check->at("satisfied") == true);
+}
+
+} // namespace
+
+TEST_CASE("serve: every termination has its lifecycle and says who ended the session",
+          "[serve][runner][p1.1.1][g2][g6]") {
+  using States = std::vector<std::string>;
+  const States head{"initializing", "listening", "waiting_logon"};
+  const auto with = [&](States tail) {
+    States out = head;
+    out.insert(out.end(), tail.begin(), tail.end());
+    return out;
+  };
+
+  SECTION("logon timeout") {
+    ServeRun run({.logon = 1});
+    const auto &outcome = run.finish();
+    CHECK(outcome.termination == Termination::logon_timeout);
+    CHECK(lifecycle_of(run.out()) == with({"done"}));
+    CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "never_established");
+    check_journal_agrees(run.out());
+  }
+  SECTION("order timeout: the broker ends the session and the initiator answers") {
+    ServeRun run({.order = 1});
+    auto initiator = run.initiator();
+    const auto &outcome = run.finish();
+    CHECK(outcome.termination == Termination::order_timeout);
+    CHECK(lifecycle_of(run.out()) == with({"session_established", "waiting_order", "closing", "done"}));
+    CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "broker_logout_answered");
+    check_journal_agrees(run.out());
+  }
+  SECTION("refused order") {
+    ServeRun run({});
+    auto initiator = run.initiator();
+    auto order = test::synthetic_order("SYN-ORD-LC-REF", "SYNX", "1001");
+    REQUIRE(initiator->send(order));
+    const auto &outcome = run.finish();
+    CHECK(outcome.termination == Termination::profile_violation);
+    CHECK(lifecycle_of(run.out()) == with({"session_established", "waiting_order", "refused", "closing", "done"}));
+    check_journal_agrees(run.out());
+  }
+  SECTION("observation window elapsed after Filled") {
+    ServeRun run({.logout = 1});
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-LC-WIN")));
+    REQUIRE(initiator->wait_app(2, kTimeout));
+    const auto &outcome = run.finish();
+    CHECK(outcome.termination == Termination::observation_window_elapsed);
+    CHECK(lifecycle_of(run.out()) == with({"session_established", "waiting_order", "order_accepted", "acknowledged",
+                                           "filled", "waiting_logout", "closing", "done"}));
+    CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "broker_logout_answered");
+    check_journal_agrees(run.out());
+  }
+  SECTION("initiator logout after Filled") {
+    ServeRun run({});
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-LC-OUT")));
+    REQUIRE(initiator->wait_app(2, kTimeout));
+    REQUIRE(initiator->logout(kTimeout));
+    const auto &outcome = run.finish();
+    CHECK(outcome.termination == Termination::initiator_logout);
+    CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "initiator_logout");
+    check_journal_agrees(run.out());
+  }
+  SECTION("connection dropped before any order") {
+    ServeRun run({}, std::nullopt, "Waiting for order");
+    RawInitiator raw(run.port());
+    raw.logon();
+    (void)raw.read_messages(1);
+    REQUIRE(run.wait_printed("Waiting for order"));
+    raw.drop();
+    run.release();
+    const auto &outcome = run.finish();
+    CHECK(outcome.termination == Termination::connection_lost);
+    CHECK(lifecycle_of(run.out()) == with({"session_established", "waiting_order", "done"}));
+    CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "connection_lost");
+    check_journal_agrees(run.out());
+  }
+}
+
+TEST_CASE("serve: session-level traffic is counted by type and direction",
+          "[serve][runner][p1.1.1][g6]") {
+  ServeRun run({.order = 2});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  confirm_logon_handled(raw); // a TestRequest in, a Heartbeat out
+  const auto &outcome = run.finish();
+  CHECK(outcome.termination == Termination::order_timeout);
+  const auto counters = read_json(run.out() / "summary.json").at("session").at("counters");
+  CHECK(counters.at("test_requests_in") == 1);
+  CHECK(counters.at("heartbeats_out").get<int>() >= 1);
+  CHECK(counters.at("admin_messages_in").get<int>() >= 2); // the Logon and the TestRequest
+  for (const char *key : {"heartbeats_in", "test_requests_out", "resend_requests_in", "resend_requests_out",
+                          "sequence_resets_in", "sequence_resets_out"}) {
+    CAPTURE(key);
+    CHECK(counters.contains(key));
   }
 }

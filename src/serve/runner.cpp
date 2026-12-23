@@ -2,6 +2,7 @@
 
 #include "faulthex/serve/evidence_text.hpp"
 #include "faulthex/serve/identity.hpp"
+#include "faulthex/serve/lifecycle.hpp"
 
 #include "experiment/checks.hpp"
 
@@ -248,7 +249,16 @@ json to_json(const fixtures::EngineCounters &c) {
               {"session_rejects_received", c.session_rejects_received},
               {"business_rejects_sent", c.business_rejects_sent},
               {"business_rejects_received", c.business_rejects_received},
-              {"unsupported_messages_in", c.unsupported_messages_in}};
+              {"unsupported_messages_in", c.unsupported_messages_in},
+              {"admin_messages_in", c.admin_messages_in},
+              {"heartbeats_in", c.heartbeats_in},
+              {"heartbeats_out", c.heartbeats_out},
+              {"test_requests_in", c.test_requests_in},
+              {"test_requests_out", c.test_requests_out},
+              {"resend_requests_in", c.resend_requests_in},
+              {"resend_requests_out", c.resend_requests_out},
+              {"sequence_resets_in", c.sequence_resets_in},
+              {"sequence_resets_out", c.sequence_resets_out}};
 }
 
 json to_json(const Check &check) {
@@ -331,6 +341,25 @@ Termination ended_by(const fixtures::EngineCounters &c, bool broker_asked) {
   return Termination::connection_lost;
 }
 
+/// Who ended the session, from the Logout counters: kept apart from the
+/// termination reason, which says why the run ended (D-5).
+std::string_view session_ended_by(const fixtures::EngineCounters &c, bool broker_asked) {
+  if (c.logons == 0) {
+    return "never_established";
+  }
+  if (broker_asked && c.logouts_sent > 0) {
+    return c.logouts_received > 0 ? "broker_logout_answered" : "broker_logout_unanswered";
+  }
+  if (c.logouts_received > 0) {
+    return "initiator_logout";
+  }
+  return "connection_lost";
+}
+
+/// An event is bounded: a context larger than this is replaced by a note of
+/// its size rather than written (G6). Nothing a run records comes near it.
+constexpr std::size_t kMaxEventContextBytes = 16 * 1024;
+
 /// Whether the session the run established (its first Logon) is over: logged
 /// off now, or followed by a later Logon, which QuickFIX accepts only once
 /// the earlier session has ended. Unlike "logged on now", this stays true
@@ -354,7 +383,26 @@ private:
     }
   }
   std::uint64_t note(std::string_view type, const json &context) {
+    const auto size = context.dump(-1, ' ', false, json::error_handler_t::replace).size();
+    if (size > kMaxEventContextBytes) {
+      return journal_.record(type, json{{"oversized", true}, {"context_bytes", size}});
+    }
     return journal_.record(type, context);
+  }
+  /// Moves the lifecycle on and records the transition (G2). A transition
+  /// the table does not allow is still recorded, and makes the run's own
+  /// consistency check fail: the simulator never hides a step it got wrong.
+  void enter(State next) {
+    if (state_ == next) {
+      return;
+    }
+    const bool ok = allowed(options_.config.profile.kind, state_, next);
+    const auto id = note("state_changed", {{"from", to_string(state_)}, {"to", to_string(next)}, {"allowed", ok}});
+    if (!ok && illegal_transition_.empty()) {
+      illegal_transition_ = std::format("{} -> {}", to_string(state_), to_string(next));
+    }
+    lifecycle_.push_back(json{{"state", to_string(next)}, {"event_id", id}});
+    state_ = next;
   }
   [[nodiscard]] Clock::time_point after(std::chrono::seconds s) const { return Clock::now() + s; }
 
@@ -388,6 +436,12 @@ private:
   mutable TextNotes text_;
   std::size_t inbound_taken_{};
   bool broker_asked_logout_{};
+  State state_{State::initializing};
+  std::vector<json> lifecycle_;
+  std::string illegal_transition_;
+  /// complete / incomplete / unknown, with why; set once the journal is closed.
+  std::string completeness_{"unknown"};
+  std::string completeness_detail_;
   std::string tag_{run_tag()};
   std::string order_id_{std::format("SIM-ORD-{}", tag_)};
   std::string ack_exec_id_{std::format("SIM-EXEC-{}-1", tag_)};
@@ -395,6 +449,7 @@ private:
 };
 
 void Run::broker_logout(fixtures::BrokerEngine &engine, const std::string &reason) {
+  enter(State::closing);
   broker_asked_logout_ = true;
   if (const auto asked = engine.logout(reason); !asked) {
     note("broker_logout_failed", {{"detail", asked.error()}});
@@ -480,6 +535,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
   if (seen_.violation) {
     note("profile_violation", {{"code", seen_.violation->code}, {"detail", seen_.violation->detail}});
     say(std::format("Order refused: {} ({})", seen_.violation->code, seen_.violation->detail));
+    enter(State::refused);
     seen_.termination = Termination::profile_violation;
     broker_logout(engine, std::format("profile violation: {}", seen_.violation->code));
     // Anything that arrived before the session ended is classified too: a
@@ -510,6 +566,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     return;
   }
   seen_.accepted_id = note("order_accepted", {{"order_id", order_id_}, {"broker_ledger", to_json(after_accept, text_)}});
+  enter(State::order_accepted);
   say("Order accepted");
   say(std::format("  ClOrdID: {}", text_.put("order.cl_ord_id", first.order->cl_ord_id)));
   say(std::format("  Symbol: {}", text_.put("order.symbol", first.order->symbol)));
@@ -520,6 +577,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     return;
   }
   seen_.ack_sent = true;
+  enter(State::acknowledged);
   say("Acknowledgement issued");
 
   // FILLED, then REPORT SENT.
@@ -539,6 +597,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
       && hand_off(engine, seen_.fill_hand_off, filled, fill_exec_id_, "Filled", seen_.fill_id,
                   seen_.fill_error)) {
     seen_.fill_sent = true;
+    enter(State::filled);
     say("Execution issued");
     if (const auto report = engine.issued_report(fill_exec_id_)) {
       say(std::format("  LastQty: {}", report->last_qty.value_or(0)));
@@ -590,6 +649,7 @@ bool Run::hand_off(const fixtures::BrokerEngine &engine, HandOff result,
 }
 
 void Run::wait_logout(fixtures::BrokerEngine &engine) {
+  enter(State::waiting_logout);
   say("Waiting for Logout");
   const auto deadline = after(options_.config.timeouts.logout);
   for (;;) {
@@ -640,7 +700,9 @@ void Run::session(fixtures::BrokerEngine &engine) {
   }
   seen_.listening_id = note("listening", {{"address", kListenAddress},
                                           {"port", config.session.listen_port}});
+  enter(State::listening);
   say(std::format("Listening: {}:{}", kListenAddress, config.session.listen_port));
+  enter(State::waiting_logon);
   say("Waiting for FIX Logon");
 
   // SESSION READY: QuickFIX completed a Logon with the configured identity
@@ -669,7 +731,9 @@ void Run::session(fixtures::BrokerEngine &engine) {
     logon["seq_num"] = seen_.logon->seq_num;
   }
   seen_.logon_id = note("session_established", logon);
+  enter(State::session_established);
   say("Session established");
+  enter(State::waiting_order);
   say("Waiting for order");
 
   // An order, or the session ending without one.
@@ -717,6 +781,14 @@ std::vector<Check> Run::checks(const fixtures::EngineCounters &counters,
                                 && seen_.termination != Termination::internal_error,
                       .observed = std::string{to_string(seen_.termination)},
                       .evidence = end != 0 ? std::vector<std::uint64_t>{end} : std::vector<std::uint64_t>{}});
+  out.push_back(Check{.id = "serve.lifecycle_consistent",
+                      .kind = CheckKind::evidence,
+                      .statement = "every lifecycle transition the run took is one its profile allows",
+                      .satisfied = illegal_transition_.empty(),
+                      .observed = illegal_transition_.empty()
+                                      ? std::format("{} transitions", lifecycle_.size() - 1)
+                                      : std::format("not allowed: {}", illegal_transition_),
+                      .evidence = {}});
   out.push_back(Check{.id = "journal.complete",
                       .kind = CheckKind::evidence,
                       .statement = "every evidence event was written to the run's artifacts",
@@ -882,7 +954,16 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
       // initiator_logout: the initiator ended the session with its own
       // Logout. A Logout that only answered the broker's does not count.
       {"termination", {{"reason", to_string(outcome.termination)},
-                       {"initiator_logout", outcome.termination == Termination::initiator_logout}}},
+                       {"initiator_logout", outcome.termination == Termination::initiator_logout},
+                       {"session_ended_by", session_ended_by(counters, broker_asked_logout_)}}},
+      {"lifecycle", lifecycle_},
+      {"evidence", {{"completeness", completeness_},
+                    {"detail", completeness_detail_},
+                    {"meaning", "complete: every event was written and the journal closed. "
+                                "incomplete: an event or the journal itself failed. unknown: "
+                                "the journal writer did not finish in time, so what reached "
+                                "the files is not known. A process that was killed leaves no "
+                                "summary at all"}}},
       {"warnings", outcome.warnings},
       {"session",
        {{"listen_address", kListenAddress},
@@ -971,10 +1052,11 @@ std::string summarise(Status status, const std::vector<Check> &checks, Terminati
 
 ServeOutcome Run::execute() {
   const auto &config = options_.config;
-  note("serve_initializing", {{"profile", config.profile.name},
+  const auto initializing = note("serve_initializing", {{"profile", config.profile.name},
                               {"listen_port", config.session.listen_port},
                               {"sender_comp_id", config.session.sender_comp_id},
                               {"target_comp_id", config.session.target_comp_id}});
+  lifecycle_.push_back(json{{"state", to_string(State::initializing)}, {"event_id", initializing}});
   const auto config_written = journal_.write_json("config.json", json::parse(normalized_json(config)));
 
   fixtures::EngineCounters counters;
@@ -1012,11 +1094,19 @@ ServeOutcome Run::execute() {
       }
     }
   }
+  enter(State::done);
   seen_.end_id = note("serve_complete", {{"termination", to_string(seen_.termination)},
                                          {"counters", to_json(counters)},
                                          {"broker_ledger", to_json(ledger, text_)}});
 
   const auto finished = journal_.finish();
+  if (finished) {
+    completeness_ = "complete";
+    completeness_detail_ = std::format("{} events written", journal_.events_recorded());
+  } else {
+    completeness_ = journal_.writer_abandoned() ? "unknown" : "incomplete";
+    completeness_detail_ = text_.put("evidence.detail", finished.error(), kMaxDetailText);
+  }
   ServeOutcome outcome;
   outcome.artifacts = options_.out;
   outcome.termination = seen_.termination;
