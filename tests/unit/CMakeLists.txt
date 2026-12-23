@@ -11,6 +11,7 @@ add_executable(faulthex_unit_tests
   test_properties.cpp
   test_filled.cpp
   test_fix44_mapping.cpp
+  test_serve_config.cpp
   test_serve_profile.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)
@@ -19,6 +20,8 @@ faulthex_add_target_defaults(faulthex_unit_tests)
 # internal of the experiment module, and testing it through the CLI is exactly
 # what deviation C12 says cannot be done.
 target_include_directories(faulthex_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+# The serve tests read the shipped example configuration from the source tree.
+target_compile_definitions(faulthex_unit_tests PRIVATE FAULTHEX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(faulthex_unit_tests PRIVATE
   faulthex::build_info
   faulthex::wire

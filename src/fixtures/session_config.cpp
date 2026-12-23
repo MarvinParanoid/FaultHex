@@ -91,6 +91,42 @@ std::string broker_settings(
       kClientCompId);
 }
 
+std::string serve_acceptor_settings(
+    const std::filesystem::path &store,
+    const std::filesystem::path &log,
+    const std::filesystem::path &dictionary,
+    const AcceptorSession &session) {
+  // The common block is the demo's, on purpose: PersistMessages=Y so a
+  // ResendRequest from the initiator is answered from the store, all Reset*
+  // flags N so nothing resets behind the initiator's back. An initiator that
+  // sends ResetSeqNumFlag on Logon gets QuickFIX's standard handling of it;
+  // the acceptor never asks for one. The heartbeat interval in effect is the
+  // one the initiator's Logon proposes, as QuickFIX does for any acceptor;
+  // HeartBtInt here is only the value QuickFIX requires to be present.
+  return std::format(
+      "[DEFAULT]\n"
+      "ConnectionType=acceptor\n"
+      "SocketAcceptAddress={}\n"
+      "SocketAcceptPort={}\n"
+      "{}"
+      "{}"
+      "ValidateUserDefinedFields={}\n"
+      "\n[SESSION]\n"
+      "BeginString={}\n"
+      "SenderCompID={}\n"
+      "TargetCompID={}\n"
+      "CheckLatency={}\n",
+      kLoopbackAddress,
+      session.listen_port,
+      kAcceptorReuse,
+      common(store, log, dictionary, SessionTuning{}),
+      session.allow_user_defined_fields ? "N" : "Y",
+      kBeginString,
+      session.sender_comp_id,
+      session.target_comp_id,
+      session.check_latency ? "Y" : "N");
+}
+
 std::string client_settings(
     const std::filesystem::path &store,
     const std::filesystem::path &log,
