@@ -4,6 +4,7 @@
 #include <quickfix/FixValues.h>
 
 #include <format>
+#include <optional>
 
 namespace faulthex::fixtures {
 namespace {
@@ -139,12 +140,48 @@ std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &m
   return order;
 }
 
-FIX44::ExecutionReport to_fix(const model::ExecutionReport &report) {
-  const char exec_type =
-      report.exec_type == model::ExecType::Trade ? FIX::ExecType_TRADE : FIX::ExecType_NEW;
-  const char ord_status = report.ord_status == model::OrdStatus::PartiallyFilled
-                              ? FIX::OrdStatus_PARTIALLY_FILLED
-                              : FIX::OrdStatus_NEW;
+namespace {
+
+struct WireStatus {
+  char exec_type;
+  char ord_status;
+};
+
+/// The one table both directions are checked against. Explicit on purpose:
+/// a default branch here is how a closing fill once went out as 39=0.
+std::optional<WireStatus> wire_status(model::ExecType type, model::OrdStatus status) noexcept {
+  switch (type) {
+  case model::ExecType::New:
+    if (status == model::OrdStatus::New) {
+      return WireStatus{FIX::ExecType_NEW, FIX::OrdStatus_NEW};
+    }
+    return std::nullopt;
+  case model::ExecType::Trade:
+    switch (status) {
+    case model::OrdStatus::PartiallyFilled:
+      return WireStatus{FIX::ExecType_TRADE, FIX::OrdStatus_PARTIALLY_FILLED};
+    case model::OrdStatus::Filled:
+      return WireStatus{FIX::ExecType_TRADE, FIX::OrdStatus_FILLED};
+    case model::OrdStatus::PendingNew:
+    case model::OrdStatus::New:
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+std::expected<FIX44::ExecutionReport, std::string> to_fix(const model::ExecutionReport &report) {
+  const auto status = wire_status(report.exec_type, report.ord_status);
+  if (!status) {
+    return bad(std::format(
+        "ExecType {} with OrdStatus {} has no FIX 4.4 mapping", model::to_string(report.exec_type),
+        model::to_string(report.ord_status)));
+  }
+  const char exec_type = status->exec_type;
+  const char ord_status = status->ord_status;
 
   FIX44::ExecutionReport message(
       FIX::OrderID(report.order_id),
@@ -208,8 +245,16 @@ std::expected<model::ExecutionReport, std::string> from_fix_report(const FIX::Me
   switch (*ord_status) {
   case FIX::OrdStatus_NEW:              report.ord_status = model::OrdStatus::New; break;
   case FIX::OrdStatus_PARTIALLY_FILLED: report.ord_status = model::OrdStatus::PartiallyFilled; break;
+  case FIX::OrdStatus_FILLED:           report.ord_status = model::OrdStatus::Filled; break;
   default:
     return bad(std::format("OrdStatus '{}' is not modelled by this fixture", *ord_status));
+  }
+
+  if (const auto expected = wire_status(report.exec_type, report.ord_status);
+      !expected || expected->exec_type != *exec_type || expected->ord_status != *ord_status) {
+    return bad(std::format(
+        "ExecType '{}' with OrdStatus '{}' is not a combination this fixture models", *exec_type,
+        *ord_status));
   }
 
   const auto side = character(message, FIX::FIELD::Side);
@@ -231,6 +276,15 @@ std::expected<model::ExecutionReport, std::string> from_fix_report(const FIX::Me
       return std::unexpected(value.error());
     }
     *target = *value;
+  }
+
+  // The status and the quantities must tell the same story. Filled means
+  // nothing is left; PartiallyFilled means something is.
+  if (report.ord_status == model::OrdStatus::Filled && report.leaves_qty != 0) {
+    return bad(std::format("OrdStatus Filled with LeavesQty {}", report.leaves_qty));
+  }
+  if (report.ord_status == model::OrdStatus::PartiallyFilled && report.leaves_qty == 0) {
+    return bad("OrdStatus PartiallyFilled with LeavesQty 0");
   }
 
   const auto avg_px = price(message, FIX::FIELD::AvgPx);

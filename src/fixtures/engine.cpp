@@ -150,8 +150,14 @@ std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport
   if (!session) {
     return std::unexpected("no session has been created");
   }
+  // Mapped before it is counted: a report with no FIX form was never a
+  // request to send anything.
+  auto mapped = to_fix(report);
+  if (!mapped) {
+    return std::unexpected(std::format("ExecID {}: {}", report.exec_id, mapped.error()));
+  }
+  auto &message = *mapped;
   with_lock([this] { return counters_.app_messages_requested += 1; });
-  auto message = to_fix(report);
   // A false return means the message was not handed to the session at all.
   // The specification is explicit that this is an ERROR, not a fault that
   // happens to look like the one under test.

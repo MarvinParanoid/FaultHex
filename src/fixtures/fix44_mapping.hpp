@@ -28,7 +28,17 @@ namespace faulthex::fixtures {
 [[nodiscard]] FIX44::NewOrderSingle to_fix(const model::NewOrder &order);
 [[nodiscard]] std::expected<model::NewOrder, std::string> from_fix_order(const FIX::Message &message);
 
-[[nodiscard]] FIX44::ExecutionReport to_fix(const model::ExecutionReport &report);
+/// Supported (ExecType, OrdStatus) pairs, and nothing else:
+///   New   / New             -> 150=0 39=0
+///   Trade / PartiallyFilled -> 150=F 39=1
+///   Trade / Filled          -> 150=F 39=2
+/// Any other pair -- PendingNew above all, which is local to the client -- is
+/// refused rather than sent as something it is not.
+[[nodiscard]] std::expected<FIX44::ExecutionReport, std::string>
+to_fix(const model::ExecutionReport &report);
+/// The inverse of the table above. Refuses statuses outside it, pairs that
+/// contradict each other, and a supported status whose LeavesQty contradicts
+/// it (Filled with leaves, PartiallyFilled without).
 [[nodiscard]] std::expected<model::ExecutionReport, std::string>
 from_fix_report(const FIX::Message &message);
 
