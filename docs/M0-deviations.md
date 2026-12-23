@@ -44,7 +44,7 @@ C14 and C15.
 | C21 | S | §8 | A frame whose write fails part-way is accounted for as neither delivered nor suppressed | **closed (M0.6)** |
 | C22 | C | §10 | A GCC 16 false positive is worked around in one test rather than silenced project-wide | **done (M0.6)** |
 | C23 | L | §10 | CI builds on GCC 14 / Clang 19, not the GCC 16 / Clang 23 the project is developed against | **accepted (M0.7)** |
-| C26 | L | §6, §9 | The fixture models partial fills only; a fill that would close the order is refused by both ledgers | **accepted (M0.8)** |
+| C26 | L | §6, §9 | The fixture models partial fills only; a fill that would close the order is refused by both ledgers | **revised (P1.1)**: `Filled` is modelled; a new execution on a filled order is `order_closed` |
 | C28 | C | §3 | Native Windows build with MSVC, against QuickFIX with a verified patch stack | **done (M0.9)** |
 
 ---
@@ -766,6 +766,57 @@ that does not mean what it says.
 **The limit, stated.** FaultHex M0 cannot express a completed order. Any
 experiment that needs one -- a fill-or-kill, a closing execution, an order
 whose lifecycle ends -- is out of scope until `Filled` is modelled properly.
+
+### Revision in P1.1 -- the order can be filled
+
+The limit above is lifted. This is an agreed change to the business contract,
+not a relaxation of a check.
+
+**Contract.** `0 <= executed_qty <= original_qty` and
+`leaves_qty = original_qty - executed_qty` on both ledgers. With nothing
+executed the acknowledgement semantics are unchanged; with something executed
+and something left the order is `PartiallyFilled`; with everything executed it
+is `Filled` (`39=2`).
+
+- An execution that would take the total past the ordered quantity is
+  `quantity_out_of_bounds`, as before. 101 of 100 is still refused.
+- A *new* execution against a `Filled` order is `order_closed`. `Filled` is
+  terminal; trade corrections and cancellations are not modelled.
+- `unsupported_fill` is removed: nothing is left that it could mean.
+
+**Identity before state.** The client asks whether it has seen an execution
+before it asks whether the order is closed. After `Filled`, a repeat of an
+accepted trade or acknowledgement is still `duplicate_ignored`, a changed
+story under a spent ExecID is still `conflicting_execution`, a first
+acknowledgement arriving late still rolls nothing back, and only an execution
+it has never accepted is `order_closed` -- and, being refused, it is not
+remembered. The broker likewise checks a spent ExecID before the closed
+order, and `reissue` keeps returning every report it issued, unchanged.
+
+**The client's status is its own.** Like its quantity, which it accumulates
+from `LastQty` rather than adopting `CumQty`, the client derives
+`PartiallyFilled` / `Filled` from its own total instead of adopting the
+report's `OrdStatus`. A client trade report must now carry `LastPx`
+(`unsupported_report` otherwise), because the client also accumulates the
+cost of its position.
+
+**AvgPx.** Both ledgers keep the exact cost, `sum(LastQty * LastPx)` as an
+int64 in hundredths (`Notional`). `AvgPx` is that cost divided by the executed
+quantity, rounded once, half-up, to two decimals -- never recomputed from a
+previously rounded average, and never replaced by `LastPx`. The division is
+done by quotient and remainder with no wider type, so MSVC and GCC compute the
+same thing. Every product and sum is checked; a cost outside the int64 range
+(about 9.2e16 currency units) is `quantity_out_of_bounds` with nothing moved.
+
+**FIX mapping.** Explicit in both directions: New `150=0 39=0`,
+PartiallyFilled `150=F 39=1`, Filled `150=F 39=2`. The old fallback that sent
+anything but PartiallyFilled as `39=0` is gone. Any other pair is refused on
+the way out (`to_fix` returns an error, which `BrokerEngine::send` reports
+before counting the message) and on the way in, as are `Filled` with leaves
+left and `PartiallyFilled` with none.
+
+The M0 demo scenarios fill 40 of 100 and never reach `Filled`; their
+artifacts are unchanged.
 
 ## C27 — What the M0.8 review found, and what it did not change
 

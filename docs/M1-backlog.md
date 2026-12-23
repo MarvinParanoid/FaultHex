@@ -209,6 +209,10 @@ invariant, and scenarios that make it worth having. *Closed when* an order can
 be filled completely, the FIX 4.4 mapping round-trips `39=2`, and at least one
 scenario exercises it end to end.
 
+*Status (P1.1):* the first two conditions are met -- both ledgers model
+`Filled` and the mapping round-trips `39=2` (C26, revised). Stays open until
+the end-to-end scenario of `faulthex serve` exercises a filled order.
+
 ## B-13 · P2 · Four journal tests do not run on Windows
 
 *Source:* deviation C28 (M0.9). *Where:* `tests/unit/test_journal.cpp`.
@@ -252,6 +256,20 @@ Reproduced by the `[f-2]` unit tests. *Closed when* the relay numbers the
 frames of each connection and direction, every event about a frame carries
 that number, and the checks match on it. This adds a field to `events.jsonl`,
 which M0.9 deliberately did not change.
+
+## B-16 · P3 · N1-T11 starts its post-scenario event ids at 1
+
+*Source:* M0.9 final Linux review, O-2. *Where:* `tests/unit/test_checks.cpp`,
+test N1-T11.
+
+N1-T11 builds the events recorded after the end of the scenario in a separate
+journal, so their ids start at 1 rather than following the scenario's. A
+mutant that widens the recovery chain's search window past the end of the
+scenario therefore survives that test; with realistic ids the same test kills
+it. The production code is correct -- this is a gap in the test, not a
+defect. *Closed when* N1-T11 uses ids that continue the scenario's numbering,
+and the widened-window mutant fails it. To be done with the next change to
+recovery.
 
 ## Not in this backlog
 
