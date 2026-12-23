@@ -1115,3 +1115,44 @@ TEST_CASE("serve: two runs given the same output directory never share a session
   CHECK(outcome.termination == Termination::interrupted);
   check_artifacts_agree(outcome, first.out());
 }
+
+// ---------------------------------------------------------------------------
+// P1.1.1: text from the wire in the structured artifacts (P111-F1)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("serve: a ClOrdID that is not valid UTF-8 keeps the run's evidence and its identity",
+          "[serve][runner][p1.1.1][p111-f1]") {
+  // FIX carries these values as bytes; JSON needs UTF-8. A byte such as 0xE9
+  // must neither cost the run its summary nor be confused with another value.
+  ServeRun run({});
+  auto initiator = run.initiator();
+  const std::string cl_ord_id = "SYN-\xE9-1";
+  REQUIRE(initiator->send(test::synthetic_order(cl_ord_id, "SYNX", "100")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  // The broker echoes the identifier exactly as it was received.
+  CHECK(test::tag_text(initiator->received()[0], FIX::FIELD::ClOrdID) == cl_ord_id);
+  CHECK(test::tag_text(initiator->received()[1], FIX::FIELD::ClOrdID) == cl_ord_id);
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  REQUIRE(std::filesystem::is_regular_file(run.out() / "summary.json"));
+  check_artifacts_agree(outcome, run.out());
+  const auto *journal = find_check(outcome, "journal.complete");
+  REQUIRE(journal != nullptr);
+  CHECK(journal->satisfied);
+
+  // Shown escaped, and said so: the artifact names the field whose text was
+  // transformed, and the transformation cannot merge two different values.
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("order").at("fields").at("cl_ord_id") == "SYN-\\xE9-1");
+  CHECK(summary.at("broker_ledger").at("cl_ord_id") == "SYN-\\xE9-1");
+  const auto &text = summary.at("text_encoding");
+  CHECK(std::ranges::find(text.at("escaped_fields"), json("order.cl_ord_id")) != text.at("escaped_fields").end());
+  bool warned = false;
+  for (const auto &warning : outcome.warnings) {
+    warned = warned || warning.find("escaped") != std::string::npos;
+  }
+  CHECK(warned);
+}

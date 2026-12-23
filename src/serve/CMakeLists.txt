@@ -3,6 +3,7 @@
 # journal (`trace`) and build provenance; it owns no ledger of its own and
 # never creates a client, a client ledger or a relay.
 add_library(faulthex_serve STATIC
+  evidence_text.cpp
   profile.cpp
   config.cpp
   runner.cpp

@@ -1,5 +1,7 @@
 #include "faulthex/serve/runner.hpp"
 
+#include "faulthex/serve/evidence_text.hpp"
+
 #include "experiment/checks.hpp"
 
 #include "faulthex/build_info.hpp"
@@ -13,6 +15,7 @@
 #include <chrono>
 #include <format>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -87,14 +90,45 @@ std::string run_tag() {
 // Serialisation
 // ---------------------------------------------------------------------------
 
-json to_json(const model::ExecutionReport &r) {
+/// Every value that came off the wire passes through here on its way into
+/// an artifact or onto the terminal (F-10, P111-F1). The fields whose text had
+/// to be escaped or cut are remembered and reported, so the transformation is
+/// never silent; the model keeps the original bytes and compares those.
+class TextNotes {
+public:
+  std::string put(const std::string &field, std::string_view raw, std::size_t max = kMaxWireText) {
+    auto shown = evidence_text(raw, max);
+    if (shown.escaped) {
+      escaped_.insert(field);
+    }
+    if (shown.truncated) {
+      truncated_.insert(field);
+    }
+    return std::move(shown.text);
+  }
+  [[nodiscard]] bool any() const { return !escaped_.empty() || !truncated_.empty(); }
+  [[nodiscard]] json to_json() const {
+    return json{{"rule", "values from the wire that are not well-formed UTF-8, control characters and "
+                         "the backslash are written as \\xHH; longer than 128 bytes (512 for "
+                         "diagnostic text) is cut and marked. Identities are compared on the "
+                         "original bytes, never on this text"},
+                {"escaped_fields", escaped_},
+                {"truncated_fields", truncated_}};
+  }
+
+private:
+  std::set<std::string> escaped_;
+  std::set<std::string> truncated_;
+};
+
+json to_json(const model::ExecutionReport &r, TextNotes &text) {
   json out{{"order_id", r.order_id},
-           {"cl_ord_id", r.cl_ord_id},
+           {"cl_ord_id", text.put("reports.cl_ord_id", r.cl_ord_id)},
            {"exec_id", r.exec_id},
            {"exec_type", model::to_string(r.exec_type)},
            {"ord_status", model::to_string(r.ord_status)},
            {"side", model::to_string(r.side)},
-           {"symbol", r.symbol},
+           {"symbol", text.put("reports.symbol", r.symbol)},
            {"order_qty", r.order_qty},
            {"cum_qty", r.cum_qty},
            {"leaves_qty", r.leaves_qty},
@@ -104,30 +138,32 @@ json to_json(const model::ExecutionReport &r) {
   return out;
 }
 
-json to_json(const model::NewOrder &o) {
-  json out{{"cl_ord_id", o.cl_ord_id},
-           {"symbol", o.symbol},
+/// `prefix` names where the order sits in the artifacts: "order" for the
+/// first one, "later_orders.order" for any after it.
+json to_json(const model::NewOrder &o, TextNotes &text, const std::string &prefix) {
+  json out{{"cl_ord_id", text.put(prefix + ".cl_ord_id", o.cl_ord_id)},
+           {"symbol", text.put(prefix + ".symbol", o.symbol)},
            {"side", model::to_string(o.side)},
            {"ord_type", model::to_string(o.ord_type)},
            {"order_qty", o.order_qty}};
   out["price"] = o.price ? json(o.price->to_string()) : json(nullptr);
-  out["time_in_force"] = o.time_in_force ? json(*o.time_in_force) : json(nullptr);
-  out["exec_inst"] = o.exec_inst ? json(*o.exec_inst) : json(nullptr);
+  out["time_in_force"] = o.time_in_force ? json(text.put(prefix + ".time_in_force", *o.time_in_force)) : json(nullptr);
+  out["exec_inst"] = o.exec_inst ? json(text.put(prefix + ".exec_inst", *o.exec_inst)) : json(nullptr);
   return out;
 }
 
-json to_json(const fixtures::OrderReadError &e) {
+json to_json(const fixtures::OrderReadError &e, TextNotes &text, const std::string &prefix) {
   return json{{"kind", fixtures::to_string(e.kind)},
               {"tag", e.tag},
-              {"value", e.value},
-              {"detail", e.detail}};
+              {"value", text.put(prefix + ".unreadable.value", e.value)},
+              {"detail", text.put(prefix + ".unreadable.detail", e.detail, kMaxDetailText)}};
 }
 
-json to_json(const model::BrokerSnapshot &s) {
+json to_json(const model::BrokerSnapshot &s, TextNotes &text) {
   json out{{"order_accepted", s.order_accepted},
-           {"cl_ord_id", s.cl_ord_id},
+           {"cl_ord_id", text.put("broker_ledger.cl_ord_id", s.cl_ord_id)},
            {"order_id", s.order_id},
-           {"symbol", s.symbol},
+           {"symbol", text.put("broker_ledger.symbol", s.symbol)},
            {"order_status", model::to_string(s.order_status)},
            {"original_qty", s.original_qty},
            {"executed_qty", s.executed_qty},
@@ -288,6 +324,9 @@ private:
   const ProgressSink &progress_;
   trace::Journal journal_;
   Observed seen_;
+  /// Mutable: the summary is built in a const member and still notes what
+  /// it had to escape.
+  mutable TextNotes text_;
   std::size_t inbound_taken_{};
   bool broker_asked_logout_{};
   std::string tag_{run_tag()};
@@ -316,9 +355,9 @@ void Run::take_later_orders(const fixtures::BrokerEngine &engine) {
     LaterOrder kind = LaterOrder::second_order;
     if (later.order && seen_.first && seen_.first->order) {
       kind = classify_later(*seen_.first->order, *later.order);
-      event["order"] = to_json(*later.order);
+      event["order"] = to_json(*later.order, text_, "later_orders.order");
     } else if (!later.order) {
-      event["unreadable"] = to_json(later.order.error());
+      event["unreadable"] = to_json(later.order.error(), text_, "later_orders");
     }
     event["classification"] =
         kind == LaterOrder::repeated_delivery ? "repeated_delivery" : "second_order";
@@ -344,18 +383,24 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
              {"poss_dup", first.poss_dup},
              {"poss_resend", first.poss_resend}};
   if (first.order) {
-    event["order"] = to_json(*first.order);
+    event["order"] = to_json(*first.order, text_, "order");
     seen_.violation = check(options_.config.profile, *first.order);
   } else {
-    event["unreadable"] = to_json(first.order.error());
+    event["unreadable"] = to_json(first.order.error(), text_, "order");
     seen_.violation = check_unreadable(first.order.error());
+  }
+  if (seen_.violation) {
+    // The detail can quote a value from the wire.
+    seen_.violation->detail = text_.put("order.violation.detail", seen_.violation->detail, kMaxDetailText);
   }
   seen_.order_id = note("order_received", event);
 
   if (!first.order && !seen_.violation) {
     // The broker could not read an order for reasons of its own.
     seen_.termination = Termination::internal_error;
-    seen_.internal_error = std::format("the order could not be read: {}", first.order.error().detail);
+    seen_.internal_error = text_.put(
+        "internal_error", std::format("the order could not be read: {}", first.order.error().detail),
+        kMaxDetailText);
     say(std::format("Internal error: {}", seen_.internal_error));
     broker_logout(engine, "internal error");
     return;
@@ -381,16 +426,18 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     // The profile took the order and the ledger did not: the simulator
     // disagrees with itself, which is its own error, not the initiator's.
     seen_.accept_error = acked ? "the ledger did not record the order" : acked.error();
-    note("order_not_accepted", {{"detail", seen_.accept_error}});
+    note("order_not_accepted", {{"detail", text_.put("order_not_accepted.detail", seen_.accept_error, kMaxDetailText)}});
     seen_.termination = Termination::internal_error;
-    seen_.internal_error = std::format("the ledger did not accept a compatible order: {}", seen_.accept_error);
+    seen_.internal_error = text_.put(
+        "internal_error", std::format("the ledger did not accept a compatible order: {}", seen_.accept_error),
+        kMaxDetailText);
     broker_logout(engine, "internal error");
     return;
   }
-  seen_.accepted_id = note("order_accepted", {{"order_id", order_id_}, {"broker_ledger", to_json(after_accept)}});
+  seen_.accepted_id = note("order_accepted", {{"order_id", order_id_}, {"broker_ledger", to_json(after_accept, text_)}});
   say("Order accepted");
-  say(std::format("  ClOrdID: {}", first.order->cl_ord_id));
-  say(std::format("  Symbol: {}", first.order->symbol));
+  say(std::format("  ClOrdID: {}", text_.put("order.cl_ord_id", first.order->cl_ord_id)));
+  say(std::format("  Symbol: {}", text_.put("order.symbol", first.order->symbol)));
   say(std::format("  Quantity: {}", first.order->order_qty));
 
   seen_.ack_hand_off = classify_hand_off(acked.has_value(), before_ack, after_ack);
@@ -408,7 +455,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
   const auto after_fill = engine.snapshot();
   seen_.fill_recorded = after_fill.order_status == model::OrdStatus::Filled;
   if (seen_.fill_recorded) {
-    seen_.recorded_id = note("execution_recorded", {{"broker_ledger", to_json(after_fill)}});
+    seen_.recorded_id = note("execution_recorded", {{"broker_ledger", to_json(after_fill, text_)}});
   }
   seen_.fill_hand_off = seen_.fill_recorded
                             ? classify_hand_off(filled.has_value(), before_fill, after_fill_on)
@@ -429,7 +476,8 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     seen_.fill_error = filled ? "the ledger did not record the execution" : filled.error();
     note("execution_not_recorded", {{"detail", seen_.fill_error}});
     seen_.termination = Termination::internal_error;
-    seen_.internal_error = std::format("the execution was not recorded: {}", seen_.fill_error);
+    seen_.internal_error = text_.put(
+        "internal_error", std::format("the execution was not recorded: {}", seen_.fill_error), kMaxDetailText);
   }
 }
 
@@ -726,9 +774,9 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
                  {"poss_dup", seen_.first->poss_dup},
                  {"poss_resend", seen_.first->poss_resend}};
     if (seen_.first->order) {
-      order["fields"] = to_json(*seen_.first->order);
+      order["fields"] = to_json(*seen_.first->order, text_, "order");
     } else {
-      order["unreadable"] = to_json(seen_.first->order.error());
+      order["unreadable"] = to_json(seen_.first->order.error(), text_, "order");
     }
     order["order_id"] = seen_.order_accepted ? json(order_id_) : json(nullptr);
     order["violation"] = seen_.violation
@@ -784,7 +832,8 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
        "session was not logged on throughout, so transmission cannot be established. Neither is "
        "evidence that the initiator received, accepted or applied the report."},
       {"reports", reports},
-      {"broker_ledger", to_json(ledger)},
+      {"broker_ledger", to_json(ledger, text_)},
+      {"text_encoding", text_.to_json()},
       {"events_recorded", journal_.events_recorded()},
       {"checks", checks}};
 }
@@ -803,6 +852,11 @@ std::vector<std::string> Run::warnings(Status status) const {
         "the initiator did not log out within {} s of the Filled report; the broker ended the "
         "session. The time elapsing is not evidence that the reports were processed",
         options_.config.timeouts.logout.count()));
+  }
+  if (text_.any()) {
+    out.emplace_back("some text from the wire was not well-formed UTF-8, contained control "
+                     "characters or was too long; it is shown escaped or cut in the artifacts "
+                     "(summary.json: text_encoding). Identities were compared on the original bytes");
   }
   if (seen_.repeated_deliveries > 0) {
     out.push_back(std::format("the accepted order was delivered again {} time(s); it was not "
@@ -878,13 +932,13 @@ ServeOutcome Run::execute() {
     ledger = engine.snapshot();
     for (const auto &id : {ack_exec_id_, fill_exec_id_}) {
       if (const auto report = engine.issued_report(id)) {
-        reports.push_back(to_json(*report));
+        reports.push_back(to_json(*report, text_));
       }
     }
   }
   seen_.end_id = note("serve_complete", {{"termination", to_string(seen_.termination)},
                                          {"counters", to_json(counters)},
-                                         {"broker_ledger", to_json(ledger)}});
+                                         {"broker_ledger", to_json(ledger, text_)}});
 
   const auto finished = journal_.finish();
   ServeOutcome outcome;
