@@ -719,25 +719,29 @@ TEST_CASE("a failed write reports how far it got", "[proxy][integration][evidenc
   // before the write failed. "Not forwarded" is true of this and of a
   // suppressed frame, and they are opposite claims about what the peer saw.
   //
-  // The frames are larger than any send buffer the kernel keeps for the
-  // relay's socket, so the frame in flight when the client resets cannot
-  // already have been handed off whole. With small frames that is a race:
-  // the write in flight may have completed just before the reset, and on
-  // Windows its completion can be delivered after the close, which makes it
-  // a forwarded frame and leaves nothing to fail.
+  // A write must be in flight, and stuck, when the client resets. Large
+  // frames alone do not ensure that: Linux autotunes the relay's send buffer
+  // to several 512 KiB frames, so a relay that has handed everything read so
+  // far to the kernel has nothing in flight, the read side sees the reset
+  // first, and every frame ends as forwarded or abandoned with no write left
+  // to fail. What ensures it is a batch larger than the kernel can take
+  // (8 MiB against a send buffer that autotunes to at most a few MiB), read
+  // whole by the relay before the reset, to a client that never reads.
+  constexpr std::size_t kFrames = 16;
   ProxyConfig config;
-  config.pause_read_above_bytes = 8 * 1024 * 1024;
-  config.max_pending_bytes = 16 * 1024 * 1024;
+  config.pause_read_above_bytes = 32 * 1024 * 1024;
+  config.max_pending_bytes = 64 * 1024 * 1024;
   config.framer_limits.max_body_length = 2 * 1024 * 1024;
   config.framer_limits.max_buffered_bytes = 4 * 1024 * 1024;
   Fixture fx{config};
   auto [client, broker] = fx.link();
   client->socket().set_option(asio::socket_base::receive_buffer_size(4096));
 
-  // Queue far more than the client's window can hold, then make the client
+  // Queue far more than the client's window and the relay's send buffer can
+  // hold (Linux autotunes the latter up to a few MiB), then make the client
   // vanish with a reset so the in-flight write fails rather than blocking.
   std::string batch;
-  for (std::uint64_t i = 1; i <= 12; ++i) {
+  for (std::uint64_t i = 1; i <= kFrames; ++i) {
     batch += make_frame({"35=0", "34=" + std::to_string(i), "49=BROKER", "56=CLIENT",
                          "58=" + std::string(512 * 1024, 'y')});
   }
@@ -748,9 +752,16 @@ TEST_CASE("a failed write reports how far it got", "[proxy][integration][evidenc
     asio::write(broker->socket(), asio::buffer(batch), ignored);
   });
 
+  // Reset only once the relay has read the whole batch: the client never
+  // reads, so from then on the queue cannot drain and a write is blocked.
+  // Resetting earlier lets the relay hand everything it has read so far to
+  // the kernel first, and then no write is in flight when the reset lands.
   REQUIRE(fx.observer.wait_for([&] {
-    return fx.proxy.stats(Direction::BrokerToClient).pending_bytes > 128 * 1024;
+    return std::ranges::count_if(fx.observer.enqueued, [](const auto &e) {
+             return e.direction == Direction::BrokerToClient;
+           }) == static_cast<std::ptrdiff_t>(kFrames);
   }));
+  REQUIRE(fx.proxy.stats(Direction::BrokerToClient).pending_bytes > 0);
   client->socket().set_option(asio::socket_base::linger(true, 0)); // reset, not FIN
   client->close();
 
