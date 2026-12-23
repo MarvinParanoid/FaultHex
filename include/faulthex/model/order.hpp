@@ -1,8 +1,9 @@
 #pragma once
 
-// Domain vocabulary for the M0 fixture. Deliberately tiny: one synthetic limit
-// buy order, an acknowledgement and one partial fill. This is not a general
-// order model and must not grow into one.
+// Domain vocabulary for the fixture. Deliberately small: one synthetic buy
+// order, its acknowledgement and the executions against it, up to and
+// including the one that fills it. This is not a general order model and must
+// not grow into one.
 //
 // Module boundary (spec section 4.1): `model` is pure C++. It must not include
 // QuickFIX, Asio or anything from `wire`. Everything here is owned by value, so
@@ -47,6 +48,28 @@ private:
   std::int64_t scaled_{};
 };
 
+/// Money, held exactly: the sum of LastQty * LastPx over executions, in units
+/// of 1 / Price::kScale. It is what AvgPx is derived from, and it is never
+/// itself rounded -- an average recomputed from an already rounded average
+/// drifts, and the drift is a wrong number on the wire.
+///
+/// Range: the total must fit in int64, that is at most about 9.2e16 currency
+/// units at two decimal places. Anything that would leave that range is
+/// refused as quantity_out_of_bounds rather than wrapped.
+using Notional = std::int64_t;
+
+/// LastQty * LastPx, or nothing if the product does not fit a Notional.
+[[nodiscard]] std::optional<Notional> notional(std::int64_t qty, Price price) noexcept;
+
+/// The volume-weighted average price of `qty` units costing `cost` in total,
+/// rounded half-up to Price precision. Requires qty > 0 and cost >= 0.
+///
+/// Rounding is applied exactly once, here, to the exact total: half-up on the
+/// last decimal place, which for non-negative values is also half away from
+/// zero. The division is done by quotient and remainder, with no wider
+/// intermediate type, so it means the same thing on every compiler.
+[[nodiscard]] std::optional<Price> average_price(Notional cost, std::int64_t qty) noexcept;
+
 enum class Side : std::uint8_t {
   Buy, ///< FIX 54=1
 };
@@ -57,11 +80,16 @@ enum class ExecType : std::uint8_t {
   Trade, ///< 150=F
 };
 
-/// The subset of OrdStatus(39) the M0 fixture produces.
+/// The subset of OrdStatus(39) the fixture produces.
+///
+/// Filled is terminal for executions: once the whole quantity is executed no
+/// new execution is accepted (order_closed). Trade corrections and trade
+/// cancellations are not modelled.
 enum class OrdStatus : std::uint8_t {
   PendingNew, ///< local only: the client has sent the order, nothing came back
   New,        ///< 39=0
   PartiallyFilled, ///< 39=1
+  Filled,     ///< 39=2
 };
 
 [[nodiscard]] std::string_view to_string(Side side) noexcept;
@@ -109,7 +137,7 @@ enum class LedgerErrorKind : std::uint8_t {
   duplicate_order,        ///< the fixture already holds an order
   unknown_order,          ///< a report arrived for an order never sent
   unsupported_report,     ///< an ExecType the fixture does not model
-  unsupported_fill,       ///< a fill that would close the order; see OrdStatus
+  order_closed,           ///< a new execution against an order already Filled
   conflicting_execution,  ///< same ExecID, different business content
   quantity_out_of_bounds, ///< negative, overflowing, or more than was ordered
   no_execution,           ///< asked about an execution that was never recorded

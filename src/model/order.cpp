@@ -59,6 +59,31 @@ std::expected<Price, std::string> Price::parse(std::string_view text) {
   return Price::from_scaled(*whole * kScale + scaled_fraction);
 }
 
+std::optional<Notional> notional(std::int64_t qty, Price price) noexcept {
+  const std::int64_t px = price.scaled();
+  if (qty < 0 || px < 0) {
+    return std::nullopt;
+  }
+  if (qty != 0 && px > std::numeric_limits<Notional>::max() / qty) {
+    return std::nullopt;
+  }
+  return qty * px;
+}
+
+std::optional<Price> average_price(Notional cost, std::int64_t qty) noexcept {
+  if (qty <= 0 || cost < 0) {
+    return std::nullopt;
+  }
+  const Notional quotient = cost / qty;
+  const Notional remainder = cost % qty;
+  // Half-up: round when the remainder is at least half the divisor. Written as
+  // `remainder >= qty - remainder` so that doubling the remainder cannot
+  // overflow, and the quotient cannot either: it is at most `cost`, and
+  // adding one only happens when qty > 1, which leaves it below `cost`.
+  const bool round_up = remainder != 0 && remainder >= qty - remainder;
+  return Price::from_scaled(quotient + (round_up ? 1 : 0));
+}
+
 std::string Price::to_string() const {
   return std::format("{}.{:02}", scaled_ / kScale, scaled_ % kScale);
 }
@@ -83,6 +108,7 @@ std::string_view to_string(OrdStatus status) noexcept {
   case OrdStatus::PendingNew:      return "PendingNew";
   case OrdStatus::New:             return "New";
   case OrdStatus::PartiallyFilled: return "PartiallyFilled";
+  case OrdStatus::Filled:          return "Filled";
   }
   return "unknown";
 }
@@ -93,7 +119,7 @@ std::string_view to_string(LedgerErrorKind kind) noexcept {
   case LedgerErrorKind::duplicate_order:        return "duplicate_order";
   case LedgerErrorKind::unknown_order:          return "unknown_order";
   case LedgerErrorKind::unsupported_report:     return "unsupported_report";
-  case LedgerErrorKind::unsupported_fill:       return "unsupported_fill";
+  case LedgerErrorKind::order_closed:           return "order_closed";
   case LedgerErrorKind::conflicting_execution:  return "conflicting_execution";
   case LedgerErrorKind::quantity_out_of_bounds: return "quantity_out_of_bounds";
   case LedgerErrorKind::no_execution:           return "no_execution";

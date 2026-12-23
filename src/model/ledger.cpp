@@ -23,6 +23,23 @@ std::expected<Quantity, LedgerError> checked_add(Quantity a, Quantity b) {
   return a + b;
 }
 
+/// The running cost plus LastQty * LastPx, refusing any step that does not
+/// fit. Kept exact: the average is derived from this total, never the total
+/// from an average.
+std::expected<Notional, LedgerError> add_cost(Notional cost, Quantity qty, Price px) {
+  const auto step = notional(qty, px);
+  if (!step) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("{} @ {} does not fit the cost range", qty, px.to_string()));
+  }
+  const auto total = checked_add(cost, *step);
+  if (!total) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("cost {} + {} overflows", cost, *step));
+  }
+  return *total;
+}
+
 /// Two reports describe the same execution only if every business field
 /// agrees. Session-level differences -- PossDupFlag above all -- are expected
 /// on a retransmission and are excluded deliberately: a replayed report must
@@ -138,6 +155,14 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
   if (issued_.contains(exec_id)) {
     return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
   }
+  // After the identity check, so that the identity rule reads the same on a
+  // closed order as on an open one. Filled is terminal: there is nothing left
+  // to execute, and corrections are not modelled.
+  if (state_.order_status == OrdStatus::Filled) {
+    return fail(
+        LedgerErrorKind::order_closed,
+        std::format("{} is filled; execution {} has nothing to execute", state_.order_id, exec_id));
+  }
 
   const auto executed = checked_add(state_.executed_qty, last_qty);
   if (!executed) {
@@ -148,32 +173,30 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
         LedgerErrorKind::quantity_out_of_bounds,
         std::format("executing {} would exceed the ordered {}", *executed, state_.original_qty));
   }
-  if (*executed == state_.original_qty) {
-    // The order would be closed, and `OrdStatus` has no Filled. Reporting it
-    // as PartiallyFilled with LeavesQty 0 is a report that contradicts
-    // itself, and an oracle comparing statuses would then be comparing two
-    // identical lies. The fixture models one partial fill (C26); a fill it
-    // cannot describe is refused before anything moves.
-    return fail(
-        LedgerErrorKind::unsupported_fill,
-        std::format(
-            "executing {} would close the ordered {}; this fixture models partial fills only",
-            *executed, state_.original_qty));
+  const auto cost = add_cost(state_.executed_cost, last_qty, last_px);
+  if (!cost) {
+    return std::unexpected(cost.error());
+  }
+  const auto avg_px = average_price(*cost, *executed);
+  if (!avg_px) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("no average price for {} over {}", *cost, *executed));
   }
 
   const Quantity leaves = state_.original_qty - *executed;
+  const OrdStatus status = leaves == 0 ? OrdStatus::Filled : OrdStatus::PartiallyFilled;
   const ExecutionReport trade{
       .order_id = state_.order_id,
       .cl_ord_id = state_.cl_ord_id,
       .exec_id = exec_id,
       .exec_type = ExecType::Trade,
-      .ord_status = OrdStatus::PartiallyFilled,
+      .ord_status = status,
       .order_qty = state_.original_qty,
       .last_qty = last_qty,
       .last_px = last_px,
       .cum_qty = *executed,
       .leaves_qty = leaves,
-      .avg_px = last_px,
+      .avg_px = *avg_px,
       .symbol = state_.symbol,
       .side = Side::Buy,
       .poss_dup = false,
@@ -191,8 +214,9 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
   state_.leaves_qty = leaves;
   state_.applied_execution_count += 1;
   state_.unique_exec_ids.push_back(std::move(exec_id));
-  state_.order_status = OrdStatus::PartiallyFilled;
+  state_.order_status = status;
   state_.last_reported_cum_qty = *executed;
+  state_.executed_cost = *cost;
   return trade;
 }
 
@@ -320,6 +344,24 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
         LedgerErrorKind::quantity_out_of_bounds,
         std::format("trade {} LastQty {} is not positive", report.exec_id, *report.last_qty));
   }
+  if (!report.last_px) {
+    // An execution's price is part of what it says; without it the cost of
+    // the position cannot be accumulated (FIX requires LastPx on 150=F).
+    return fail(
+        LedgerErrorKind::unsupported_report,
+        std::format("trade {} carries no LastPx", report.exec_id));
+  }
+
+  // 5b. Filled is terminal. This sits after the identity stages on purpose:
+  // a repeat of the closing fill is a duplicate and a changed story under a
+  // spent ExecID is a conflict, whatever state the order is in. Only an
+  // execution this ledger has never accepted is new, and a new execution
+  // against a filled order has nothing left to execute.
+  if (state_.order_status == OrdStatus::Filled) {
+    return fail(
+        LedgerErrorKind::order_closed,
+        std::format("trade {} arrived for an order already filled", report.exec_id));
+  }
 
   // 6. The arithmetic, on candidates. Nothing below is written to the
   // snapshot until every one of these has passed.
@@ -337,18 +379,13 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
             "applying {} would take the executed total to {}, over the ordered {}",
             *report.last_qty, *executed, state_.original_qty));
   }
-  if (*executed == state_.original_qty) {
-    // The mirror of the broker's refusal: `OrdStatus` has no Filled, so an
-    // order closed by this report has no state to be put in (C26).
-    return fail(
-        LedgerErrorKind::unsupported_fill,
-        std::format(
-            "applying {} would close the ordered {}; this client models partial fills only",
-            *report.last_qty, state_.original_qty));
-  }
   const auto leaves = checked_add(state_.original_qty, -*executed);
   if (!leaves) {
     return std::unexpected(leaves.error());
+  }
+  const auto cost = add_cost(state_.executed_cost, *report.last_qty, *report.last_px);
+  if (!cost) {
+    return std::unexpected(cost.error());
   }
 
   // 7. Commit. The two allocating steps come first and change nothing the
@@ -371,7 +408,11 @@ std::expected<ApplyOutcome, LedgerError> ClientLedger::apply(const ExecutionRepo
   state_.executed_qty = *executed;
   state_.leaves_qty = *leaves;
   state_.applied_execution_count += 1;
-  state_.order_status = report.ord_status;
+  state_.executed_cost = *cost;
+  // The status is the client's own, derived from its own total exactly as
+  // the total is derived from LastQty. The counterparty's OrdStatus is a
+  // claim about the order, not an input to it, and is never adopted here.
+  state_.order_status = *leaves == 0 ? OrdStatus::Filled : OrdStatus::PartiallyFilled;
   return ApplyOutcome::trade_applied;
 }
 

@@ -616,7 +616,7 @@ TEST_CASE("a refused execution is not remembered as one that happened",
       synthetic_trade("TRADE-OVERFLOW", std::numeric_limits<Quantity>::max(), 40),
       synthetic_trade("TRADE-ZERO", 0, 40),         // not a positive quantity
       synthetic_trade("TRADE-NEGATIVE", -5, 35),
-      synthetic_trade("TRADE-EXACT", 60, 100));     // would close the order
+      synthetic_trade("TRADE-OVER-BY-ONE", 61, 101)); // one past what remains
   CAPTURE(refused.exec_id);
 
   const auto first = fx.client.apply(refused);
@@ -689,11 +689,12 @@ TEST_CASE("a refusal does not block the executions that follow it", "[model][cli
 
 
 // ---------------------------------------------------------------------------
-// M0.8 -- FH-R04: the model has no status for a closed order
+// P1.1 -- FH-R04 revisited: a closing fill is Filled, and Filled is terminal
+// (C26 revised). M0.8 refused these fills because OrdStatus had no Filled.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("a fill that would close the order is refused, not mislabelled",
-          "[model][broker][fh-r04]") {
+TEST_CASE("a fill that closes the order is Filled, not refused and not mislabelled",
+          "[model][broker][fh-r04][p1.1]") {
   Paired fx;
 
   SECTION("less than remains is an ordinary partial fill") {
@@ -705,60 +706,83 @@ TEST_CASE("a fill that would close the order is refused, not mislabelled",
     CHECK(trade->leaves_qty > 0); // which is what makes PartiallyFilled true
   }
 
-  SECTION("exactly what remains has no status to report") {
-    const auto before = fx.broker.snapshot();
+  SECTION("exactly what remains fills the order") {
+    // T1: was unsupported_fill in M0.8.
     const auto trade = fx.broker.record_trade("TRADE-001", 100, Price::from_scaled(1000));
-    REQUIRE_FALSE(trade.has_value());
-    CHECK(trade.error().kind == LedgerErrorKind::unsupported_fill);
-    CHECK(fx.broker.snapshot() == before);
+    REQUIRE(trade.has_value());
+    CHECK(trade->exec_type == ExecType::Trade);
+    CHECK(trade->ord_status == OrdStatus::Filled);
+    CHECK(trade->last_qty == 100);
+    CHECK(trade->cum_qty == 100);
+    CHECK(trade->leaves_qty == 0);
+    const auto state = fx.broker.snapshot();
+    CHECK(state.order_status == OrdStatus::Filled);
+    CHECK(state.executed_qty == 100);
+    CHECK(state.leaves_qty == 0);
+    CHECK(state.applied_execution_count == 1);
   }
 
-  SECTION("more than remains is still out of bounds, not an unsupported fill") {
+  SECTION("more than remains is still out of bounds") {
+    const auto before = fx.broker.snapshot();
     const auto trade = fx.broker.record_trade("TRADE-001", 101, Price::from_scaled(1000));
     REQUIRE_FALSE(trade.has_value());
     CHECK(trade.error().kind == LedgerErrorKind::quantity_out_of_bounds);
+    CHECK(fx.broker.snapshot() == before);
   }
 
   SECTION("the boundary moves with what is already executed") {
+    // T2: the remaining 40 after 60 was unsupported_fill in M0.8.
     REQUIRE(fx.broker.record_trade("TRADE-001", 60, Price::from_scaled(1000)).has_value());
-    CHECK(fx.broker.record_trade("TRADE-002", 40, Price::from_scaled(1000)).error().kind
-          == LedgerErrorKind::unsupported_fill);
-    const auto trade = fx.broker.record_trade("TRADE-003", 39, Price::from_scaled(1000));
-    REQUIRE(trade.has_value());
-    CHECK(trade->cum_qty == 99);
-    CHECK(trade->leaves_qty == 1);
+    CHECK(fx.broker.record_trade("TRADE-002", 41, Price::from_scaled(1000)).error().kind
+          == LedgerErrorKind::quantity_out_of_bounds);
+    const auto closing = fx.broker.record_trade("TRADE-003", 40, Price::from_scaled(1000));
+    REQUIRE(closing.has_value());
+    CHECK(closing->ord_status == OrdStatus::Filled);
+    CHECK(closing->cum_qty == 100);
+    CHECK(closing->leaves_qty == 0);
+
+    // Filled is terminal: even one more unit is a new execution against a
+    // closed order, which is a different thing from an over-fill.
+    const auto before = fx.broker.snapshot();
+    const auto after_close = fx.broker.record_trade("TRADE-004", 1, Price::from_scaled(1000));
+    REQUIRE_FALSE(after_close.has_value());
+    CHECK(after_close.error().kind == LedgerErrorKind::order_closed);
+    CHECK(fx.broker.snapshot() == before);
   }
 
-  SECTION("consecutive partial fills stay consistent") {
+  SECTION("consecutive partial fills stay consistent, up to and including the last") {
     Quantity running = 0;
-    for (const Quantity qty : {10, 20, 30, 25}) {
+    for (const Quantity qty : {10, 20, 30, 25, 15}) {
       const auto trade = fx.broker.record_trade(
           std::format("TRADE-{}", qty), qty, Price::from_scaled(1000));
       REQUIRE(trade.has_value());
       running += qty;
       CHECK(trade->cum_qty == running);
       CHECK(trade->leaves_qty == 100 - running);
-      CHECK(trade->ord_status == OrdStatus::PartiallyFilled);
+      CHECK(trade->ord_status
+            == (running == 100 ? OrdStatus::Filled : OrdStatus::PartiallyFilled));
       const auto state = fx.broker.snapshot();
       CHECK(state.executed_qty == running);
       CHECK(state.leaves_qty == 100 - running);
       CHECK(state.executed_qty + state.leaves_qty == state.original_qty);
     }
+    CHECK(fx.broker.snapshot().order_status == OrdStatus::Filled);
   }
 }
 
-TEST_CASE("the client refuses a closing fill on the same terms", "[model][client][fh-r04]") {
+TEST_CASE("the client applies a closing fill on the same terms", "[model][client][fh-r04][p1.1]") {
+  // T3: was refused as unsupported_fill in M0.8.
   Paired fx;
-  const auto before = fx.client.snapshot();
   const auto closing = synthetic_trade("TRADE-CLOSE", 100, 100);
-  const auto outcome = fx.client.apply(closing);
-  REQUIRE_FALSE(outcome.has_value());
-  CHECK(outcome.error().kind == LedgerErrorKind::unsupported_fill);
+  REQUIRE(fx.client.apply(closing) == ApplyOutcome::trade_applied);
 
-  auto after = fx.client.snapshot();
-  CHECK(after.received_trade_report_count == before.received_trade_report_count + 1);
-  after.received_trade_report_count = before.received_trade_report_count;
-  CHECK(after == before);
+  const auto after = fx.client.snapshot();
+  CHECK(after.order_status == OrdStatus::Filled);
+  CHECK(after.executed_qty == 100);
+  CHECK(after.leaves_qty == 0);
+  CHECK(after.applied_execution_count == 1);
+  CHECK(after.last_reported_cum_qty == 100);
+  CHECK(after.unique_exec_ids == std::vector<std::string>{"TRADE-CLOSE"});
 }
 
 TEST_CASE("an acknowledgement that arrives late does not un-fill the order",

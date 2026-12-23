@@ -20,9 +20,12 @@
 //     of the order -- a late acknowledgement, above all -- does not roll it
 //     back.
 //
-// The fixture models *partial* fills. A fill that would close the order is
-// refused by both ledgers, because OrdStatus here has no Filled to put it in.
-// See deviation C26.
+// Both ledgers model the order up to and including the execution that fills
+// it. Filled is terminal: a new execution against a filled order is refused
+// as order_closed, while repeats of reports already accepted are still
+// recognised as repeats first -- an identity question is answered before a
+// state question, so a replay of the closing fill is a duplicate, not an
+// error. See deviation C26 (revised in P1.1).
 
 #include "faulthex/model/order.hpp"
 
@@ -50,6 +53,9 @@ struct BrokerSnapshot {
   std::vector<std::string> unique_exec_ids;
   OrdStatus order_status{OrdStatus::PendingNew};
   Quantity last_reported_cum_qty{};
+  /// Exact sum of LastQty * LastPx over recorded executions; AvgPx is
+  /// derived from it, never accumulated from a rounded average.
+  Notional executed_cost{};
 
   /// Compared whole, so that "the refusal changed nothing" is one
   /// assertion rather than a list that a new field can quietly fall out of.
@@ -87,6 +93,10 @@ struct ClientSnapshot {
   /// invented one, and `client.reported_cum_qty_agrees` compares this against
   /// the client's own LastQty sum.
   Quantity last_reported_cum_qty{};
+  /// The client's own exact sum of LastQty * LastPx over the executions it
+  /// applied, accumulated the same way as executed_qty: from the execution
+  /// fields, never from the counterparty's AvgPx.
+  Notional executed_cost{};
 
   /// Compared whole, so that "the refusal changed nothing" is one
   /// assertion rather than a list that a new field can quietly fall out of.
@@ -105,7 +115,7 @@ struct FixtureOrder {
 
 /// Broker-side truth: the authoritative record of what was executed.
 ///
-/// Exactly one trade is ever recorded. Producing another report for that same
+/// Each execution is recorded once. Producing another report for that same
 /// trade -- which is what a FIX session retransmission does -- does not touch
 /// this state, and that asymmetry is what the recovery experiment rests on.
 class BrokerLedger {

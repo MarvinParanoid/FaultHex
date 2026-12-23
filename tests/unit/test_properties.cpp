@@ -2,13 +2,13 @@
 //
 // The example tests next door each pin one situation someone thought of.
 // These run a few thousand short sequences of operations -- valid fills,
-// repeats, session replays, conflicts, over-fills, closing fills, malformed
-// reports -- and assert the things that must hold after every single step,
+// repeats, session replays, conflicts, over-fills, closing fills, fills after
+// the order is closed, malformed reports -- and assert the things that must hold after every single step,
 // whatever the step was.
 //
 // The expected outcome of each operation comes from `Shadow`, a few dozen
 // lines below that restate the contract independently of the ledger: a set of
-// accepted execution identities and a running sum. If `ClientLedger` and
+// accepted execution identities, a running sum and a running cost. If `ClientLedger` and
 // `Shadow` disagree, one of them is wrong, and which one is a question the
 // test makes someone answer rather than deciding by consulting the ledger
 // about itself.
@@ -69,9 +69,10 @@ private:
 /// What the contract says should happen, written out separately.
 ///
 /// Deliberately not a second ClientLedger: no std::expected, no error kinds,
-/// no shared helpers. It knows four things -- which identities were accepted,
-/// what each of them said, how much has been executed, and that a report
-/// which would close the order is refused.
+/// no shared helpers. It knows five things -- which identities were accepted,
+/// what each of them said, how much has been executed and at what cost, that
+/// nothing may be executed past the ordered quantity, and that once all of it
+/// is executed no new execution is taken (C26 as revised in P1.1).
 class Shadow {
 public:
   enum class Verdict : std::uint8_t { accepted, duplicate, refused };
@@ -96,13 +97,16 @@ public:
     if (!report.last_qty || *report.last_qty <= 0) {
       return {Verdict::refused, executed_};
     }
+    if (executed_ == kOrderQty) { // filled: nothing left to execute
+      return {Verdict::refused, executed_};
+    }
     // The only arithmetic here, and it is the whole claim of P8: the total
     // comes from LastQty. CumQty is never read.
     if (*report.last_qty > std::numeric_limits<Quantity>::max() - executed_) {
       return {Verdict::refused, executed_};
     }
     const Quantity total = executed_ + *report.last_qty;
-    if (total >= kOrderQty) { // over-fills and closing fills alike
+    if (total > kOrderQty) { // an over-fill; exactly the ordered quantity fills it
       return {Verdict::refused, executed_};
     }
     return {Verdict::accepted, total};
@@ -123,7 +127,9 @@ public:
       if (report.exec_type == ExecType::Trade) {
         executed_ = decision.executed;
         applied_ += 1;
-        status_ = report.ord_status;
+        // Prices here are small (see `trade`), so the product is plain.
+        cost_ += *report.last_qty * report.last_px->scaled();
+        status_ = executed_ == kOrderQty ? OrdStatus::Filled : OrdStatus::PartiallyFilled;
       } else if (executed_ == 0) {
         // An acknowledgement cannot describe a position that moved after it
         // was written.
@@ -133,6 +139,7 @@ public:
   }
 
   [[nodiscard]] Quantity executed() const noexcept { return executed_; }
+  [[nodiscard]] Notional cost() const noexcept { return cost_; }
   [[nodiscard]] OrdStatus status() const noexcept { return status_; }
   [[nodiscard]] std::size_t applied() const noexcept { return applied_; }
   [[nodiscard]] const std::vector<std::string> &identities() const noexcept { return identities_; }
@@ -147,6 +154,7 @@ private:
   }
 
   Quantity executed_{};
+  Notional cost_{};
   OrdStatus status_{OrdStatus::PendingNew};
   std::size_t applied_{};
   std::set<std::string> accepted_;
@@ -154,7 +162,8 @@ private:
   std::vector<std::string> identities_;
 };
 
-ExecutionReport trade(const std::string &exec_id, Quantity last_qty, Quantity claimed_cum) {
+ExecutionReport trade(const std::string &exec_id, Quantity last_qty, Quantity claimed_cum,
+                      std::int64_t scaled_px = 1000) {
   return ExecutionReport{
       .order_id = "BROKER-001",
       .cl_ord_id = "CLIENT-ORDER-001",
@@ -163,7 +172,7 @@ ExecutionReport trade(const std::string &exec_id, Quantity last_qty, Quantity cl
       .ord_status = OrdStatus::PartiallyFilled,
       .order_qty = kOrderQty,
       .last_qty = last_qty,
-      .last_px = Price::from_scaled(1000),
+      .last_px = Price::from_scaled(scaled_px),
       .cum_qty = claimed_cum,
       .leaves_qty = kOrderQty - claimed_cum,
       .avg_px = Price::from_scaled(1000),
@@ -206,9 +215,10 @@ TEST_CASE("the client ledger holds its properties over arbitrary sequences",
     switch (rng.below(7)) {
     case 0: // the acknowledgement again
       break;
-    case 1: { // a fresh execution, small enough to usually fit
+    case 1: { // a fresh execution, small enough to usually fit, at a varying price
       const auto qty = static_cast<Quantity>(1 + rng.below(30));
-      report = trade(std::format("T{}", step), qty, shadow.executed() + qty);
+      const auto price = static_cast<std::int64_t>(990 + rng.below(21));
+      report = trade(std::format("T{}", step), qty, shadow.executed() + qty, price);
       what = std::format("fresh trade {} of {}", report.exec_id, qty);
       break;
     }
@@ -232,12 +242,22 @@ TEST_CASE("the client ledger holds its properties over arbitrary sequences",
       what = std::format("conflicting {}", report.exec_id);
       break;
     }
-    case 5: { // something the ledger must refuse
-      switch (rng.below(4)) {
+    case 5: { // a fill that closes the order, or something the ledger must refuse
+      switch (rng.below(5)) {
       case 0:
+        // The whole order at once: accepted from an untouched order, an
+        // over-fill from a partly filled one, order_closed from a filled one.
         report = trade(std::format("X{}", step), kOrderQty, kOrderQty);
-        what = "closing fill";
+        what = "whole-order fill";
         break;
+      case 4: {
+        // Exactly what remains -- or, once filled, one more unit.
+        const Quantity rest = kOrderQty - shadow.executed();
+        const Quantity qty = rest > 0 ? rest : 1;
+        report = trade(std::format("C{}", step), qty, kOrderQty, 1005);
+        what = std::format("closing fill {} of {}", report.exec_id, qty);
+        break;
+      }
       case 1:
         report = trade(std::format("X{}", step), kOrderQty + 50, kOrderQty + 50);
         what = "over-fill";
@@ -297,13 +317,17 @@ TEST_CASE("the client ledger holds its properties over arbitrary sequences",
     CHECK(state.applied_execution_count == shadow.applied());
     CHECK(state.unique_exec_ids == shadow.identities());
 
+    // The cost of the position is the client's own exact sum over the
+    // executions it applied.
+    CHECK(state.executed_cost == shadow.cost());
+
     // P3 -- conservation.
     CHECK(state.executed_qty + state.leaves_qty == state.original_qty);
-    // P4 -- bounds. Strictly below the ordered quantity: a report that would
-    // close the order is refused, so the total can never reach it.
+    // P4 -- bounds. The total may reach the ordered quantity -- that is a
+    // fill -- and never pass it.
     CHECK(state.executed_qty >= 0);
-    CHECK(state.executed_qty < state.original_qty);
-    CHECK(state.leaves_qty > 0);
+    CHECK(state.executed_qty <= state.original_qty);
+    CHECK(state.leaves_qty >= 0);
     // P5 -- identities are distinct, and every applied execution has one.
     const std::set<std::string> distinct(
         state.unique_exec_ids.begin(), state.unique_exec_ids.end());
@@ -311,11 +335,31 @@ TEST_CASE("the client ledger holds its properties over arbitrary sequences",
     CHECK(state.applied_execution_count >= state.unique_exec_ids.size());
     // P7 -- the status follows the quantities, and never runs backwards.
     CHECK(state.order_status == shadow.status());
-    if (state.executed_qty > 0) {
+    if (state.executed_qty > 0 && state.executed_qty < state.original_qty) {
       CHECK(state.order_status == OrdStatus::PartiallyFilled);
     }
+    if (state.executed_qty == state.original_qty) {
+      CHECK(state.order_status == OrdStatus::Filled);
+    }
+    // Filled implies no leaves, and -- for this order of positive quantity --
+    // no leaves implies Filled.
+    CHECK((state.order_status == OrdStatus::Filled) == (state.leaves_qty == 0));
     if (previous.order_status == OrdStatus::PartiallyFilled) {
-      CHECK(state.order_status == OrdStatus::PartiallyFilled);
+      CHECK((state.order_status == OrdStatus::PartiallyFilled
+             || state.order_status == OrdStatus::Filled));
+    }
+    // Filled cannot regress, and is terminal for new executions.
+    if (previous.order_status == OrdStatus::Filled) {
+      CHECK(state.order_status == OrdStatus::Filled);
+      CHECK(state.executed_qty == previous.executed_qty);
+      CHECK(state.unique_exec_ids == previous.unique_exec_ids);
+    }
+    // A duplicate never increases the executed quantity, and a refusal never
+    // changes the set of accepted executions.
+    if (expected.verdict != Shadow::Verdict::accepted) {
+      CHECK(state.executed_qty == previous.executed_qty);
+      CHECK(state.unique_exec_ids == previous.unique_exec_ids);
+      CHECK(state.executed_cost == previous.executed_cost);
     }
     // P1 and P2 -- a duplicate and a refusal both change nothing but the
     // count of what was delivered.
@@ -359,8 +403,13 @@ TEST_CASE("every report the broker reissues is the one it issued", "[model][prop
       std::advance(it, static_cast<std::ptrdiff_t>(rng.below(issued.size())));
       exec_id = it->first;
     }
-    const auto qty = static_cast<Quantity>(1 + rng.below(12));
+    auto qty = static_cast<Quantity>(1 + rng.below(12));
     const auto before = broker.snapshot();
+    if (rng.below(6) == 0) {
+      // Exactly what remains, which fills the order -- or, once it is filled,
+      // one unit more, which must be refused.
+      qty = before.leaves_qty > 0 ? before.leaves_qty : 1;
+    }
     const auto recorded = broker.record_trade(exec_id, qty, Price::from_scaled(1000));
     log += std::format("\n  {:2}: record {} of {} -> {}", step, exec_id, qty,
                        recorded ? "accepted" : std::string{to_string(recorded.error().kind)});
@@ -368,9 +417,13 @@ TEST_CASE("every report the broker reissues is the one it issued", "[model][prop
 
     if (recorded) {
       CHECK_FALSE(issued.contains(exec_id)); // a spent identity is never reused
+      CHECK(before.order_status != OrdStatus::Filled); // Filled is terminal
       issued.emplace(exec_id, *recorded);
     } else {
       CHECK(broker.snapshot() == before); // a refusal moved nothing
+      if (before.order_status == OrdStatus::Filled && !issued.contains(exec_id)) {
+        CHECK(recorded.error().kind == LedgerErrorKind::order_closed);
+      }
     }
 
     // P6 -- every identity ever issued still repeats, byte for byte, and
@@ -385,8 +438,10 @@ TEST_CASE("every report the broker reissues is the one it issued", "[model][prop
 
     // And the broker's own accounting stays whole.
     CHECK(snapshot.executed_qty + snapshot.leaves_qty == snapshot.original_qty);
-    CHECK(snapshot.executed_qty < snapshot.original_qty);
+    CHECK(snapshot.executed_qty <= snapshot.original_qty);
+    CHECK((snapshot.order_status == OrdStatus::Filled) == (snapshot.leaves_qty == 0));
     CHECK(snapshot.applied_execution_count == snapshot.unique_exec_ids.size());
+    CHECK(snapshot.executed_cost == snapshot.executed_qty * 1000);
   }
 }
 
