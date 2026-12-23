@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -907,12 +908,21 @@ TEST_CASE("serve: an output directory that cannot be owned is refused before lis
   SECTION("not empty: a previous run is never overwritten") {
     const auto out = dir.root() / "previous";
     std::filesystem::create_directories(out);
-    std::ofstream(out / "summary.json") << "{}\n";
+    // Binary, so that the file holds exactly these three bytes on every
+    // platform (a text stream on Windows would write "\r\n").
+    std::ofstream(out / "summary.json", std::ios::binary) << "{}\n";
+    const auto written = std::filesystem::last_write_time(out / "summary.json");
     const auto outcome = refused(out);
     CHECK(outcome.refused_output);
     CHECK(outcome.simulator == Status::error);
     CHECK(outcome.summary.find("not empty") != std::string::npos);
     CHECK(std::filesystem::file_size(out / "summary.json") == 3);
+    std::ifstream kept(out / "summary.json", std::ios::binary);
+    CHECK(std::string(std::istreambuf_iterator<char>(kept), {}) == "{}\n");
+    CHECK(std::filesystem::last_write_time(out / "summary.json") == written);
+    CHECK(std::distance(std::filesystem::directory_iterator(out),
+                        std::filesystem::directory_iterator{})
+          == 1);
   }
   SECTION("a regular file") {
     const auto out = dir.root() / "a-file";
