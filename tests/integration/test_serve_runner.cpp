@@ -9,6 +9,7 @@
 // artifacts say, because the terminal and the artifacts disagreeing would be
 // a defect of its own.
 
+#include "independent_client.hpp"
 #include "synthetic_initiator.hpp"
 
 #include "faulthex/fixtures/engine.hpp"
@@ -423,6 +424,14 @@ TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
   CHECK(summary.at("session").at("counters").at("logouts_sent") == 1); // the reply
   CHECK(summary.at("termination").at("initiator_logout") == true);
   CHECK(summary.at("warnings").empty());
+  // serve observes no client and no wire: it claims neither.
+  CHECK_FALSE(summary.contains("client_ledger"));
+  for (const auto &check : outcome.checks) {
+    INFO(check.id);
+    CHECK_FALSE(check.id.starts_with("wire."));
+    CHECK_FALSE(check.id.starts_with("client."));
+    CHECK_FALSE(check.id.starts_with("ledgers."));
+  }
 
   // Everything needed to reconstruct the execution is in summary.json, and
   // agrees with what the initiator read off the wire.
@@ -462,6 +471,111 @@ TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
   CHECK(run.printed("Acknowledgement issued"));
   CHECK(run.printed("Execution issued"));
   CHECK(run.printed("Waiting for Logout"));
+}
+
+TEST_CASE("serve E2E: an independent client applies both reports and agrees with the broker",
+          "[serve][runner][e2e][p1.1]") {
+  // P1.1 section 33. The client half reads the reports with its own parsing
+  // (independent_client.hpp) -- never the broker's mapping -- and applies them
+  // to a ClientLedger; the broker's saved ledger must then agree with it. The
+  // second and third variants prove the broker takes the order's parameters
+  // from the wire, not from the first fixture.
+  struct Variant {
+    const char *name;
+    const char *cl_ord_id;
+    const char *symbol;
+    model::Quantity qty;
+    const char *limit; ///< nullptr: Market
+  };
+  const auto v = GENERATE(Variant{"section 32 market", "SYN-ORD-0001", "SYNX", 100, nullptr},
+                          Variant{"other identifiers", "SYN-ORD-0777", "SYNQ", 250, nullptr},
+                          Variant{"limit at the fill price, max_qty", "SYN-ORD-0003", "SYNZ", 1000,
+                                  "100.00"});
+  INFO(v.name);
+
+  ServeRun run({});
+  auto initiator = run.initiator();
+  auto order = test::synthetic_order(v.cl_ord_id, v.symbol, std::to_string(v.qty));
+  if (v.limit != nullptr) {
+    order.setField(FIX::FIELD::OrdType, "2");
+    order.setField(FIX::FIELD::Price, v.limit);
+  }
+  test::add_parties(order);
+  order.setField(test::kSyntheticUserTag, "SYN-USER-VALUE");
+  REQUIRE(initiator->send(order));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+
+  test::IndependentClient client(model::NewOrder{
+      .cl_ord_id = v.cl_ord_id, .symbol = v.symbol, .side = model::Side::Buy, .order_qty = v.qty});
+  const auto received = initiator->received();
+  REQUIRE(received.size() == 2);
+  for (const auto &message : received) {
+    const auto applied = client.apply(message);
+    INFO((applied ? std::string{"applied"} : applied.error()));
+    CHECK(applied.has_value());
+  }
+  // Nothing of the order's own attributes is echoed back.
+  for (const auto &report : received) {
+    for (const int tag : {FIX::FIELD::Account, FIX::FIELD::NoPartyIDs, test::kSyntheticUserTag}) {
+      CAPTURE(tag);
+      CHECK(test::tag_text(report, tag) == "<absent>");
+    }
+  }
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::initiator_logout);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  check_artifacts_agree(outcome, run.out());
+
+  const auto mine = client.snapshot();
+  CHECK(mine.order_status == model::OrdStatus::Filled);
+  CHECK(mine.executed_qty == v.qty);
+  CHECK(mine.leaves_qty == 0);
+  CHECK(mine.applied_execution_count == 1);
+
+  const auto broker = read_json(run.out() / "summary.json").at("broker_ledger");
+  CHECK(broker.at("cl_ord_id") == mine.cl_ord_id);
+  CHECK(broker.at("order_id") == mine.order_id);
+  CHECK(broker.at("symbol") == v.symbol);
+  CHECK(broker.at("order_status") == "Filled");
+  CHECK(broker.at("executed_qty") == mine.executed_qty);
+  CHECK(broker.at("leaves_qty") == mine.leaves_qty);
+  CHECK(broker.at("executed_cost") == mine.executed_cost);
+  CHECK(broker.at("applied_execution_count") == mine.applied_execution_count);
+  CHECK(broker.at("unique_exec_ids") == json(mine.unique_exec_ids));
+  CHECK(broker.at("unique_exec_ids") == json::array({test::tag_text(received[1], FIX::FIELD::ExecID)}));
+  CHECK(broker.at("avg_px") == "100.00");
+}
+
+TEST_CASE("serve: consecutive runs on one port, also after a failed start",
+          "[serve][runner][p1.1]") {
+  // A run releases its listener whatever way it ended, and a failed start
+  // leaves nothing behind that blocks the next run.
+  asio::io_context io;
+  std::uint16_t port = 0;
+  {
+    asio::ip::tcp::acceptor holder(io, asio::ip::tcp::endpoint{asio::ip::make_address("127.0.0.1"), 0});
+    port = holder.local_endpoint().port();
+    ServeRun blocked({}, port);
+    CHECK(blocked.finish().termination == Termination::internal_error);
+  } // the other listener goes away
+
+  for (int round = 0; round < 2; ++round) {
+    CAPTURE(round);
+    ServeRun run({}, port);
+    REQUIRE(run.wait_printed("Waiting for FIX Logon"));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(test::synthetic_order(std::format("SYN-ORD-R{}", round))));
+    REQUIRE(initiator->wait_app(2, kTimeout));
+    REQUIRE(initiator->logout(kTimeout));
+    initiator->stop();
+    const auto &outcome = run.finish();
+    INFO(outcome.summary);
+    CHECK(outcome.simulator == Status::pass);
+  }
 }
 
 TEST_CASE("serve: a repeated delivery of the accepted order is not a second order",

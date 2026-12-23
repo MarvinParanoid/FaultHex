@@ -116,6 +116,8 @@ faulthex_add_serve_usage_test(cli.serve.config.invalid_port "session.listen_port
   --config ${FAULTHEX_SERVE_BAD}/invalid-port.json --out ${FAULTHEX_SERVE_UNUSED})
 faulthex_add_serve_usage_test(cli.serve.config.unknown_key "session.password is not a known parameter"
   --config ${FAULTHEX_SERVE_BAD}/unknown-key.json --out ${FAULTHEX_SERVE_UNUSED})
+faulthex_add_serve_usage_test(cli.serve.config.unknown_profile "profile.name"
+  --config ${FAULTHEX_SERVE_BAD}/unknown-profile.json --out ${FAULTHEX_SERVE_UNUSED})
 faulthex_add_serve_usage_test(cli.serve.config.number_for_decimal "profile.fill_price must be a string"
   --config ${FAULTHEX_SERVE_BAD}/number-price.json --out ${FAULTHEX_SERVE_UNUSED})
 # A previous run's directory is never reused, and a path that cannot be a
@@ -124,6 +126,24 @@ faulthex_add_serve_usage_test(cli.serve.out.non_empty "already exists and is not
   --config ${FAULTHEX_SERVE_EXAMPLE} --out ${PROJECT_SOURCE_DIR})
 faulthex_add_serve_usage_test(cli.serve.out.below_a_file "cannot create"
   --config ${FAULTHEX_SERVE_EXAMPLE} --out ${CMAKE_CURRENT_BINARY_DIR}/cli-blocker/serve)
+
+# The real CLI binary as its own process, against a synthetic initiator in a
+# second process that reads serve's terminal output through a pipe, applies
+# the reports to its own ClientLedger and checks the artifacts against it.
+# Paths with spaces on purpose. These close B-12.
+foreach(scenario market limit second)
+  add_test(NAME cli.serve.e2e.${scenario} COMMAND ${CMAKE_COMMAND}
+    -DFAULTHEX=$<TARGET_FILE:faulthex>
+    -DDRIVER=$<TARGET_FILE:faulthex_serve_driver>
+    -DDICTIONARY=${FAULTHEX_FIX44_XML}
+    -DSCENARIO=${scenario}
+    "-DRUN_ROOT=${FAULTHEX_CLI_RUNS}/serve e2e ${scenario}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexServeE2E.cmake"
+  )
+  math(EXPR _faulthex_serve_e2e_timeout "200 * ${FAULTHEX_TIMEOUT_SCALE}")
+  set_tests_properties(cli.serve.e2e.${scenario} PROPERTIES
+    TIMEOUT ${_faulthex_serve_e2e_timeout} RUN_SERIAL TRUE)
+endforeach()
 
 # Output content, separate from the exit code.
 add_test(NAME cli.version_reports_pins COMMAND faulthex --version)

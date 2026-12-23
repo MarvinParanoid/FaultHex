@@ -13,8 +13,6 @@
 //
 // It lives in the test suite only. `faulthex serve` never starts one.
 
-#include <catch2/catch_test_macros.hpp>
-
 #include <quickfix/Application.h>
 #include <quickfix/FileLog.h>
 #include <quickfix/FileStore.h>

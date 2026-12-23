@@ -1,0 +1,340 @@
+// faulthex_serve_driver -- the other end of `faulthex serve`, as a separate
+// process. Test-only: never installed, never started by serve.
+//
+//   faulthex_serve_driver config FILE [--logout-timeout S]
+//       Writes a serve configuration for a free loopback port.
+//
+//   faulthex_serve_driver drive --scenario NAME --run DIR --work DIR --dictionary FILE
+//       Reads the output of `faulthex serve` on stdin (a pipe). When serve
+//       prints "Listening", connects a synthetic initiator, sends the
+//       scenario's order, reads the two ExecutionReports with its own
+//       parsing, applies them to a ClientLedger, logs out, and reads serve's
+//       output to the end. Then it checks the terminal output and the run's
+//       summary.json against what it saw on the wire. Exit 0 only if every
+//       check held; every failed check is printed.
+//
+// It reads stdin to the end whatever happens, so serve never writes into a
+// closed pipe. The CLI's own exit code is checked by the caller.
+
+#include "independent_client.hpp"
+#include "synthetic_initiator.hpp"
+
+#include "faulthex/fixtures/engine.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <print>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace std::chrono_literals;
+using faulthex::test::IndependentClient;
+using faulthex::test::SyntheticInitiator;
+using faulthex::test::tag_text;
+using nlohmann::json;
+
+namespace {
+
+constexpr auto kWait = 30s;
+
+struct Scenario {
+  std::string name;
+  std::string cl_ord_id;
+  std::string symbol;
+  faulthex::model::Quantity qty{};
+  bool limit{};
+  std::string limit_price; ///< only for limit
+  std::string time_in_force;
+};
+
+std::optional<Scenario> scenario(std::string_view name) {
+  if (name == "market") { // the order of P1.1 section 32
+    return Scenario{"market", "SYN-ORD-0001", "SYNX", 100, false, "", "4"};
+  }
+  if (name == "limit") { // a marketable limit: filled at the profile's price
+    return Scenario{"limit", "SYN-ORD-0002", "SYNX", 100, true, "100.50", "0"};
+  }
+  if (name == "second") { // other identifiers and quantity, same broker
+    return Scenario{"second", "SYN-ORD-0777", "SYNQ", 250, false, "", "3"};
+  }
+  return std::nullopt;
+}
+
+class Checks {
+public:
+  void expect(bool ok, std::string_view what) {
+    if (!ok) {
+      failures_.emplace_back(what);
+    }
+  }
+  template <typename A, typename B>
+  void equal(const A &actual, const B &expected, std::string_view what) {
+    if (!(actual == expected)) {
+      failures_.push_back(std::format("{}: got '{}', expected '{}'", what, actual, expected));
+    }
+  }
+  [[nodiscard]] int report() const {
+    for (const auto &f : failures_) {
+      std::println("DRIVER CHECK FAILED: {}", f);
+    }
+    std::println("{}", failures_.empty() ? "DRIVER PASS" : "DRIVER FAIL");
+    return failures_.empty() ? 0 : 1;
+  }
+
+private:
+  std::vector<std::string> failures_;
+};
+
+int write_config(std::span<char *> args) {
+  if (args.empty()) {
+    std::println(stderr, "config: FILE required");
+    return 64;
+  }
+  int logout_timeout = 30;
+  if (args.size() == 3 && std::string_view{args[1]} == "--logout-timeout") {
+    logout_timeout = std::stoi(args[2]);
+  }
+  const auto port = faulthex::fixtures::reserve_ephemeral_port();
+  if (!port) {
+    std::println(stderr, "config: no free port: {}", port.error());
+    return 2;
+  }
+  const json document{
+      {"session",
+       {{"begin_string", "FIX.4.4"},
+        {"sender_comp_id", faulthex::test::kSimBroker},
+        {"target_comp_id", faulthex::test::kSimInitiator},
+        {"listen_port", *port},
+        {"allow_user_defined_fields", true},
+        {"check_latency", true}}},
+      {"profile",
+       {{"name", "new-then-fill"},
+        {"accept", {{"sides", {"buy"}}, {"ord_types", {"market", "limit"}}, {"max_qty", "1000"}}},
+        {"fill_price", "100.00"}}},
+      {"timeouts_seconds", {{"logon", 60}, {"order", 60}, {"logout", logout_timeout}}}};
+  std::ofstream(std::filesystem::path{args[0]}) << document.dump(2) << '\n';
+  return 0;
+}
+
+struct DriveArgs {
+  std::string scenario;
+  std::filesystem::path run;
+  std::filesystem::path work;
+  std::filesystem::path dictionary;
+};
+
+std::optional<DriveArgs> parse_drive(std::span<char *> args) {
+  DriveArgs out;
+  for (std::size_t i = 0; i + 1 < args.size(); i += 2) {
+    const std::string_view flag{args[i]};
+    const std::string value{args[i + 1]};
+    if (flag == "--scenario") {
+      out.scenario = value;
+    } else if (flag == "--run") {
+      out.run = value;
+    } else if (flag == "--work") {
+      out.work = value;
+    } else if (flag == "--dictionary") {
+      out.dictionary = value;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (out.scenario.empty() || out.run.empty() || out.work.empty() || out.dictionary.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+/// The next line from serve, echoed so a failed run shows the transcript.
+std::optional<std::string> next_line(std::vector<std::string> &transcript) {
+  std::string line;
+  if (!std::getline(std::cin, line)) {
+    return std::nullopt;
+  }
+  if (!line.empty() && line.back() == '\r') {
+    line.pop_back(); // a CRLF console
+  }
+  std::println("serve| {}", line);
+  transcript.push_back(line);
+  return line;
+}
+
+bool printed(const std::vector<std::string> &transcript, std::string_view text) {
+  for (const auto &line : transcript) {
+    if (line == text) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int drive(std::span<char *> raw) {
+  const auto args = parse_drive(raw);
+  if (!args) {
+    std::println(stderr, "drive: --scenario --run --work --dictionary required");
+    return 64;
+  }
+  const auto s = scenario(args->scenario);
+  if (!s) {
+    std::println(stderr, "drive: unknown scenario '{}'", args->scenario);
+    return 64;
+  }
+  Checks checks;
+  std::vector<std::string> transcript;
+
+  // 1. Wait until serve says it is listening.
+  std::optional<std::uint16_t> port;
+  while (const auto line = next_line(transcript)) {
+    if (line->starts_with("Listening: 127.0.0.1:")) {
+      port = static_cast<std::uint16_t>(std::stoi(line->substr(std::string_view{"Listening: 127.0.0.1:"}.size())));
+      break;
+    }
+  }
+  checks.expect(port.has_value(), "serve printed 'Listening: 127.0.0.1:<port>'");
+
+  std::vector<FIX::Message> received;
+  std::optional<faulthex::model::ClientSnapshot> client;
+  if (port) {
+    std::filesystem::create_directories(args->work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args->work / "store",
+        .log = args->work / "log",
+        .dictionary = args->dictionary,
+        .port = *port});
+    initiator.start();
+    checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
+
+    auto order = faulthex::test::synthetic_order(s->cl_ord_id, s->symbol, std::to_string(s->qty));
+    order.setField(FIX::FIELD::TimeInForce, s->time_in_force);
+    if (s->limit) {
+      order.setField(FIX::FIELD::OrdType, "2");
+      order.setField(FIX::FIELD::Price, s->limit_price);
+    }
+    faulthex::test::add_parties(order);
+    order.setField(faulthex::test::kSyntheticUserTag, "SYN-USER-VALUE");
+
+    faulthex::model::NewOrder sent{.cl_ord_id = s->cl_ord_id,
+                                   .symbol = s->symbol,
+                                   .side = faulthex::model::Side::Buy,
+                                   .order_qty = s->qty};
+    IndependentClient ledger(sent);
+
+    checks.expect(initiator.send(order), "the order was sent");
+    checks.expect(initiator.wait_app(2, kWait), "two ExecutionReports arrived");
+    received = initiator.received();
+    for (const auto &message : received) {
+      const auto applied = ledger.apply(message);
+      checks.expect(applied.has_value(), applied ? "applied" : applied.error());
+    }
+    client = ledger.snapshot();
+    checks.expect(initiator.logout(kWait), "the initiator logged out");
+    initiator.stop();
+  }
+
+  // 2. Read serve's output to the end: it exits after the Logout.
+  while (next_line(transcript)) {
+  }
+
+  // 3. The wire, read independently.
+  checks.equal(received.size(), std::size_t{2}, "ExecutionReports received");
+  if (received.size() == 2) {
+    const auto &ack = received[0];
+    const auto &fill = received[1];
+    const auto qty = std::to_string(s->qty);
+    checks.equal(tag_text(ack, 150), std::string{"0"}, "New 150");
+    checks.equal(tag_text(ack, 39), std::string{"0"}, "New 39");
+    checks.equal(tag_text(ack, 11), s->cl_ord_id, "New 11");
+    checks.equal(tag_text(ack, 55), s->symbol, "New 55");
+    checks.equal(tag_text(ack, 14), std::string{"0"}, "New 14");
+    checks.equal(tag_text(ack, 151), qty, "New 151");
+    checks.equal(tag_text(fill, 150), std::string{"F"}, "Filled 150");
+    checks.equal(tag_text(fill, 39), std::string{"2"}, "Filled 39");
+    checks.equal(tag_text(fill, 11), s->cl_ord_id, "Filled 11");
+    checks.equal(tag_text(fill, 32), qty, "Filled 32");
+    checks.equal(tag_text(fill, 31), std::string{"100.00"}, "Filled 31");
+    checks.equal(tag_text(fill, 6), std::string{"100.00"}, "Filled 6");
+    checks.equal(tag_text(fill, 14), qty, "Filled 14");
+    checks.equal(tag_text(fill, 151), std::string{"0"}, "Filled 151");
+    checks.equal(tag_text(fill, 37), tag_text(ack, 37), "one OrderID");
+    checks.expect(tag_text(fill, 17) != tag_text(ack, 17), "two different ExecIDs");
+    // Nothing of the order's own attributes is echoed back.
+    for (const auto &report : received) {
+      for (const int tag : {1, 453, faulthex::test::kSyntheticUserTag}) {
+        checks.equal(tag_text(report, tag), std::string{"<absent>"}, std::format("tag {} not echoed", tag));
+      }
+    }
+  }
+
+  // 4. The terminal.
+  checks.expect(printed(transcript, "Mode: serve"), "printed 'Mode: serve'");
+  checks.expect(printed(transcript, "Termination: initiator_logout"), "printed 'Termination: initiator_logout'");
+  checks.expect(printed(transcript, "Simulator result: PASS"), "printed 'Simulator result: PASS'");
+  checks.expect(printed(transcript, "External business verdict: NOT EVALUATED"),
+                "printed 'External business verdict: NOT EVALUATED'");
+
+  // 5. The artifacts, against the client's own ledger.
+  json summary;
+  try {
+    std::ifstream in(args->run / "summary.json");
+    summary = json::parse(in);
+  } catch (const std::exception &e) {
+    checks.expect(false, std::format("summary.json readable: {}", e.what()));
+  }
+  if (summary.is_object() && client && received.size() == 2) {
+    const auto &broker = summary.at("broker_ledger");
+    checks.equal(summary.at("status").get<std::string>(), std::string{"pass"}, "summary status");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+    checks.equal(summary.at("termination").at("reason").get<std::string>(), std::string{"initiator_logout"},
+                 "termination");
+    checks.equal(broker.at("order_status").get<std::string>(), std::string{"Filled"}, "broker status");
+    checks.equal(std::string{faulthex::model::to_string(client->order_status)}, std::string{"Filled"},
+                 "client status");
+    checks.equal(broker.at("cl_ord_id").get<std::string>(), client->cl_ord_id, "ClOrdID broker=client");
+    checks.equal(broker.at("order_id").get<std::string>(), client->order_id, "OrderID broker=client");
+    checks.equal(broker.at("order_id").get<std::string>(), tag_text(received[0], 37), "OrderID broker=wire");
+    checks.equal(broker.at("executed_qty").get<std::int64_t>(), client->executed_qty, "executed broker=client");
+    checks.equal(broker.at("leaves_qty").get<std::int64_t>(), client->leaves_qty, "leaves broker=client");
+    checks.equal(broker.at("executed_cost").get<std::int64_t>(), client->executed_cost, "cost broker=client");
+    checks.equal(broker.at("applied_execution_count").get<std::size_t>(), client->applied_execution_count,
+                 "executions broker=client");
+    checks.equal(client->executed_qty, s->qty, "client executed");
+    checks.equal(client->leaves_qty, faulthex::model::Quantity{0}, "client leaves");
+    checks.equal(broker.at("avg_px").get<std::string>(), std::string{"100.00"}, "broker AvgPx");
+    const auto &mandatory = summary.at("mandatory_reports");
+    checks.equal(mandatory.at(0).at("exec_id").get<std::string>(), tag_text(received[0], 17), "New ExecID");
+    checks.equal(mandatory.at(1).at("exec_id").get<std::string>(), tag_text(received[1], 17), "Filled ExecID");
+    for (const auto &report : mandatory) {
+      checks.equal(report.at("hand_off").get<std::string>(), std::string{"handed_to_session"}, "hand_off");
+    }
+    checks.expect(!summary.contains("client_ledger"), "summary has no client ledger");
+  }
+  return checks.report();
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  const std::span<char *> args(argv, static_cast<std::size_t>(argc));
+  if (args.size() >= 2 && std::string_view{args[1]} == "config") {
+    return write_config(args.subspan(2));
+  }
+  if (args.size() >= 2 && std::string_view{args[1]} == "drive") {
+    const int rc = drive(args.subspan(2));
+    std::fflush(stdout);
+    return rc;
+  }
+  std::println(stderr, "usage: faulthex_serve_driver config FILE | drive --scenario NAME --run DIR "
+                       "--work DIR --dictionary FILE");
+  return 64;
+}

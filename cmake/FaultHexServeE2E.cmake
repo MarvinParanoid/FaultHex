@@ -1,0 +1,65 @@
+# Runs `faulthex serve` as its own process, with the synthetic initiator in a
+# second process reading serve's output through a pipe, and asserts both exit
+# codes and the verdict in summary.json.
+#
+# Portable: execute_process runs the two COMMANDs concurrently with the first
+# one's stdout piped into the second's stdin, on Windows as on Linux. No shell,
+# no fork.
+#
+# Usage:
+#   cmake -DFAULTHEX=<faulthex> -DDRIVER=<faulthex_serve_driver>
+#         -DDICTIONARY=<FIX44.xml> -DSCENARIO=<market|limit|second>
+#         -DRUN_ROOT=<dir> -P FaultHexServeE2E.cmake
+
+foreach(var FAULTHEX DRIVER DICTIONARY SCENARIO RUN_ROOT)
+  if(NOT DEFINED ${var})
+    message(FATAL_ERROR "${var} is required")
+  endif()
+endforeach()
+
+# The run directory has a space in its name on purpose: paths with spaces
+# are part of the contract.
+file(REMOVE_RECURSE "${RUN_ROOT}")
+file(MAKE_DIRECTORY "${RUN_ROOT}")
+set(config "${RUN_ROOT}/serve config.json")
+set(run "${RUN_ROOT}/serve run")
+set(work "${RUN_ROOT}/initiator")
+
+execute_process(COMMAND "${DRIVER}" config "${config}" RESULT_VARIABLE config_rc)
+if(NOT config_rc STREQUAL "0")
+  message(FATAL_ERROR "the driver could not write a configuration (${config_rc})")
+endif()
+
+execute_process(
+  COMMAND "${FAULTHEX}" serve --config "${config}" --out "${run}"
+  COMMAND "${DRIVER}" drive --scenario "${SCENARIO}" --run "${run}" --work "${work}"
+          --dictionary "${DICTIONARY}"
+  RESULTS_VARIABLE exit_codes
+  OUTPUT_VARIABLE out
+  ERROR_VARIABLE err
+  TIMEOUT 180
+)
+
+message(STATUS "exit codes (serve;driver): ${exit_codes}")
+if(NOT exit_codes STREQUAL "0;0")
+  message(STATUS "driver output:\n${out}")
+  message(STATUS "stderr:\n${err}")
+  message(FATAL_ERROR "expected exit codes 0;0 (serve PASS; driver checks held), got ${exit_codes}")
+endif()
+
+# The driver's own verdict, besides its exit code: it prints every check
+# that failed, and DRIVER PASS only when none did.
+if(NOT out MATCHES "(^|\n)DRIVER PASS\r?(\n|$)")
+  message(STATUS "driver output:\n${out}")
+  message(FATAL_ERROR "the driver did not report DRIVER PASS")
+endif()
+string(REGEX MATCHALL "serve\\| [^\n]*" transcript "${out}")
+list(LENGTH transcript transcript_lines)
+message(STATUS "driver: DRIVER PASS; serve printed ${transcript_lines} lines")
+
+file(READ "${run}/summary.json" summary_text)
+string(JSON status GET "${summary_text}" "status")
+string(JSON external GET "${summary_text}" "external_business" "status")
+if(NOT status STREQUAL "pass" OR NOT external STREQUAL "not_evaluated")
+  message(FATAL_ERROR "summary.json says status '${status}', external_business '${external}'")
+endif()

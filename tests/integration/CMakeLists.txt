@@ -34,6 +34,17 @@ target_link_libraries(faulthex_integration_tests PRIVATE
   Catch2::Catch2WithMain
 )
 
+# The other end of `faulthex serve` as a separate process, for the CLI
+# end-to-end tests in tests/CMakeLists.txt. Test-only; never installed.
+add_executable(faulthex_serve_driver serve_driver.cpp)
+faulthex_add_target_defaults(faulthex_serve_driver)
+target_include_directories(faulthex_serve_driver PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(faulthex_serve_driver PRIVATE
+  faulthex::fixtures
+  faulthex::model
+  nlohmann_json::nlohmann_json
+)
+
 # Timeouts scale with FAULTHEX_TIMEOUT_SCALE so sanitizer runs do not go flaky.
 math(EXPR _faulthex_integration_timeout "60 * ${FAULTHEX_TIMEOUT_SCALE}")
 catch_discover_tests(faulthex_integration_tests
