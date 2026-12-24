@@ -493,7 +493,10 @@ TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
   }
   CHECK(journal_states == states);
   std::vector<std::string> summary_states;
-  for (const auto &entry : read_json(run.out() / "summary.json").at("lifecycle")) {
+  // A named document: a range-for over a member of a temporary dangles
+  // before C++23's lifetime extension (P2718), which GCC 14 lacks.
+  const auto summary_doc = read_json(run.out() / "summary.json");
+  for (const auto &entry : summary_doc.at("lifecycle")) {
     summary_states.push_back(entry.at("state").get<std::string>());
   }
   CHECK(summary_states == states);
@@ -835,7 +838,7 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   // The refusal was recorded before the broker asked to log out.
   const auto events = read_events(run.out() / "events.jsonl");
   const auto at = [&](std::string_view type) {
-    return std::ranges::find_if(events, [&](const json &e) { return e.at("type") == type; }) - events.begin();
+    return std::ranges::find_if(events, [&](const json &e) { return e.at("type") == json(type); }) - events.begin();
   };
   CHECK(at("refusal_sent") < at("broker_logout_requested"));
   CHECK(summary.at("order").at("violation").at("code") == variant.code);
@@ -1389,7 +1392,8 @@ namespace {
 
 std::vector<std::string> lifecycle_of(const std::filesystem::path &out) {
   std::vector<std::string> states;
-  for (const auto &entry : read_json(out / "summary.json").at("lifecycle")) {
+  const auto summary = read_json(out / "summary.json"); // named: see the PASS test
+  for (const auto &entry : summary.at("lifecycle")) {
     states.push_back(entry.at("state").get<std::string>());
   }
   return states;
@@ -1765,7 +1769,7 @@ TEST_CASE("serve session-only: held for the planned period, then closed by the b
   // Hold start and end are both in the journal, in that order.
   const auto events = read_events(run.out() / "events.jsonl");
   const auto at = [&](std::string_view type) {
-    return std::ranges::find_if(events, [&](const json &e) { return e.at("type") == type; }) - events.begin();
+    return std::ranges::find_if(events, [&](const json &e) { return e.at("type") == json(type); }) - events.begin();
   };
   CHECK(at("hold_started") < at("hold_completed"));
   CHECK(at("hold_completed") < at("broker_logout_requested"));
