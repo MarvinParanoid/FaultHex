@@ -325,9 +325,19 @@ configuration or output directory). `docs/serve.md` has the configuration
 reference, the lifecycle, the evidence, the supported messages and
 troubleshooting.
 
-First-version limits: one order per run, Buy only, Market and Limit, whole
-shares, one complete fill at a fixed price, no cancel or replace, loopback
-only, synthetic data only.
+An order outside the profile is answered with an `ExecutionReport` *Rejected*
+(or a `BusinessMessageReject` when it cannot be correlated) before the broker
+logs out. A later order counts as a repeat only when its content agrees with
+the first, not merely its `ClOrdID`. Every run records its lifecycle as
+explicit state transitions.
+
+A second profile, `session-only` (`examples/serve/session-only.json`),
+executes nothing: it establishes the session, holds it for a planned period
+and closes it, which checks an initiator's session handling alone.
+
+Limits: one order per run, Buy only, Market and Limit, whole shares, one
+complete fill at a fixed price, no cancel or replace, loopback only,
+synthetic data only.
 
 ## Reading a result
 
@@ -523,8 +533,8 @@ cmake --install build/gcc --component faulthex --prefix <dir>
 
 This installs `bin/faulthex` (`faulthex.exe` on Windows),
 `share/faulthex/FIX44.xml`, and `share/doc/faulthex` with the licences, the
-notice, the QuickFIX patches, `serve.md` and the serve example configuration
-(`share/doc/faulthex/examples/serve/new-then-fill.json`). The installed binary uses the dictionary
+notice, the QuickFIX patches, `serve.md` and the serve example configurations
+(`share/doc/faulthex/examples/serve/new-then-fill.json` and `session-only.json`). The installed binary uses the dictionary
 beside it. Pass `--component faulthex`: without it CMake also installs what
 QuickFIX's own build declares (headers, a static library). On Windows the
 binary links the C runtime statically and imports only system DLLs.
@@ -542,9 +552,11 @@ src/model/      broker and client ledgers — pure domain, no FIX, no sockets
 src/fixtures/   the QuickFIX acceptor and initiator, and FIX44 ⇄ domain mapping
 src/trace/      the run journal and the relay-to-journal adapter
 src/experiment/ the scenario runner and the pass/fail/error classification
-src/serve/      `faulthex serve`: configuration, the new-then-fill profile, the run
+src/serve/      `faulthex serve`: configuration, the two profiles, the lifecycle,
+                order comparison, the run
 src/cli/        the command line
-examples/       a serve configuration to start from
+examples/       serve configurations to start from
+tools/stability the serve stability matrix and its runner (development only)
 tests/          unit tests, plus integration tests over real loopback TCP
 ```
 
@@ -567,6 +579,9 @@ tests/          unit tests, plus integration tests over real loopback TCP
   QuickFIX
 - `docs/adr/0004-serve-broker-only.md` — why `serve` runs the broker alone,
   and why it does not judge the external application
+- `docs/adr/0005-serve-session-correctness.md` — order identity by content,
+  the explicit lifecycle, the answer to a refused order, `session-only`, and
+  how wire text reaches the artifacts
 - `docs/M1-backlog.md` — what the M0.7 review found and did not fix, with
   priorities and the condition under which each can be called closed
 - `docs/upstream/QF-01-quickfix-thread-safety.md` — the QuickFIX races, the
