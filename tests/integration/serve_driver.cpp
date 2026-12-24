@@ -28,6 +28,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -322,6 +323,54 @@ int drive_refused(const DriveArgs &args) {
   return checks.report();
 }
 
+/// sequence-mismatch: an initiator whose store carries MsgSeqNum 5 from
+/// earlier runs logs on. serve refuses the Logon before answering it, and
+/// ends the run as an ERROR; nothing is executed.
+int drive_sequence_mismatch(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::size_t logons = 0;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start(5);
+    while (next_line(transcript)) { // serve refuses the Logon and exits
+    }
+    logons = initiator.logons();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(logons, std::size_t{0}, "initiator logons");
+  for (const char *line : {"Mode: serve", "Termination: logon_rejected", "Simulator result: ERROR",
+                           "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  const bool reason_printed = std::ranges::any_of(transcript, [](const std::string &line) {
+    return line.starts_with("Logon rejected: MsgSeqNum 5 does not match the expected 1");
+  });
+  checks.expect(reason_printed, "printed the refusal and its reason");
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    const auto &seq = summary.at("session").at("sequence");
+    checks.equal(summary.at("status").get<std::string>(), std::string{"error"}, "summary status");
+    checks.equal(summary.at("termination").at("reason").get<std::string>(), std::string{"logon_rejected"},
+                 "termination");
+    checks.equal(seq.at("decision").get<std::string>(), std::string{"rejected"}, "sequence decision");
+    checks.equal(seq.at("reason").get<std::string>(), std::string{"msg_seq_num_mismatch"}, "sequence reason");
+    checks.equal(seq.at("logon").at("msg_seq_num").get<std::uint64_t>(), std::uint64_t{5}, "observed MsgSeqNum");
+    checks.equal(seq.at("observed").at("resend_requests_out").get<std::size_t>(), std::size_t{0},
+                 "no ResendRequest");
+    checks.equal(summary.at("session").at("counters").at("logons").get<std::size_t>(), std::size_t{0},
+                 "broker logons");
+    checks.expect(!summary.at("broker_ledger").at("order_accepted").get<bool>(), "nothing accepted");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+  }
+  return checks.report();
+}
+
 int drive(std::span<char *> raw) {
   const auto args = parse_drive(raw);
   if (!args) {
@@ -333,6 +382,9 @@ int drive(std::span<char *> raw) {
   }
   if (args->scenario == "refused") {
     return drive_refused(*args);
+  }
+  if (args->scenario == "sequence-mismatch") {
+    return drive_sequence_mismatch(*args);
   }
   const auto s = scenario(args->scenario);
   if (!s) {

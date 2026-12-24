@@ -123,10 +123,22 @@ public:
   SyntheticInitiator(const SyntheticInitiator &) = delete;
   SyntheticInitiator &operator=(const SyntheticInitiator &) = delete;
 
-  void start() {
+  /// `next_outgoing`: make the store's next outgoing MsgSeqNum this before
+  /// connecting -- the state a store kept from earlier runs would carry.
+  /// QuickFIX creates the session with the initiator and connects only on
+  /// start(), so the number is set through the session's public interface
+  /// in between.
+  void start(std::optional<std::uint64_t> next_outgoing = std::nullopt) {
     store_ = std::make_unique<FIX::FileStoreFactory>(settings_);
     log_ = std::make_unique<FIX::FileLogFactory>(settings_);
     initiator_ = std::make_unique<FIX::SocketInitiator>(*this, *store_, settings_, *log_);
+    if (next_outgoing) {
+      for (const auto &id : settings_.getSessions()) {
+        if (FIX::Session *s = FIX::Session::lookupSession(id); s != nullptr) {
+          s->setNextSenderMsgSeqNum(*next_outgoing);
+        }
+      }
+    }
     initiator_->start();
   }
 

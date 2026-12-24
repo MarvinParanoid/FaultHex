@@ -9,14 +9,15 @@
 # Usage:
 #   cmake -DFAULTHEX=<faulthex> -DDRIVER=<faulthex_serve_driver>
 #         -DDICTIONARY=<FIX44.xml>
-#         -DSCENARIO=<market|limit|second|refused|session-only>
+#         -DSCENARIO=<market|limit|second|refused|session-only|sequence-mismatch>
 #         -DRUN_ROOT=<dir> -P FaultHexServeE2E.cmake
 #
 # Optional: -DOUT_MODE=relative runs serve from a working directory of its
 # own (with a space in its name) and gives --config and --out relative to it.
 #
 # serve's expected exit code and verdict follow from the scenario: refused is
-# FAIL (exit 1), every other scenario PASS (exit 0). The driver must exit 0.
+# FAIL (exit 1), sequence-mismatch is ERROR (exit 2), every other scenario
+# PASS (exit 0). The driver must exit 0.
 
 foreach(var FAULTHEX DRIVER DICTIONARY SCENARIO RUN_ROOT)
   if(NOT DEFINED ${var})
@@ -40,6 +41,9 @@ if(SCENARIO STREQUAL "session-only")
 elseif(SCENARIO STREQUAL "refused")
   set(expected_codes "1;0")
   set(expected_status "fail")
+elseif(SCENARIO STREQUAL "sequence-mismatch")
+  set(expected_codes "2;0")
+  set(expected_status "error")
 endif()
 
 execute_process(COMMAND "${DRIVER}" config "${config}" ${config_args} RESULT_VARIABLE config_rc)

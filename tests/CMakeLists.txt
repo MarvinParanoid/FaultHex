@@ -131,7 +131,7 @@ faulthex_add_serve_usage_test(cli.serve.out.below_a_file "cannot create"
 # second process that reads serve's terminal output through a pipe, applies
 # the reports to its own ClientLedger and checks the artifacts against it.
 # Paths with spaces on purpose. These close B-12.
-foreach(scenario market limit second refused session-only)
+foreach(scenario market limit second refused session-only sequence-mismatch)
   add_test(NAME cli.serve.e2e.${scenario} COMMAND ${CMAKE_COMMAND}
     -DFAULTHEX=$<TARGET_FILE:faulthex>
     -DDRIVER=$<TARGET_FILE:faulthex_serve_driver>
@@ -176,7 +176,7 @@ add_test(NAME cli.serve.kit.stage COMMAND ${CMAKE_COMMAND}
 set_tests_properties(cli.serve.kit.stage PROPERTIES TIMEOUT 120 FIXTURES_SETUP faulthex_kit RUN_SERIAL TRUE)
 set(_faulthex_kit_bin "${FAULTHEX_KIT}/${CMAKE_INSTALL_BINDIR}/faulthex${CMAKE_EXECUTABLE_SUFFIX}")
 set(_faulthex_kit_dictionary "${FAULTHEX_KIT}/${CMAKE_INSTALL_DATADIR}/faulthex/FIX44.xml")
-foreach(case "market;absolute" "refused;relative" "session-only;relative")
+foreach(case "market;absolute" "refused;relative" "session-only;relative" "sequence-mismatch;relative")
   list(GET case 0 scenario)
   list(GET case 1 mode)
   add_test(NAME cli.serve.kit.e2e.${scenario} COMMAND ${CMAKE_COMMAND}
