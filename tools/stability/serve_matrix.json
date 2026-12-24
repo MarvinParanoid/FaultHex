@@ -1,48 +1,156 @@
 {
   "schema": 1,
-  "description": "The serve stability matrix, the same on Linux and Windows. Synthetic sessions on 127.0.0.1 only. runs.release / runs.asan: how many runs of each series a Release or a sanitizer build gets.",
+  "description": "The serve stability matrix, the same on Linux and Windows. Synthetic sessions on 127.0.0.1 only. runs.release / runs.asan: how many runs of each series a Release or a sanitizer build gets. Series with group 'sequence' are the FIX session sequence series; select them with --series.",
   "series": [
     {
       "name": "serve-market",
       "kind": "e2e",
       "scenario": "market",
-      "expect": {"exit": [0, 0], "status": "pass", "termination": "initiator_logout"},
-      "runs": {"release": 50, "asan": 20}
+      "expect": {
+        "exit": [0, 0],
+        "status": "pass",
+        "termination": "initiator_logout"
+      },
+      "runs": {
+        "release": 50,
+        "asan": 20
+      },
+      "group": "base"
     },
     {
       "name": "serve-limit",
       "kind": "e2e",
       "scenario": "limit",
-      "expect": {"exit": [0, 0], "status": "pass", "termination": "initiator_logout"},
-      "runs": {"release": 20, "asan": 10}
+      "expect": {
+        "exit": [0, 0],
+        "status": "pass",
+        "termination": "initiator_logout"
+      },
+      "runs": {
+        "release": 20,
+        "asan": 10
+      },
+      "group": "base"
     },
     {
       "name": "serve-refused",
       "kind": "e2e",
       "scenario": "refused",
-      "expect": {"exit": [1, 0], "status": "fail", "termination": "profile_violation"},
-      "runs": {"release": 30, "asan": 10}
+      "expect": {
+        "exit": [1, 0],
+        "status": "fail",
+        "termination": "profile_violation"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      },
+      "group": "base"
     },
     {
       "name": "serve-relative-out",
       "kind": "e2e",
       "scenario": "market",
       "out_mode": "relative",
-      "expect": {"exit": [0, 0], "status": "pass", "termination": "initiator_logout"},
-      "runs": {"release": 20, "asan": 5}
+      "expect": {
+        "exit": [0, 0],
+        "status": "pass",
+        "termination": "initiator_logout"
+      },
+      "runs": {
+        "release": 20,
+        "asan": 5
+      },
+      "group": "base"
     },
     {
       "name": "serve-start-stop",
       "kind": "start-stop",
-      "expect": {"exit": [2], "status": "error", "termination": "logon_timeout"},
-      "runs": {"release": 30, "asan": 5}
+      "expect": {
+        "exit": [2],
+        "status": "error",
+        "termination": "logon_timeout"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 5
+      },
+      "group": "base"
     },
     {
       "name": "session-only",
       "kind": "e2e",
       "scenario": "session-only",
-      "expect": {"exit": [0, 0], "status": "pass", "termination": "hold_completed"},
-      "runs": {"release": 50, "asan": 20}
+      "expect": {
+        "exit": [0, 0],
+        "status": "pass",
+        "termination": "hold_completed"
+      },
+      "runs": {
+        "release": 50,
+        "asan": 20
+      },
+      "group": "base"
+    },
+    {
+      "name": "serve-sequence-mismatch",
+      "group": "sequence",
+      "kind": "e2e",
+      "scenario": "sequence-mismatch",
+      "expect": {
+        "exit": [2, 0],
+        "status": "error",
+        "termination": "logon_rejected"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      }
+    },
+    {
+      "name": "serve-persistent-reset",
+      "group": "sequence",
+      "kind": "e2e",
+      "scenario": "persistent-reset",
+      "expect": {
+        "exit": [0, 0],
+        "status": "pass",
+        "termination": "initiator_logout"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      }
+    },
+    {
+      "name": "serve-resend-first",
+      "group": "sequence",
+      "kind": "e2e",
+      "scenario": "resend-first",
+      "expect": {
+        "exit": [2, 0],
+        "status": "error",
+        "termination": "unconfirmed_order_origin"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      }
+    },
+    {
+      "name": "session-only-mismatch",
+      "group": "sequence",
+      "kind": "e2e",
+      "scenario": "session-only-mismatch",
+      "expect": {
+        "exit": [2, 0],
+        "status": "error",
+        "termination": "logon_rejected"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      }
     }
   ]
 }

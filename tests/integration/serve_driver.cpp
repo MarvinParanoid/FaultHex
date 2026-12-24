@@ -13,10 +13,15 @@
 //       output to the end. Then it checks the terminal output and the run's
 //       summary.json against what it saw on the wire. Exit 0 only if every
 //       check held; every failed check is printed.
-//       Scenarios: market, limit, second (PASS); refused (an order above
+//       Scenarios: market, limit, second, persistent-reset (a store left at
+//       MsgSeqNum 5, ResetOnLogon=Y) (PASS); refused (an order above
 //       max_qty: the initiator reads the ExecutionReport Rejected itself;
 //       serve's verdict is FAIL); session-only (no order: the initiator stays
-//       logged on until the broker ends the session; PASS).
+//       logged on until the broker ends the session; PASS);
+//       sequence-mismatch (a persistent initiator logs on with MsgSeqNum 5:
+//       refused, ERROR); session-only-mismatch (the same against the
+//       session-only profile); resend-first (the run's first order carries
+//       PossResend=Y: not executed, not refused, ERROR).
 //
 // It reads stdin to the end whatever happens, so serve never writes into a
 // closed pipe. The CLI's own exit code is checked by the caller.
@@ -60,17 +65,22 @@ struct Scenario {
   bool limit{};
   std::string limit_price; ///< only for limit
   std::string time_in_force;
+  std::optional<std::uint64_t> start_at; ///< the store's next MsgSeqNum, as earlier runs left it
+  bool reset_on_logon{};
 };
 
 std::optional<Scenario> scenario(std::string_view name) {
   if (name == "market") { // the order of P1.1 section 32
-    return Scenario{"market", "SYN-ORD-0001", "SYNX", 100, false, "", "4"};
+    return Scenario{"market", "SYN-ORD-0001", "SYNX", 100, false, "", "4", std::nullopt, false};
   }
   if (name == "limit") { // a marketable limit: filled at the profile's price
-    return Scenario{"limit", "SYN-ORD-0002", "SYNX", 100, true, "100.50", "0"};
+    return Scenario{"limit", "SYN-ORD-0002", "SYNX", 100, true, "100.50", "0", std::nullopt, false};
   }
   if (name == "second") { // other identifiers and quantity, same broker
-    return Scenario{"second", "SYN-ORD-0777", "SYNQ", 250, false, "", "3"};
+    return Scenario{"second", "SYN-ORD-0777", "SYNQ", 250, false, "", "3", std::nullopt, false};
+  }
+  if (name == "persistent-reset") { // a store at MsgSeqNum 5; ResetOnLogon=Y: Logon 34=1, 141=Y
+    return Scenario{"persistent-reset", "SYN-ORD-0555", "SYNX", 100, false, "", "4", 5, true};
   }
   return std::nullopt;
 }
@@ -371,6 +381,102 @@ int drive_sequence_mismatch(const DriveArgs &args) {
   return checks.report();
 }
 
+/// session-only-mismatch: the session-only profile, and an initiator that
+/// logs on with MsgSeqNum 5. The Logon is refused; the hold never starts.
+int drive_session_only_mismatch(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::size_t logons = 0;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start(5);
+    while (next_line(transcript)) { // serve refuses the Logon and exits
+    }
+    logons = initiator.logons();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(logons, std::size_t{0}, "initiator logons");
+  for (const char *line : {"Mode: serve", "Profile: session-only", "Termination: logon_rejected",
+                           "Simulator result: ERROR", "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  checks.expect(!printed(transcript, "Hold completed"), "the hold did not complete");
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    const auto &seq = summary.at("session").at("sequence");
+    checks.equal(summary.at("status").get<std::string>(), std::string{"error"}, "summary status");
+    checks.equal(summary.at("termination").at("reason").get<std::string>(), std::string{"logon_rejected"},
+                 "termination");
+    checks.equal(seq.at("decision").get<std::string>(), std::string{"rejected"}, "sequence decision");
+    checks.equal(seq.at("reason").get<std::string>(), std::string{"msg_seq_num_mismatch"}, "sequence reason");
+    checks.equal(seq.at("observed").at("resend_requests_out").get<std::size_t>(), std::size_t{0},
+                 "no ResendRequest");
+    checks.expect(!summary.at("hold").at("completed").get<bool>(), "hold not completed");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+  }
+  return checks.report();
+}
+
+/// resend-first: the run's first order carries PossResend=Y. QuickFIX's
+/// send() strips PossDupFlag but keeps PossResend, so this is the flag a
+/// QuickFIX initiator can put on a fresh send. Nothing is executed or
+/// refused; the broker ends the session; ERROR.
+int drive_resend_first(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::vector<FIX::Message> received;
+  std::size_t logouts = 0;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start();
+    checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
+    auto order = faulthex::test::synthetic_order("SYN-ORD-0888", "SYNX", "100");
+    faulthex::test::add_parties(order);
+    order.getHeader().setField(FIX::FIELD::PossResend, "Y");
+    checks.expect(initiator.send(order), "the order was sent");
+    while (next_line(transcript)) { // serve logs out and exits
+    }
+    received = initiator.received();
+    logouts = initiator.logouts();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(received.size(), std::size_t{0}, "application messages received");
+  checks.expect(logouts >= 1, "the broker's Logout arrived");
+  for (const char *line : {"Mode: serve", "Termination: unconfirmed_order_origin", "Simulator result: ERROR",
+                           "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  const bool reason_printed = std::ranges::any_of(transcript, [](const std::string &line) {
+    return line.starts_with("Order not executed: the run's first order carried PossResend=Y");
+  });
+  checks.expect(reason_printed, "printed why the order was not executed");
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    checks.equal(summary.at("status").get<std::string>(), std::string{"error"}, "summary status");
+    checks.equal(summary.at("termination").at("reason").get<std::string>(), std::string{"unconfirmed_order_origin"},
+                 "termination");
+    checks.equal(summary.at("order").at("origin").get<std::string>(), std::string{"poss_resend"}, "order origin");
+    checks.expect(summary.at("refusal").is_null(), "nothing refused");
+    checks.expect(!summary.at("broker_ledger").at("order_accepted").get<bool>(), "nothing accepted");
+    checks.equal(summary.at("broker_ledger").at("applied_execution_count").get<std::size_t>(), std::size_t{0},
+                 "no execution");
+    checks.equal(summary.at("session").at("sequence").at("decision").get<std::string>(), std::string{"accepted"},
+                 "the Logon was accepted");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+  }
+  return checks.report();
+}
+
 int drive(std::span<char *> raw) {
   const auto args = parse_drive(raw);
   if (!args) {
@@ -385,6 +491,12 @@ int drive(std::span<char *> raw) {
   }
   if (args->scenario == "sequence-mismatch") {
     return drive_sequence_mismatch(*args);
+  }
+  if (args->scenario == "session-only-mismatch") {
+    return drive_session_only_mismatch(*args);
+  }
+  if (args->scenario == "resend-first") {
+    return drive_resend_first(*args);
   }
   const auto s = scenario(args->scenario);
   if (!s) {
@@ -412,8 +524,9 @@ int drive(std::span<char *> raw) {
         .store = args->work / "store",
         .log = args->work / "log",
         .dictionary = args->dictionary,
-        .port = *port});
-    initiator.start();
+        .port = *port,
+        .reset_on_logon = s->reset_on_logon});
+    initiator.start(s->start_at);
     checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
 
     auto order = faulthex::test::synthetic_order(s->cl_ord_id, s->symbol, std::to_string(s->qty));
@@ -520,6 +633,13 @@ int drive(std::span<char *> raw) {
       checks.equal(report.at("hand_off").get<std::string>(), std::string{"handed_to_session"}, "hand_off");
     }
     checks.expect(!summary.contains("client_ledger"), "summary has no client ledger");
+    const auto &seq = summary.at("session").at("sequence");
+    checks.equal(seq.at("decision").get<std::string>(), std::string{"accepted"}, "sequence decision");
+    checks.equal(seq.at("reason").get<std::string>(),
+                 std::string{s->reset_on_logon ? "reset_with_seq_num_1" : "matches_expected"}, "sequence reason");
+    checks.equal(seq.at("logon").at("reset_seq_num_flag").get<bool>(), s->reset_on_logon, "Logon 141");
+    checks.equal(seq.at("logon").at("msg_seq_num").get<std::uint64_t>(), std::uint64_t{1}, "Logon 34");
+    checks.equal(summary.at("order").at("origin").get<std::string>(), std::string{"confirmed"}, "order origin");
   }
   return checks.report();
 }

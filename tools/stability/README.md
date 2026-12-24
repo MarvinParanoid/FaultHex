@@ -23,10 +23,21 @@ purpose.
 | `serve-start-stop` | listen, nobody logs on (logon timeout 1 s), on the same port every time | exit 2, `error`, `logon_timeout` |
 | `session-only` | hold 2 s; the broker ends the session | exit 0, `pass`, `hold_completed` |
 
+The `sequence` group (field `group` in the matrix) covers the FIX session
+sequence policy:
+
+| Series | What | Expected |
+|---|---|---|
+| `serve-sequence-mismatch` | an initiator whose store carries MsgSeqNum 5 logs on without a reset; refused before any answer | exit 2, `error`, `logon_rejected` |
+| `serve-persistent-reset` | the same store, with ResetOnLogon=Y (Logon MsgSeqNum 1, ResetSeqNumFlag=Y); Market Buy executed | exit 0, `pass`, `initiator_logout` |
+| `serve-resend-first` | the run's first order carries PossResend=Y; not executed, not refused | exit 2, `error`, `unconfirmed_order_origin` |
+| `session-only-mismatch` | the session-only profile, Logon with MsgSeqNum 5; refused, no hold | exit 2, `error`, `logon_rejected` |
+
 `runs.release` and `runs.asan` set how many runs each series gets in an
 optimised build (`--build-kind release`: Release or RelWithDebInfo; record
 which in the report, `environment.json` has it under `faulthex_version`) and
-in a sanitizer build (`--build-kind asan`): 200 and 70 runs in all.
+in a sanitizer build (`--build-kind asan`). The `base` group has 200 and 70
+runs; the `sequence` group 120 and 40.
 `--series` selects a subset, for example a short control series.
 
 A run counts as expected only if all of these hold:
