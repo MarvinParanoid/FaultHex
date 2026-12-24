@@ -190,6 +190,30 @@ public:
     const std::lock_guard lock(mutex_);
     return session_;
   }
+  [[nodiscard]] std::size_t logouts() const {
+    const std::lock_guard lock(mutex_);
+    return logouts_;
+  }
+  /// The Text (58) of the last Logout the broker sent, if any reached this
+  /// initiator's session layer.
+  [[nodiscard]] std::string last_logout_text() const {
+    const std::lock_guard lock(mutex_);
+    return last_logout_text_;
+  }
+  /// The MsgSeqNum this initiator's own store will use next. With a store
+  /// directory kept between runs, this is the state it carries into the next.
+  [[nodiscard]] std::optional<std::uint64_t> next_outgoing_seq_num() const {
+    const auto id = session();
+    if (!id) {
+      return std::nullopt;
+    }
+    FIX::Session *s = FIX::Session::lookupSession(*id);
+    if (s == nullptr) {
+      return std::nullopt;
+    }
+    const std::uint64_t next = s->getExpectedSenderNum();
+    return next;
+  }
 
   // FIX::Application
   void onCreate(const FIX::SessionID &id) override {
@@ -203,8 +227,12 @@ public:
   void fromAdmin(const FIX::Message &message, const FIX::SessionID &)
       EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon)
           override {
-    if (message.getHeader().getField(FIX::FIELD::MsgType) == FIX::MsgType_Reject) {
+    const auto type = message.getHeader().getField(FIX::FIELD::MsgType);
+    if (type == FIX::MsgType_Reject) {
       note([&] { rejects_in_ += 1; });
+    } else if (type == FIX::MsgType_Logout) {
+      const auto text = message.isSetField(FIX::FIELD::Text) ? message.getField(FIX::FIELD::Text) : std::string{};
+      note([&] { last_logout_text_ = text; });
     }
   }
   void fromApp(const FIX::Message &message, const FIX::SessionID &)
@@ -234,6 +262,7 @@ private:
   std::size_t logons_{};
   std::size_t logouts_{};
   std::size_t rejects_in_{};
+  std::string last_logout_text_;
   std::vector<FIX::Message> app_in_;
 };
 
