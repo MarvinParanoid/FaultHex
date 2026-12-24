@@ -384,3 +384,51 @@ TEST_CASE("serve: QuickFIX accepts a report while logged off and only stores it"
   CHECK(transmitted.find("\x01" "35=8\x01") == std::string::npos);
   CHECK(s.initiator->received().empty());
 }
+
+// P1.1.1 F-18: the engine's side of the refusal_send_failed path. An answer
+// the engine cannot hand to a session is reported as an error, before anything
+// is counted as requested or reaches the wire; serve's runner turns that error
+// into HandOff::refused and internal_error. That last step is covered by a
+// negative control only (no hook is added to force it in a whole run).
+TEST_CASE("serve: a refusal the engine cannot hand over is an error, and nothing is sent",
+          "[serve][session][p1.1.1][g5]") {
+  fixtures::OrderRefusal answer{.form = fixtures::OrderRefusal::Form::execution_report,
+                                .exec_id = "SIM-EXEC-R",
+                                .cl_ord_id = "SYN-1",
+                                .symbol = "SYNX",
+                                .side = "1",
+                                .ord_rej_reason = 3,
+                                .ref_seq_num = 2,
+                                .business_reject_reason = 0,
+                                .text = "quantity_above_max"};
+
+  SECTION("no session exists yet") {
+    const fixtures::RunDirectory dir(std::filesystem::temp_directory_path(), "faulthex-serve-refuse",
+                                     fixtures::RunDirectory::OnDestroy::remove);
+    fixtures::BrokerEngine idle(fixtures::serve_acceptor_settings(
+        dir.broker_store(), dir.broker_log(), FAULTHEX_FIX44_DICTIONARY,
+        fixtures::AcceptorSession{.sender_comp_id = test::kSimBroker,
+                                  .target_comp_id = test::kSimInitiator,
+                                  .listen_port = 1,
+                                  .allow_user_defined_fields = true,
+                                  .check_latency = true}));
+    const auto sent = idle.refuse(answer);
+    REQUIRE_FALSE(sent.has_value());
+    CHECK(sent.error() == "no session has been created");
+    CHECK(idle.counters().app_messages_requested == 0);
+    CHECK(serve::classify_hand_off(sent.has_value(), false, false) == serve::HandOff::refused);
+  }
+
+  SECTION("an ExecutionReport without what it needs is not formed") {
+    Session s;
+    answer.cl_ord_id.clear();
+    const auto before = s.broker->counters();
+    const auto sent = s.broker->refuse(answer);
+    REQUIRE_FALSE(sent.has_value());
+    CHECK(sent.error() == "an ExecutionReport Rejected needs ClOrdID, Symbol and a Side");
+    CHECK(s.broker->counters().app_messages_requested == before.app_messages_requested);
+    CHECK(serve::classify_hand_off(sent.has_value(), true, true) == serve::HandOff::refused);
+    // Nothing reached the initiator: a heartbeat exchange is the only traffic.
+    CHECK(s.initiator->received().empty());
+  }
+}
