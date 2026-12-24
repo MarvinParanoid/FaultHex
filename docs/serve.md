@@ -218,8 +218,10 @@ The first NewOrderSingle decides the run. It is accepted if:
 - `TimeInForce`, if present, is Day `0`, GTC `1`, IOC `3` or FOK `4`. All four
   are satisfied by an immediate complete fill.
 
-`ExecInst`, `Account`, a `Parties` group and user-defined fields are accepted
-and recorded. They are not echoed in the reports.
+`ExecInst`, `Account`, a `Parties` group and user-defined fields are accepted.
+`ExecInst` is recorded with its value; the others appear by tag only (see
+[What the artifacts contain](#what-the-artifacts-contain-and-what-they-do-not)).
+None of them is echoed in the reports.
 
 An order outside the profile is refused under one code, in `summary.json` and
 on the terminal. The code keeps four different situations apart:
@@ -255,8 +257,8 @@ could not be sent at all, that is the simulator's failure: `internal_error`,
 ERROR.
 
 > Changed in this version: earlier versions refused an order with a Logout
-> alone. The order is now answered first, so an initiator sees why it was
-> turned away.
+> alone. The order is now answered first, with the reason in the answer.
+> Whether the initiator receives or processes it is not observed.
 
 Most invalid messages never reach the broker. QuickFIX validates every message
 against the FIX 4.4 dictionary and answers with a session-level Reject (`35=3`)
@@ -432,6 +434,38 @@ it, and the second is refused before it listens.
 | `summary.json` | the verdicts; `termination` (`reason`, `session_ended_by`); `lifecycle`; `evidence.completeness`; the session (Logon details and `counters`); the order as received with its `structure` and `order_id`; `later_orders`; `refusal`; `hold`; `mandatory_reports` (ExecID and hand-off of New and Filled); every report issued with all its quantities and prices; the broker ledger; `text_encoding`; the warnings; every check with the events backing it |
 | `quickfix/` | the acceptor's own store and logs: the exact FIX messages exchanged |
 
+### What the artifacts contain, and what they do not
+
+The structured artifacts (`config.json`, `manifest.json`, `events.jsonl`,
+`summary.json`) and the terminal follow one policy:
+
+- **Only modelled fields have their values recorded.** For the order these
+  are `ClOrdID`, `Symbol`, `Side`, `OrdType`, `OrderQty`, `Price`,
+  `TimeInForce` and `ExecInst`. Any other field (`Account` and
+  `TransactTime` included), and every field in a repeating group, appears
+  only as a tag number or a path in `order.structure` and
+  `differing_fields`, never with its value. An optional modelled field that
+  is absent is recorded as `null`, never as an empty value. One exception:
+  when an order cannot be read, `order.unreadable` names the offending tag
+  and quotes its value, bounded and escaped, because that value is the
+  reason.
+- **Nothing is masked, because nothing secret is accepted.** The
+  configuration has no credential, password or key parameter. Unknown keys
+  are refused, so none can be smuggled in. `manifest.json` names the
+  configuration file, not its path.
+- **Text is bounded and escaped** as described under
+  [Text from the wire](#text-from-the-wire). Diagnostic text, such as a
+  violation detail or an error, is bounded at 512 bytes. A refusal's `Text`
+  (`58`) is the violation code, never wire text.
+- **Events are bounded** at 16 KiB of context.
+
+`quickfix/` is different. It is QuickFIX's own session store and message log:
+every FIX message exchanged, byte for byte, including every field and value
+your initiator sent. None of the guarantees above apply to it: it is neither
+escaped, bounded nor reduced. It is kept because it is the only record of the
+exact wire exchange. Treat a run directory as containing everything your
+initiator sent, and send only synthetic data.
+
 Events, in the order a run can record them: `serve_initializing`,
 `listening` or `listen_failed`, `state_changed` (every transition),
 `session_established`, `logon_timeout`, `order_received`,
@@ -442,9 +476,16 @@ Events, in the order a run can record them: `serve_initializing`,
 `order_timeout`, `session_ended_before_order`, `observation_window_elapsed`,
 `hold_started`, `hold_completed`, `hold_cut_short`, `hold_interrupted`,
 `broker_logout_requested` or `broker_logout_failed`, `logout_unanswered`,
-`session_closed` and `serve_complete`. Every event has an `id`; every event id
-a check or `lifecycle` refers to exists in the journal exactly once. An event
-context larger than 16 KiB is replaced by a note of its size.
+`session_closed` and `serve_complete`.
+
+Each line of `events.jsonl` is one JSON object with exactly these keys:
+`event_id` (1, 2, 3, … in the order written), `type` (one of the names
+above), `utc` (`YYYYMMDD-HH:MM:SS.sss`), `elapsed_ms` (since the run
+started) and `context` (an object whose keys depend on the type, for
+example `from`, `to` and `allowed` for `state_changed`). Every event id that a
+check (`checks[].evidence`) or `lifecycle` refers to exists in the journal
+exactly once. An event context larger than 16 KiB is replaced by
+`{"oversized": true, "context_bytes": N}`.
 
 `summary.json` → `session.counters` counts what the engine saw and sent:
 Logons and Logouts (each direction), application messages in, out, requested
@@ -501,6 +542,19 @@ The checks:
 
 A failed invariant is a FAIL; missing evidence is an ERROR. Checks for steps
 the run never reached are left out rather than reported either way.
+
+## Changes from the previous version
+
+The configuration format, the exit codes, the `new-then-fill` profile and
+every existing `summary.json` key keep their meaning. New keys are additive.
+Four behaviours changed on purpose:
+
+| | Change | Before | Now |
+|-|--------|--------|-----|
+| C1 | a later order with the same `ClOrdID` and the same modelled fields, but a different unmodelled field (for example `Account`, or a field inside a repeating group) | a repeated delivery | a second order: FAIL (`profile.single_order`) |
+| C2 | a refused first order | Logout only | ExecutionReport *Rejected* (or BusinessMessageReject), then Logout |
+| C3 | the journal | step events only | also a `state_changed` event at every transition; the step events and their order are unchanged |
+| C4 | text from the wire that is not well-formed UTF-8 | the journal failed and no `summary.json` was written (ERROR) | escaped as `\xHH`, the run is classified normally, and `text_encoding` says which fields were escaped |
 
 ## Limits of this version
 

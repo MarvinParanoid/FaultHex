@@ -23,8 +23,11 @@ purpose.
 | `serve-start-stop` | listen, nobody logs on (logon timeout 1 s), on the same port every time | exit 2, `error`, `logon_timeout` |
 | `session-only` | hold 2 s; the broker ends the session | exit 0, `pass`, `hold_completed` |
 
-`runs.release` and `runs.asan` set how many runs each series gets in a
-Release build and in a sanitizer build: 200 and 70 runs in all.
+`runs.release` and `runs.asan` set how many runs each series gets in an
+optimised build (`--build-kind release`: Release or RelWithDebInfo; record
+which in the report, `environment.json` has it under `faulthex_version`) and
+in a sanitizer build (`--build-kind asan`): 200 and 70 runs in all.
+`--series` selects a subset, for example a short control series.
 
 A run counts as expected only if all of these hold:
 

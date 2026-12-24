@@ -491,6 +491,21 @@ When filtering by name, note that Catch2 splits its command-line filter on
 commas, so a test whose name contains one needs the parts quoted separately or
 a wildcard — a filter that silently matches nothing otherwise looks like a pass.
 
+### Portable test code
+
+Two rules that every supported compiler does not enforce alike, and that
+have broken CI before:
+
+- **Compare a `nlohmann::json` with a string as `json`.** Write
+  `value == json(text)` or compare with `std::string`. `value == text` with a
+  `std::string_view` is ambiguous under MSVC (C2666) while GCC and Clang
+  accept it.
+- **No range-`for` over a member of a temporary.** `for (auto &e :
+  read_json(path).at("lifecycle"))` relies on C++23's lifetime extension of
+  temporaries in the range initializer (P2718). GCC implements it from 15 and
+  Clang from 19, but the GCC 14 used in CI does not, and the loop then reads a
+  destroyed object. Bind the document to a named variable first.
+
 ### Dependencies
 
 All four are pinned twice over: the download URL names an immutable commit SHA,
