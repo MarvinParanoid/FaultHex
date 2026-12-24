@@ -61,11 +61,14 @@ struct Timeouts {
   int logon = 20;
   int order = 20;
   int logout = 20;
+  /// Non-zero: a session-only run holding the session this long (seconds);
+  /// `order` is then not part of the configuration.
+  int hold = 0;
 };
 
 /// The example configuration's shape, on a given port, with given timeouts.
 std::string config_text(std::uint16_t port, Timeouts t, bool allow_user_defined_fields = true) {
-  const json document{
+  json document{
       {"session",
        {{"begin_string", "FIX.4.4"},
         {"sender_comp_id", test::kSimBroker},
@@ -78,6 +81,10 @@ std::string config_text(std::uint16_t port, Timeouts t, bool allow_user_defined_
         {"accept", {{"sides", {"buy"}}, {"ord_types", {"market", "limit"}}, {"max_qty", "1000"}}},
         {"fill_price", "100.00"}}},
       {"timeouts_seconds", {{"logon", t.logon}, {"order", t.order}, {"logout", t.logout}}}};
+  if (t.hold > 0) {
+    document["profile"] = {{"name", "session-only"}, {"hold_seconds", t.hold}};
+    document["timeouts_seconds"] = {{"logon", t.logon}, {"logout", t.logout}};
+  }
   return document.dump(2);
 }
 
@@ -1689,4 +1696,193 @@ TEST_CASE("serve: a later order differing only inside a nested group is a second
   CHECK(artifacts.find("SYN-SUB-A") == std::string::npos);
   CHECK(artifacts.find("SYN-SUB-B") == std::string::npos);
   check_artifacts_agree(outcome, run.out());
+}
+
+// ---------------------------------------------------------------------------
+// P1.1.1 G7: the session-only profile
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const experiment::Check &required_check(const serve::ServeOutcome &outcome, std::string_view id) {
+  const auto *check = find_check(outcome, id);
+  INFO(id);
+  REQUIRE(check != nullptr);
+  return *check;
+}
+
+std::vector<std::string> session_only_head(std::vector<std::string> tail) {
+  std::vector<std::string> out{"initializing", "listening", "waiting_logon", "session_established", "holding"};
+  out.insert(out.end(), tail.begin(), tail.end());
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("serve session-only: held for the planned period, then closed by the broker -- PASS",
+          "[serve][runner][p1.1.1][g7]") {
+  ServeRun run({.hold = 2});
+  const auto started = std::chrono::steady_clock::now();
+  auto initiator = run.initiator();
+  const auto &outcome = run.finish(); // the broker logs out once the hold is over
+  const auto took = std::chrono::steady_clock::now() - started;
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::hold_completed);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  CHECK(took >= 2s);
+  CHECK(took < 15s); // bounded: the hold, then at most the logout grace
+  for (const char *id : {"serve.session_established", "session.hold_completed", "session.closed_orderly",
+                         "session.no_application_messages", "protocol.nothing_was_rejected", "serve.run_completed",
+                         "serve.lifecycle_consistent", "journal.complete"}) {
+    CAPTURE(id);
+    CHECK(required_check(outcome, id).satisfied);
+  }
+  // Nothing of new-then-fill is claimed either way.
+  for (const char *id : {"serve.order_received", "profile.order_compatible", "serve.order_accepted",
+                         "broker.execution_consistent", "profile.single_order"}) {
+    CAPTURE(id);
+    CHECK(find_check(outcome, id) == nullptr);
+  }
+  CHECK(initiator->received().empty());
+  CHECK(std::ranges::any_of(outcome.warnings, [](const std::string &w) { return w.starts_with("session-only"); }));
+
+  check_artifacts_agree(outcome, run.out());
+  check_journal_agrees(run.out());
+  CHECK(lifecycle_of(run.out()) == session_only_head({"hold_completed", "closing", "done"}));
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("profile") == "session-only");
+  CHECK(summary.at("hold").at("planned_seconds") == 2);
+  CHECK(summary.at("hold").at("completed") == true);
+  CHECK(summary.at("hold").at("held_ms").get<std::int64_t>() >= 2000);
+  CHECK(summary.at("termination").at("session_ended_by") == "broker_logout_answered");
+  CHECK(summary.at("order").is_null());
+  CHECK(summary.at("mandatory_reports").empty());
+  CHECK(summary.at("reports").empty());
+  CHECK(summary.at("broker_ledger").at("order_accepted") == false);
+  CHECK(summary.at("session").at("counters").at("app_messages_in") == 0);
+  CHECK(summary.at("session").at("counters").at("app_messages_out") == 0);
+  // Hold start and end are both in the journal, in that order.
+  const auto events = read_events(run.out() / "events.jsonl");
+  const auto at = [&](std::string_view type) {
+    return std::ranges::find_if(events, [&](const json &e) { return e.at("type") == type; }) - events.begin();
+  };
+  CHECK(at("hold_started") < at("hold_completed"));
+  CHECK(at("hold_completed") < at("broker_logout_requested"));
+  CHECK(at("broker_logout_requested") < at("session_closed"));
+}
+
+TEST_CASE("serve session-only: an orderly Logout before the hold is over is ERROR (D-4)",
+          "[serve][runner][p1.1.1][g7]") {
+  ServeRun run({.hold = 30});
+  auto initiator = run.initiator();
+  REQUIRE(run.wait_printed("Holding the session"));
+  REQUIRE(initiator->logout(kTimeout));
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::initiator_logout);
+  // Three separate results: established, not held, ended in order.
+  CHECK(required_check(outcome, "serve.session_established").satisfied);
+  CHECK_FALSE(required_check(outcome, "session.hold_completed").satisfied);
+  CHECK(required_check(outcome, "session.closed_orderly").satisfied);
+  check_artifacts_agree(outcome, run.out());
+  check_journal_agrees(run.out());
+  CHECK(lifecycle_of(run.out()) == session_only_head({"done"}));
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("hold").at("completed") == false);
+  CHECK(summary.at("hold").at("held_ms").get<std::int64_t>() < 30000);
+  CHECK(summary.at("termination").at("session_ended_by") == "initiator_logout");
+}
+
+TEST_CASE("serve session-only: a connection lost during the hold is ERROR",
+          "[serve][runner][p1.1.1][g7]") {
+  ServeRun run({.hold = 30});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  REQUIRE(run.wait_printed("Holding the session"));
+  raw.drop();
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  CHECK_FALSE(required_check(outcome, "session.hold_completed").satisfied);
+  CHECK_FALSE(required_check(outcome, "session.closed_orderly").satisfied);
+  check_journal_agrees(run.out());
+  CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "connection_lost");
+}
+
+TEST_CASE("serve session-only: a Logout left unanswered after the hold keeps the hold in the evidence (D-5)",
+          "[serve][runner][p1.1.1][g7]") {
+  // The raw peer logs on and then says nothing: it does not answer the
+  // broker's Logout, so QuickFIX ends the connection on its own.
+  ServeRun run({.logout = 20, .hold = 1});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::broker_initiated_logout);
+  CHECK(required_check(outcome, "session.hold_completed").satisfied);
+  CHECK_FALSE(required_check(outcome, "session.closed_orderly").satisfied);
+  check_journal_agrees(run.out());
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("hold").at("completed") == true);
+  CHECK(summary.at("termination").at("session_ended_by") == "broker_logout_unanswered");
+  CHECK(lifecycle_of(run.out()) == session_only_head({"hold_completed", "closing", "done"}));
+}
+
+TEST_CASE("serve session-only: no Logon before the timeout is ERROR", "[serve][runner][p1.1.1][g7]") {
+  ServeRun run({.logon = 1, .hold = 5});
+  const auto &outcome = run.finish();
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::logon_timeout);
+  CHECK(find_check(outcome, "session.hold_completed") == nullptr);
+  check_journal_agrees(run.out());
+  CHECK(lifecycle_of(run.out()) == std::vector<std::string>{"initializing", "listening", "waiting_logon", "done"});
+  CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "never_established");
+}
+
+TEST_CASE("serve session-only: an order is turned away and executes nothing -- FAIL",
+          "[serve][runner][p1.1.1][g7]") {
+  ServeRun run({.hold = 2});
+  auto initiator = run.initiator();
+  REQUIRE(run.wait_printed("Holding the session"));
+  REQUIRE(initiator->send(test::synthetic_order("SYN-ORD-SO")));
+  REQUIRE(initiator->wait_app(1, kTimeout));
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  CHECK(outcome.termination == Termination::hold_completed);
+  CHECK_FALSE(required_check(outcome, "session.no_application_messages").satisfied);
+  CHECK_FALSE(required_check(outcome, "protocol.nothing_was_rejected").satisfied);
+  CHECK(required_check(outcome, "session.hold_completed").satisfied);
+  // The answer is QuickFIX's standard one for an unsupported message type,
+  // never an ExecutionReport.
+  const auto received = initiator->received();
+  REQUIRE(received.size() == 1);
+  CHECK(test::tag_text(received[0], FIX::FIELD::MsgType) == "j");
+  CHECK(test::tag_text(received[0], FIX::FIELD::BusinessRejectReason) == "3");
+  check_artifacts_agree(outcome, run.out());
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("broker_ledger").at("order_accepted") == false);
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 0);
+  CHECK(summary.at("order").is_null());
+}
+
+TEST_CASE("serve session-only: a stop request during the hold ends it in order as interrupted",
+          "[serve][runner][p1.1.1][g7][g13]") {
+  ServeRun run({.hold = 60});
+  auto initiator = run.initiator();
+  REQUIRE(run.wait_printed("Holding the session"));
+  run.request_stop();
+  const auto &outcome = run.finish();
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::interrupted);
+  CHECK_FALSE(required_check(outcome, "session.hold_completed").satisfied);
+  check_journal_agrees(run.out());
+  CHECK(lifecycle_of(run.out()) == session_only_head({"closing", "done"}));
+  CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "broker_logout_answered");
 }

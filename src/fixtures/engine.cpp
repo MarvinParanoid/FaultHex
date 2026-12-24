@@ -469,7 +469,7 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
   // Copy, record, notify. Nothing is sent from here: the reply is the
   // caller's decision, issued from its own thread.
   const auto msg_type = message.getHeader().getField(FIX::FIELD::MsgType);
-  if (msg_type != FIX::MsgType_NewOrderSingle) {
+  if (msg_type != FIX::MsgType_NewOrderSingle || !orders_supported_) {
     const bool business_reject = msg_type == FIX::MsgType_BusinessMessageReject;
     {
       const std::lock_guard lock(mutex_);

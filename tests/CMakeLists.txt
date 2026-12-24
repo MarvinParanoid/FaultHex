@@ -131,7 +131,7 @@ faulthex_add_serve_usage_test(cli.serve.out.below_a_file "cannot create"
 # second process that reads serve's terminal output through a pipe, applies
 # the reports to its own ClientLedger and checks the artifacts against it.
 # Paths with spaces on purpose. These close B-12.
-foreach(scenario market limit second)
+foreach(scenario market limit second refused session-only)
   add_test(NAME cli.serve.e2e.${scenario} COMMAND ${CMAKE_COMMAND}
     -DFAULTHEX=$<TARGET_FILE:faulthex>
     -DDRIVER=$<TARGET_FILE:faulthex_serve_driver>

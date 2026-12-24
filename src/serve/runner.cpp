@@ -296,6 +296,9 @@ struct Observed {
   std::optional<fixtures::OrderRefusal> refusal;
   HandOff refusal_hand_off{HandOff::not_attempted};
   std::string refusal_error;
+  /// session-only (F-09): the three results, recorded separately.
+  bool hold_completed{};
+  std::int64_t held_ms{};
   std::size_t repeated_deliveries{};
   std::size_t second_orders{};
   std::vector<json> later_orders;
@@ -304,7 +307,7 @@ struct Observed {
 
   // Journal ids backing each claim.
   std::uint64_t listening_id{}, logon_id{}, order_id{}, accepted_id{}, ack_id{}, recorded_id{},
-      fill_id{}, end_id{}, refusal_id{};
+      fill_id{}, end_id{}, refusal_id{}, hold_started_id{}, hold_completed_id{}, close_id{};
 };
 
 enum class Woke : std::uint8_t { condition, timeout, stopped };
@@ -414,6 +417,8 @@ private:
   void session(fixtures::BrokerEngine &engine);
   void handle_order(fixtures::BrokerEngine &engine);
   void wait_logout(fixtures::BrokerEngine &engine);
+  /// session-only: holds the session for the planned period, then ends it.
+  void hold(fixtures::BrokerEngine &engine);
   void take_later_orders(const fixtures::BrokerEngine &engine);
   void broker_logout(fixtures::BrokerEngine &engine, const std::string &reason);
   /// Sends the answer to the refused first order and records its hand-off.
@@ -434,6 +439,7 @@ private:
                const model::BrokerSnapshot &ledger, const std::vector<json> &reports) const;
   json manifest() const;
   [[nodiscard]] json refusal_json() const;
+  [[nodiscard]] json hold_json() const;
 
   const ServeOptions &options_;
   const ProgressSink &progress_;
@@ -737,6 +743,66 @@ void Run::wait_logout(fixtures::BrokerEngine &engine) {
   }
 }
 
+void Run::hold(fixtures::BrokerEngine &engine) {
+  const auto &config = options_.config;
+  const auto planned = config.profile.hold;
+  enter(State::holding);
+  const auto started = Clock::now();
+  seen_.hold_started_id = note("hold_started", {{"hold_seconds", planned.count()}});
+  say(std::format("Holding the session for {} s", planned.count()));
+  const auto woke = await(engine, [&] { return first_session_over(engine); }, started + planned,
+                          options_.stop_requested);
+  seen_.held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+
+  if (woke == Woke::condition) {
+    // D-4: the session ended before the planned period was over. However
+    // orderly its Logout, the hold did not take place.
+    seen_.termination = ended_by(engine.counters(), broker_asked_logout_);
+    note("hold_cut_short", {{"held_ms", seen_.held_ms},
+                            {"hold_seconds", planned.count()},
+                            {"termination", to_string(seen_.termination)}});
+    say(std::format("The session ended before the hold completed ({} after {} ms)", to_string(seen_.termination),
+                    seen_.held_ms));
+    return;
+  }
+  if (woke == Woke::stopped) {
+    seen_.termination = Termination::interrupted;
+    note("hold_interrupted", {{"held_ms", seen_.held_ms}, {"hold_seconds", planned.count()}});
+    broker_logout(engine, "interrupted");
+    return;
+  }
+
+  seen_.hold_completed = true;
+  seen_.hold_completed_id = note("hold_completed", {{"held_ms", seen_.held_ms}, {"hold_seconds", planned.count()}});
+  enter(State::hold_completed);
+  say("Hold completed");
+
+  // The broker ends the session and waits, at most the logout timeout, for
+  // the initiator's answer. QuickFIX may end an unanswered Logout sooner.
+  enter(State::closing);
+  broker_asked_logout_ = true;
+  if (const auto asked = engine.logout("hold completed"); !asked) {
+    note("broker_logout_failed", {{"detail", asked.error()}});
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = std::format("the broker could not end the session: {}", asked.error());
+    return;
+  }
+  note("broker_logout_requested", {{"reason", "hold completed"}});
+  (void)await(engine, [&] { return !engine.logged_on(); }, after(config.timeouts.logout), nullptr);
+  const auto counters = engine.counters();
+  const bool orderly = counters.logouts_received > 0 && !engine.logged_on();
+  // D-5: hold_completed only when the session also ended in order; a
+  // technical end after the hold is reported as itself.
+  seen_.termination = orderly ? Termination::hold_completed : ended_by(counters, broker_asked_logout_);
+  if (!orderly && engine.logged_on()) {
+    note("logout_unanswered", {{"logout_timeout_s", config.timeouts.logout.count()}});
+    say("The initiator did not answer the Logout in time");
+    return;
+  }
+  seen_.close_id = note("session_closed", {{"session_ended_by", session_ended_by(counters, broker_asked_logout_)}});
+  say(orderly ? "Session closed: the initiator answered the Logout" : "Session closed without a Logout answer");
+}
+
 void Run::session(fixtures::BrokerEngine &engine) {
   const auto &config = options_.config;
 
@@ -794,6 +860,10 @@ void Run::session(fixtures::BrokerEngine &engine) {
   seen_.logon_id = note("session_established", logon);
   enter(State::session_established);
   say("Session established");
+  if (config.profile.kind == ProfileKind::session_only) {
+    hold(engine);
+    return;
+  }
   enter(State::waiting_order);
   say("Waiting for order");
 
@@ -890,6 +960,40 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
   if (seen_.logon_id == 0) {
     return;
   }
+  const auto nothing_rejected = [&] {
+    const auto rejects = counters.session_rejects_sent + counters.session_rejects_received
+                       + counters.business_rejects_sent + counters.business_rejects_received;
+    add(CheckKind::invariant, "protocol.nothing_was_rejected",
+        "neither side rejected a message, and no unsupported message was sent",
+        rejects == 0 && counters.unsupported_messages_in == 0,
+        std::format("session rejects sent={} received={} business rejects sent={} received={} "
+                    "unsupported={}",
+                    counters.session_rejects_sent, counters.session_rejects_received,
+                    counters.business_rejects_sent, counters.business_rejects_received,
+                    counters.unsupported_messages_in),
+        {});
+  };
+  if (config.profile.kind == ProfileKind::session_only) {
+    // F-09: established (above), held, and closed in order are three
+    // separate results. Evidence first: any of them missing is ERROR.
+    const auto planned = config.profile.hold.count();
+    add(CheckKind::evidence, "session.hold_completed",
+        std::format("the session stayed established for the planned {} s", planned), seen_.hold_completed,
+        seen_.hold_completed ? std::format("held {} ms", seen_.held_ms)
+                             : std::format("the session ended after {} ms ({})", seen_.held_ms,
+                                           to_string(seen_.termination)),
+        {seen_.hold_started_id, seen_.hold_completed_id});
+    add(CheckKind::evidence, "session.closed_orderly",
+        "the session ended with the initiator's Logout, not a lost connection",
+        counters.logouts_received > 0,
+        std::string{session_ended_by(counters, broker_asked_logout_)}, {seen_.close_id});
+    add(CheckKind::invariant, "session.no_application_messages",
+        "the initiator sent no application message: session-only executes nothing",
+        counters.app_messages_in == 0,
+        std::format("application messages received={}", counters.app_messages_in), {});
+    nothing_rejected();
+    return;
+  }
   add(CheckKind::evidence, "serve.order_received", "a NewOrderSingle reached the broker",
       seen_.first.has_value(),
       seen_.first ? "received" : std::format("none; the run ended by {}", to_string(seen_.termination)),
@@ -949,17 +1053,18 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
       std::format("second orders={} repeated deliveries={}", seen_.second_orders,
                   seen_.repeated_deliveries),
       {});
-  const auto rejects = counters.session_rejects_sent + counters.session_rejects_received
-                     + counters.business_rejects_sent + counters.business_rejects_received;
-  add(CheckKind::invariant, "protocol.nothing_was_rejected",
-      "neither side rejected a message, and no unsupported message was sent",
-      rejects == 0 && counters.unsupported_messages_in == 0,
-      std::format("session rejects sent={} received={} business rejects sent={} received={} "
-                  "unsupported={}",
-                  counters.session_rejects_sent, counters.session_rejects_received,
-                  counters.business_rejects_sent, counters.business_rejects_received,
-                  counters.unsupported_messages_in),
-      {});
+  nothing_rejected();
+}
+
+json Run::hold_json() const {
+  if (options_.config.profile.kind != ProfileKind::session_only) {
+    return nullptr;
+  }
+  return json{{"planned_seconds", options_.config.profile.hold.count()},
+              {"held_ms", seen_.held_ms},
+              {"completed", seen_.hold_completed},
+              {"meaning", "completed: the session stayed established for the whole planned period. "
+                          "It says nothing of the external application's business logic"}};
 }
 
 json Run::refusal_json() const {
@@ -1070,7 +1175,9 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
       {"order", order},
       {"later_orders", seen_.later_orders},
       {"refusal", refusal_json()},
+      {"hold", hold_json()},
       {"mandatory_reports",
+       options_.config.profile.kind == ProfileKind::session_only ? json::array() :
        json::array({json{{"report", "New"},
                          {"exec_id", ack_exec_id_},
                          {"hand_off", to_string(seen_.ack_hand_off)},
@@ -1106,6 +1213,10 @@ std::vector<std::string> Run::warnings(Status status) const {
         "session. The time elapsing is not evidence that the reports were processed",
         options_.config.timeouts.logout.count()));
   }
+  if (options_.config.profile.kind == ProfileKind::session_only && status == Status::pass) {
+    out.emplace_back("session-only shows that a FIX session was established, held and closed; it "
+                     "says nothing of the external application's business logic");
+  }
   if (text_.any()) {
     out.emplace_back("some text from the wire was not well-formed UTF-8, contained control "
                      "characters or was too long; it is shown escaped or cut in the artifacts "
@@ -1119,11 +1230,11 @@ std::vector<std::string> Run::warnings(Status status) const {
   return out;
 }
 
-std::string summarise(Status status, const std::vector<Check> &checks, Termination termination) {
+std::string summarise(Status status, const std::vector<Check> &checks, Termination termination,
+                      std::string_view profile) {
   switch (status) {
   case Status::pass:
-    return std::format("serve: the simulator completed new-then-fill (ended by {})",
-                       to_string(termination));
+    return std::format("serve: the simulator completed {} (ended by {})", profile, to_string(termination));
   case Status::fail: {
     const auto violated = std::ranges::find_if(
         checks, [](const Check &c) { return c.kind == CheckKind::invariant && !c.satisfied; });
@@ -1171,6 +1282,9 @@ ServeOutcome Run::execute() {
         model::OrderIdentity{.order_id = order_id_, .ack_exec_id = ack_exec_id_},
         admission(config.profile));
 
+    if (config.profile.kind == ProfileKind::session_only) {
+      engine.take_no_application_messages();
+    }
     if (!config_written) {
       seen_.termination = Termination::internal_error;
       seen_.internal_error = std::format("config.json could not be written: {}", config_written.error());
@@ -1210,7 +1324,7 @@ ServeOutcome Run::execute() {
                           finished ? std::format("{} events recorded", journal_.events_recorded())
                                    : finished.error());
   outcome.simulator = experiment::classify(outcome.checks);
-  outcome.summary = summarise(outcome.simulator, outcome.checks, seen_.termination);
+  outcome.summary = summarise(outcome.simulator, outcome.checks, seen_.termination, config.profile.name);
   if (!seen_.internal_error.empty() && outcome.simulator == Status::error) {
     outcome.summary = std::format("serve: {}", seen_.internal_error);
   }
@@ -1258,6 +1372,7 @@ std::string_view to_string(Termination termination) noexcept {
   case Termination::profile_violation:          return "profile_violation";
   case Termination::internal_error:             return "internal_error";
   case Termination::interrupted:                return "interrupted";
+  case Termination::hold_completed:             return "hold_completed";
   }
   return "unknown";
 }

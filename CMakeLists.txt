@@ -143,7 +143,7 @@ install(DIRECTORY cmake/patches/quickfix/
   DESTINATION "${CMAKE_INSTALL_DOCDIR}/quickfix-patches" COMPONENT faulthex)
 # What a developer with only the installed kit needs to start `faulthex serve`.
 install(FILES docs/serve.md docs/order-model.md DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT faulthex)
-install(FILES examples/serve/new-then-fill.json
+install(FILES examples/serve/new-then-fill.json examples/serve/session-only.json
   DESTINATION "${CMAKE_INSTALL_DOCDIR}/examples/serve" COMPONENT faulthex)
 
 if(FAULTHEX_BUILD_TESTING)

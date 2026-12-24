@@ -258,3 +258,114 @@ TEST_CASE("a file that cannot be read is a configuration error", "[serve][config
   const auto directory = load_config(std::filesystem::temp_directory_path());
   REQUIRE_FALSE(directory.has_value());
 }
+
+// ---------------------------------------------------------------------------
+// P1.1.1: the session-only profile
+// ---------------------------------------------------------------------------
+
+namespace {
+
+json session_only() {
+  auto document = example();
+  document["profile"] = json{{"name", "session-only"}, {"hold_seconds", 30}};
+  document["timeouts_seconds"] = json{{"logon", 600}, {"logout", 10}};
+  return document;
+}
+
+} // namespace
+
+TEST_CASE("session-only: the profile needs no order parameters", "[serve][config][p1.1.1]") {
+  const auto config = parse_config(session_only().dump());
+  REQUIRE(config.has_value());
+  CHECK(config->profile.name == "session-only");
+  CHECK(config->profile.kind == faulthex::serve::ProfileKind::session_only);
+  CHECK(config->profile.hold.count() == 30);
+  CHECK(config->timeouts.logon.count() == 600);
+  CHECK(config->timeouts.logout.count() == 10);
+  CHECK(config->timeouts.order.count() == 0);
+  // Recorded in its own shape, and it parses back to the same thing.
+  const auto normalized = json::parse(normalized_json(*config));
+  CHECK(normalized == session_only());
+  const auto again = parse_config(normalized.dump());
+  REQUIRE(again.has_value());
+  CHECK(normalized_json(*again) == normalized_json(*config));
+}
+
+TEST_CASE("session-only: the shipped example is accepted", "[serve][config][p1.1.1]") {
+  const std::filesystem::path file =
+      std::filesystem::path{FAULTHEX_SOURCE_DIR} / "examples" / "serve" / "session-only.json";
+  const auto config = load_config(file);
+  REQUIRE(config.has_value());
+  CHECK(config->profile.kind == faulthex::serve::ProfileKind::session_only);
+}
+
+TEST_CASE("session-only: parameters of the other profile are unknown here, and none is missing",
+          "[serve][config][p1.1.1]") {
+  struct Case {
+    const char *name;
+    json document;
+    const char *parameter;
+    const char *message;
+  };
+  auto with_order = session_only();
+  with_order["timeouts_seconds"]["order"] = 600;
+  auto with_accept = session_only();
+  with_accept["profile"]["accept"] = example()["profile"]["accept"];
+  auto with_price = session_only();
+  with_price["profile"]["fill_price"] = "100.00";
+  auto no_hold = session_only();
+  no_hold["profile"].erase("hold_seconds");
+  auto no_logout = session_only();
+  no_logout["timeouts_seconds"].erase("logout");
+  auto hold_in_other = example();
+  hold_in_other["profile"]["hold_seconds"] = 30;
+  for (const auto &c : {Case{"order timeout", with_order, "timeouts_seconds.order", "is not a known parameter"},
+                        Case{"accept rules", with_accept, "profile.accept", "is not a known parameter"},
+                        Case{"fill price", with_price, "profile.fill_price", "is not a known parameter"},
+                        Case{"no hold", no_hold, "profile.hold_seconds", "is required"},
+                        Case{"no logout", no_logout, "timeouts_seconds.logout", "is required"},
+                        Case{"hold in new-then-fill", hold_in_other, "profile.hold_seconds",
+                             "is not a known parameter"}}) {
+    CAPTURE(c.name);
+    const auto error = refusal(c.document);
+    CHECK(error.parameter == c.parameter);
+    CHECK(error.message == c.message);
+  }
+}
+
+TEST_CASE("session-only: hold_seconds is a bounded integer", "[serve][config][p1.1.1]") {
+  for (const auto &value : {json(0), json(-1), json(86'401), json(9'223'372'036'854'775'807LL),
+                            json(18'446'744'073'709'551'615ULL)}) {
+    CAPTURE(value);
+    auto document = session_only();
+    document["profile"]["hold_seconds"] = value;
+    const auto error = refusal(document);
+    CHECK(error.parameter == "profile.hold_seconds");
+    CHECK(error.message == "must be between 1 and 86400");
+  }
+  for (const auto &value : {json(30.0), json("30"), json(true), json(nullptr)}) {
+    CAPTURE(value);
+    auto document = session_only();
+    document["profile"]["hold_seconds"] = value;
+    const auto error = refusal(document);
+    CHECK(error.parameter == "profile.hold_seconds");
+    CHECK(error.message == "must be an integer");
+  }
+  for (const auto value : {1, 86'400}) {
+    auto document = session_only();
+    document["profile"]["hold_seconds"] = value;
+    document["timeouts_seconds"]["logout"] = value;
+    const auto config = parse_config(document.dump());
+    REQUIRE(config.has_value());
+    CHECK(config->profile.hold.count() == value);
+  }
+}
+
+TEST_CASE("an unknown profile names both profiles", "[serve][config][p1.1.1]") {
+  auto document = example();
+  document["profile"]["name"] = "partial-fill";
+  const auto error = refusal(document);
+  CHECK(error.parameter == "profile.name");
+  CHECK(error.message.find("'new-then-fill'") != std::string::npos);
+  CHECK(error.message.find("'session-only'") != std::string::npos);
+}

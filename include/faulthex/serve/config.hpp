@@ -32,8 +32,12 @@ struct SessionConfig {
 
 struct Timeouts {
   std::chrono::seconds logon{};  ///< from listening to Logon
-  std::chrono::seconds order{};  ///< from Logon to the first order
-  std::chrono::seconds logout{}; ///< from Filled to the initiator's Logout
+  /// new-then-fill: from Logon to the first order. Zero for session-only,
+  /// which takes no order and has no such timeout in its configuration.
+  std::chrono::seconds order{};
+  /// new-then-fill: from Filled to the initiator's Logout.
+  /// session-only: from the broker's Logout to the initiator's answer.
+  std::chrono::seconds logout{};
 };
 
 struct ServeConfig {

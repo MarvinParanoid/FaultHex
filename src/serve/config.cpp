@@ -9,6 +9,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace faulthex::serve {
@@ -228,6 +229,70 @@ std::expected<json, ConfigError> parse_strict(std::string_view text) {
   return document;
 }
 
+
+/// The profile block of new-then-fill: accept rules and the fill price.
+std::expected<void, ConfigError> parse_new_then_fill(const json &profile, ServeConfig &config) {
+  if (auto ok = exact_keys(profile, "profile", {"name", "accept", "fill_price"}); !ok) {
+    return std::unexpected(ok.error());
+  }
+  config.profile.name = std::string{kNewThenFill};
+  config.profile.kind = ProfileKind::new_then_fill;
+  const json &accept = profile["accept"];
+  if (auto ok = exact_keys(accept, "profile.accept", {"sides", "ord_types", "max_qty"}); !ok) {
+    return std::unexpected(ok.error());
+  }
+  const auto sides = choices_at(accept["sides"], "profile.accept.sides", {"buy"});
+  if (!sides) {
+    return std::unexpected(sides.error());
+  }
+  config.profile.accept.sides = {model::Side::Buy};
+  const auto types =
+      choices_at(accept["ord_types"], "profile.accept.ord_types", {"market", "limit"});
+  if (!types) {
+    return std::unexpected(types.error());
+  }
+  config.profile.accept.ord_types.clear();
+  for (const auto &t : *types) {
+    config.profile.accept.ord_types.insert(t == "market" ? model::OrdType::Market
+                                                         : model::OrdType::Limit);
+  }
+  const auto max_qty = quantity_at(accept["max_qty"], "profile.accept.max_qty");
+  if (!max_qty) {
+    return std::unexpected(max_qty.error());
+  }
+  config.profile.accept.max_qty = *max_qty;
+  const auto fill_price = price_at(profile["fill_price"], "profile.fill_price");
+  if (!fill_price) {
+    return std::unexpected(fill_price.error());
+  }
+  config.profile.fill_price = *fill_price;
+  // The largest order the profile accepts must have a cost the ledger can
+  // hold, or the run would accept an order it then cannot execute.
+  if (!model::notional(*max_qty, *fill_price)) {
+    return bad("profile.accept.max_qty",
+               std::format("max_qty {} at fill_price {} is beyond the supported cost range",
+                           *max_qty, fill_price->to_string()));
+  }
+  return {};
+}
+
+/// The profile block of session-only: the planned period, nothing else.
+std::expected<void, ConfigError> parse_session_only(const json &profile, ServeConfig &config) {
+  if (auto ok = exact_keys(profile, "profile", {"name", "hold_seconds"}); !ok) {
+    return std::unexpected(ok.error());
+  }
+  config.profile.name = std::string{kSessionOnly};
+  config.profile.kind = ProfileKind::session_only;
+  config.profile.accept = {};
+  config.profile.fill_price = {};
+  const auto hold = integer_at(profile["hold_seconds"], "profile.hold_seconds", 1, kMaxTimeoutSeconds);
+  if (!hold) {
+    return std::unexpected(hold.error());
+  }
+  config.profile.hold = std::chrono::seconds{*hold};
+  return {};
+}
+
 } // namespace
 
 std::expected<ServeConfig, ConfigError> parse_config(std::string_view text) {
@@ -288,65 +353,48 @@ std::expected<ServeConfig, ConfigError> parse_config(std::string_view text) {
   config.session.check_latency = *latency;
 
   // --- profile -----------------------------------------------------------
+  // The profile's name decides which keys the rest of the file must have:
+  // nothing a profile does not use may be required of it, and nothing it
+  // does not use is accepted either.
   const json &profile = root["profile"];
-  if (auto ok = exact_keys(profile, "profile", {"name", "accept", "fill_price"}); !ok) {
-    return std::unexpected(ok.error());
+  if (!profile.is_object()) {
+    return bad("profile", "must be an object");
+  }
+  if (!profile.contains("name")) {
+    return bad("profile.name", "is required");
   }
   const auto name = string_at(profile["name"], "profile.name");
   if (!name) {
     return std::unexpected(name.error());
   }
-  if (*name != kNewThenFill) {
-    return bad("profile.name", std::format("'{}' is not a known profile; the only one is '{}'",
-                                           *name, kNewThenFill));
-  }
-  config.profile.name = *name;
-  const json &accept = profile["accept"];
-  if (auto ok = exact_keys(accept, "profile.accept", {"sides", "ord_types", "max_qty"}); !ok) {
-    return std::unexpected(ok.error());
-  }
-  const auto sides = choices_at(accept["sides"], "profile.accept.sides", {"buy"});
-  if (!sides) {
-    return std::unexpected(sides.error());
-  }
-  config.profile.accept.sides = {model::Side::Buy};
-  const auto types =
-      choices_at(accept["ord_types"], "profile.accept.ord_types", {"market", "limit"});
-  if (!types) {
-    return std::unexpected(types.error());
-  }
-  config.profile.accept.ord_types.clear();
-  for (const auto &t : *types) {
-    config.profile.accept.ord_types.insert(t == "market" ? model::OrdType::Market
-                                                         : model::OrdType::Limit);
-  }
-  const auto max_qty = quantity_at(accept["max_qty"], "profile.accept.max_qty");
-  if (!max_qty) {
-    return std::unexpected(max_qty.error());
-  }
-  config.profile.accept.max_qty = *max_qty;
-  const auto fill_price = price_at(profile["fill_price"], "profile.fill_price");
-  if (!fill_price) {
-    return std::unexpected(fill_price.error());
-  }
-  config.profile.fill_price = *fill_price;
-  // The largest order the profile accepts must have a cost the ledger can
-  // hold, or the run would accept an order it then cannot execute.
-  if (!model::notional(*max_qty, *fill_price)) {
-    return bad("profile.accept.max_qty",
-               std::format("max_qty {} at fill_price {} is beyond the supported cost range",
-                           *max_qty, fill_price->to_string()));
+  if (*name == kNewThenFill) {
+    if (auto ok = parse_new_then_fill(profile, config); !ok) {
+      return std::unexpected(ok.error());
+    }
+  } else if (*name == kSessionOnly) {
+    if (auto ok = parse_session_only(profile, config); !ok) {
+      return std::unexpected(ok.error());
+    }
+  } else {
+    return bad("profile.name", std::format("'{}' is not a known profile; known profiles are '{}' and '{}'",
+                                           *name, kNewThenFill, kSessionOnly));
   }
 
   // --- timeouts ----------------------------------------------------------
+  const bool takes_orders = config.profile.kind == ProfileKind::new_then_fill;
   const json &timeouts = root["timeouts_seconds"];
-  if (auto ok = exact_keys(timeouts, "timeouts_seconds", {"logon", "order", "logout"}); !ok) {
-    return std::unexpected(ok.error());
+  const auto keys_ok = takes_orders
+                           ? exact_keys(timeouts, "timeouts_seconds", {"logon", "order", "logout"})
+                           : exact_keys(timeouts, "timeouts_seconds", {"logon", "logout"});
+  if (!keys_ok) {
+    return std::unexpected(keys_ok.error());
   }
-  for (const auto &[key, target_field] :
-       {std::pair<const char *, std::chrono::seconds *>{"logon", &config.timeouts.logon},
-        std::pair<const char *, std::chrono::seconds *>{"order", &config.timeouts.order},
-        std::pair<const char *, std::chrono::seconds *>{"logout", &config.timeouts.logout}}) {
+  std::vector<std::pair<const char *, std::chrono::seconds *>> wanted{
+      {"logon", &config.timeouts.logon}, {"logout", &config.timeouts.logout}};
+  if (takes_orders) {
+    wanted.insert(wanted.begin() + 1, {"order", &config.timeouts.order});
+  }
+  for (const auto &[key, target_field] : wanted) {
     const auto seconds =
         integer_at(timeouts[key], join("timeouts_seconds", key), 1, kMaxTimeoutSeconds);
     if (!seconds) {
@@ -380,6 +428,20 @@ std::expected<ServeConfig, ConfigError> load_config(const std::filesystem::path 
 }
 
 std::string normalized_json(const ServeConfig &config) {
+  json session{{"begin_string", config.session.begin_string},
+               {"sender_comp_id", config.session.sender_comp_id},
+               {"target_comp_id", config.session.target_comp_id},
+               {"listen_port", config.session.listen_port},
+               {"allow_user_defined_fields", config.session.allow_user_defined_fields},
+               {"check_latency", config.session.check_latency}};
+  if (config.profile.kind == ProfileKind::session_only) {
+    const json out{
+        {"session", session},
+        {"profile", {{"name", config.profile.name}, {"hold_seconds", config.profile.hold.count()}}},
+        {"timeouts_seconds",
+         {{"logon", config.timeouts.logon.count()}, {"logout", config.timeouts.logout.count()}}}};
+    return out.dump(2);
+  }
   json sides = json::array();
   for (const auto side : config.profile.accept.sides) {
     if (side == model::Side::Buy) {
@@ -391,13 +453,7 @@ std::string normalized_json(const ServeConfig &config) {
     types.push_back(type == model::OrdType::Market ? "market" : "limit");
   }
   const json out{
-      {"session",
-       {{"begin_string", config.session.begin_string},
-        {"sender_comp_id", config.session.sender_comp_id},
-        {"target_comp_id", config.session.target_comp_id},
-        {"listen_port", config.session.listen_port},
-        {"allow_user_defined_fields", config.session.allow_user_defined_fields},
-        {"check_latency", config.session.check_latency}}},
+      {"session", session},
       {"profile",
        {{"name", config.profile.name},
         {"accept",

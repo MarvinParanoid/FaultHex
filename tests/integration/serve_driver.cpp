@@ -1,8 +1,9 @@
 // faulthex_serve_driver -- the other end of `faulthex serve`, as a separate
 // process. Test-only: never installed, never started by serve.
 //
-//   faulthex_serve_driver config FILE [--logout-timeout S]
-//       Writes a serve configuration for a free loopback port.
+//   faulthex_serve_driver config FILE [--logout-timeout S] [--session-only HOLD]
+//       Writes a serve configuration for a free loopback port: new-then-fill,
+//       or session-only holding the session HOLD seconds.
 //
 //   faulthex_serve_driver drive --scenario NAME --run DIR --work DIR --dictionary FILE
 //       Reads the output of `faulthex serve` on stdin (a pipe). When serve
@@ -12,6 +13,10 @@
 //       output to the end. Then it checks the terminal output and the run's
 //       summary.json against what it saw on the wire. Exit 0 only if every
 //       check held; every failed check is printed.
+//       Scenarios: market, limit, second (PASS); refused (an order above
+//       max_qty: the initiator reads the ExecutionReport Rejected itself;
+//       serve's verdict is FAIL); session-only (no order: the initiator stays
+//       logged on until the broker ends the session; PASS).
 //
 // It reads stdin to the end whatever happens, so serve never writes into a
 // closed pipe. The CLI's own exit code is checked by the caller.
@@ -100,15 +105,24 @@ int write_config(std::span<char *> args) {
     return 64;
   }
   int logout_timeout = 30;
-  if (args.size() == 3 && std::string_view{args[1]} == "--logout-timeout") {
-    logout_timeout = std::stoi(args[2]);
+  int hold = 0;
+  for (std::size_t i = 1; i + 1 < args.size(); i += 2) {
+    const std::string_view flag{args[i]};
+    if (flag == "--logout-timeout") {
+      logout_timeout = std::stoi(args[i + 1]);
+    } else if (flag == "--session-only") {
+      hold = std::stoi(args[i + 1]);
+    } else {
+      std::println(stderr, "config: unknown option {}", flag);
+      return 64;
+    }
   }
   const auto port = faulthex::fixtures::reserve_ephemeral_port();
   if (!port) {
     std::println(stderr, "config: no free port: {}", port.error());
     return 2;
   }
-  const json document{
+  json document{
       {"session",
        {{"begin_string", "FIX.4.4"},
         {"sender_comp_id", faulthex::test::kSimBroker},
@@ -121,6 +135,10 @@ int write_config(std::span<char *> args) {
         {"accept", {{"sides", {"buy"}}, {"ord_types", {"market", "limit"}}, {"max_qty", "1000"}}},
         {"fill_price", "100.00"}}},
       {"timeouts_seconds", {{"logon", 60}, {"order", 60}, {"logout", logout_timeout}}}};
+  if (hold > 0) {
+    document["profile"] = {{"name", "session-only"}, {"hold_seconds", hold}};
+    document["timeouts_seconds"] = {{"logon", 60}, {"logout", logout_timeout}};
+  }
   std::ofstream(std::filesystem::path{args[0]}) << document.dump(2) << '\n';
   return 0;
 }
@@ -178,11 +196,143 @@ bool printed(const std::vector<std::string> &transcript, std::string_view text) 
   return false;
 }
 
+/// Waits for serve's "Listening" line; the port it names.
+std::optional<std::uint16_t> wait_listening(std::vector<std::string> &transcript, Checks &checks) {
+  std::optional<std::uint16_t> port;
+  while (const auto line = next_line(transcript)) {
+    if (line->starts_with("Listening: 127.0.0.1:")) {
+      port = static_cast<std::uint16_t>(std::stoi(line->substr(std::string_view{"Listening: 127.0.0.1:"}.size())));
+      break;
+    }
+  }
+  checks.expect(port.has_value(), "serve printed 'Listening: 127.0.0.1:<port>'");
+  return port;
+}
+
+json read_summary(const std::filesystem::path &run, Checks &checks) {
+  try {
+    std::ifstream in(run / "summary.json");
+    return json::parse(in);
+  } catch (const std::exception &e) {
+    checks.expect(false, std::format("summary.json readable: {}", e.what()));
+    return nullptr;
+  }
+}
+
+/// session-only: log on, say nothing, and let the broker end the session.
+int drive_session_only(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::size_t app_received = 0;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start();
+    checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
+    // serve exits once the hold is over and the Logout answered.
+    while (next_line(transcript)) {
+    }
+    app_received = initiator.received().size();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(app_received, std::size_t{0}, "application messages received");
+  for (const char *line : {"Mode: serve", "Profile: session-only", "Hold completed", "Termination: hold_completed",
+                           "Simulator result: PASS", "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    checks.equal(summary.at("status").get<std::string>(), std::string{"pass"}, "summary status");
+    checks.equal(summary.at("profile").get<std::string>(), std::string{"session-only"}, "profile");
+    checks.expect(summary.at("hold").at("completed").get<bool>(), "hold completed");
+    checks.equal(summary.at("termination").at("reason").get<std::string>(), std::string{"hold_completed"},
+                 "termination");
+    checks.equal(summary.at("termination").at("session_ended_by").get<std::string>(),
+                 std::string{"broker_logout_answered"}, "session ended by");
+    checks.equal(summary.at("session").at("counters").at("app_messages_in").get<std::size_t>(), std::size_t{0},
+                 "application messages in");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+    checks.expect(summary.at("mandatory_reports").empty(), "no mandatory reports");
+  }
+  return checks.report();
+}
+
+/// refused: an order above max_qty; the initiator reads the reject itself.
+int drive_refused(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::vector<FIX::Message> received;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start();
+    checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
+    auto order = faulthex::test::synthetic_order("SYN-ORD-0999", "SYNX", "1001");
+    faulthex::test::add_parties(order);
+    checks.expect(initiator.send(order), "the order was sent");
+    checks.expect(initiator.wait_app(1, kWait), "an answer arrived");
+    while (next_line(transcript)) { // serve logs out after the reject and exits
+    }
+    received = initiator.received();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(received.size(), std::size_t{1}, "messages received");
+  std::string wire_exec_id;
+  if (received.size() == 1) {
+    const auto reject = faulthex::test::read_reject(received[0]);
+    checks.expect(reject.has_value(), reject ? "read as a reject" : reject.error());
+    if (reject) {
+      checks.equal(reject->cl_ord_id, std::string{"SYN-ORD-0999"}, "reject 11");
+      checks.equal(reject->order_id, std::string{"NONE"}, "reject 37");
+      checks.equal(reject->ord_rej_reason, std::int64_t{3}, "reject 103");
+      checks.equal(reject->text, std::string{"quantity_above_max"}, "reject 58");
+      wire_exec_id = reject->exec_id;
+    }
+    for (const int tag : {1, 38, 453}) {
+      checks.equal(tag_text(received[0], tag), std::string{"<absent>"}, std::format("tag {} not echoed", tag));
+    }
+  }
+  for (const char *line : {"Mode: serve", "Order refused: quantity_above_max (OrderQty 1001 is above max_qty 1000)",
+                           "Rejection issued: ExecutionReport Rejected (OrdRejReason=3)",
+                           "Termination: profile_violation", "Simulator result: FAIL",
+                           "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    checks.equal(summary.at("status").get<std::string>(), std::string{"fail"}, "summary status");
+    checks.equal(summary.at("refusal").at("form").get<std::string>(), std::string{"execution_report_rejected"},
+                 "refusal form");
+    checks.equal(summary.at("refusal").at("exec_id").get<std::string>(), wire_exec_id, "refusal ExecID = wire");
+    checks.equal(summary.at("refusal").at("hand_off").get<std::string>(), std::string{"handed_to_session"},
+                 "refusal hand_off");
+    checks.expect(!summary.at("broker_ledger").at("order_accepted").get<bool>(), "nothing accepted");
+    checks.equal(summary.at("broker_ledger").at("applied_execution_count").get<std::size_t>(), std::size_t{0},
+                 "no execution");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+  }
+  return checks.report();
+}
+
 int drive(std::span<char *> raw) {
   const auto args = parse_drive(raw);
   if (!args) {
     std::println(stderr, "drive: --scenario --run --work --dictionary required");
     return 64;
+  }
+  if (args->scenario == "session-only") {
+    return drive_session_only(*args);
+  }
+  if (args->scenario == "refused") {
+    return drive_refused(*args);
   }
   const auto s = scenario(args->scenario);
   if (!s) {

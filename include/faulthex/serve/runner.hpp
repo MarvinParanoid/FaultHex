@@ -40,6 +40,11 @@ enum class Termination : std::uint8_t {
   profile_violation,          ///< the initiator sent something the profile refuses
   internal_error,             ///< the simulator itself could not continue
   interrupted,                ///< stopped by a signal before the run completed
+  /// session-only: the planned hold completed and the initiator answered the
+  /// broker's Logout. A technical failure after the hold is reported as
+  /// itself (connection_lost, broker_initiated_logout); that the hold
+  /// completed then stays in the evidence (D-5).
+  hold_completed,
 };
 [[nodiscard]] std::string_view to_string(Termination termination) noexcept;
 

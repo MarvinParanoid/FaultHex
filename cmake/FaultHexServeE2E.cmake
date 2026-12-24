@@ -8,8 +8,12 @@
 #
 # Usage:
 #   cmake -DFAULTHEX=<faulthex> -DDRIVER=<faulthex_serve_driver>
-#         -DDICTIONARY=<FIX44.xml> -DSCENARIO=<market|limit|second>
+#         -DDICTIONARY=<FIX44.xml>
+#         -DSCENARIO=<market|limit|second|refused|session-only>
 #         -DRUN_ROOT=<dir> -P FaultHexServeE2E.cmake
+#
+# serve's expected exit code and verdict follow from the scenario: refused is
+# FAIL (exit 1), every other scenario PASS (exit 0). The driver must exit 0.
 
 foreach(var FAULTHEX DRIVER DICTIONARY SCENARIO RUN_ROOT)
   if(NOT DEFINED ${var})
@@ -25,7 +29,17 @@ set(config "${RUN_ROOT}/serve config.json")
 set(run "${RUN_ROOT}/serve run")
 set(work "${RUN_ROOT}/initiator")
 
-execute_process(COMMAND "${DRIVER}" config "${config}" RESULT_VARIABLE config_rc)
+set(config_args)
+set(expected_codes "0;0")
+set(expected_status "pass")
+if(SCENARIO STREQUAL "session-only")
+  set(config_args --session-only 2)
+elseif(SCENARIO STREQUAL "refused")
+  set(expected_codes "1;0")
+  set(expected_status "fail")
+endif()
+
+execute_process(COMMAND "${DRIVER}" config "${config}" ${config_args} RESULT_VARIABLE config_rc)
 if(NOT config_rc STREQUAL "0")
   message(FATAL_ERROR "the driver could not write a configuration (${config_rc})")
 endif()
@@ -41,10 +55,10 @@ execute_process(
 )
 
 message(STATUS "exit codes (serve;driver): ${exit_codes}")
-if(NOT exit_codes STREQUAL "0;0")
+if(NOT exit_codes STREQUAL expected_codes)
   message(STATUS "driver output:\n${out}")
   message(STATUS "stderr:\n${err}")
-  message(FATAL_ERROR "expected exit codes 0;0 (serve PASS; driver checks held), got ${exit_codes}")
+  message(FATAL_ERROR "expected exit codes ${expected_codes} (serve ${expected_status}; driver checks held), got ${exit_codes}")
 endif()
 
 # The driver's own verdict, besides its exit code: it prints every check
@@ -60,6 +74,6 @@ message(STATUS "driver: DRIVER PASS; serve printed ${transcript_lines} lines")
 file(READ "${run}/summary.json" summary_text)
 string(JSON status GET "${summary_text}" "status")
 string(JSON external GET "${summary_text}" "external_business" "status")
-if(NOT status STREQUAL "pass" OR NOT external STREQUAL "not_evaluated")
+if(NOT status STREQUAL expected_status OR NOT external STREQUAL "not_evaluated")
   message(FATAL_ERROR "summary.json says status '${status}', external_business '${external}'")
 endif()

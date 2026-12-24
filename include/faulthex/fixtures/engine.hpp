@@ -160,6 +160,11 @@ public:
   /// Starts the acceptor and returns the port the OS actually bound, read
   /// back from the acceptor rather than assumed from the configuration.
   [[nodiscard]] std::uint16_t start();
+  /// Takes no application message at all, a NewOrderSingle included: each
+  /// is counted as unsupported and answered by QuickFIX with a
+  /// BusinessMessageReject (380=3). For a session-only run; call before
+  /// start().
+  void take_no_application_messages() { orders_supported_ = false; }
   void stop();
 
   /// Accepts the order received so far and sends its acknowledgement.
@@ -260,6 +265,8 @@ private:
   std::optional<LogonDetails> logon_;
   bool logged_on_{};
   std::uint64_t generation_{};
+  /// Set before start() and only read by callbacks after it.
+  bool orders_supported_{true};
 };
 
 /// A started broker and the port it is listening on.
