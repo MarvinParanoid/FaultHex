@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "description": "The serve stability matrix, the same on Linux and Windows. Synthetic sessions on 127.0.0.1 only. runs.release / runs.asan: how many runs of each series a Release or a sanitizer build gets.",
+  "series": [
+    {
+      "name": "serve-market",
+      "kind": "e2e",
+      "scenario": "market",
+      "expect": {"exit": [0, 0], "status": "pass", "termination": "initiator_logout"},
+      "runs": {"release": 50, "asan": 20}
+    },
+    {
+      "name": "serve-limit",
+      "kind": "e2e",
+      "scenario": "limit",
+      "expect": {"exit": [0, 0], "status": "pass", "termination": "initiator_logout"},
+      "runs": {"release": 20, "asan": 10}
+    },
+    {
+      "name": "serve-refused",
+      "kind": "e2e",
+      "scenario": "refused",
+      "expect": {"exit": [1, 0], "status": "fail", "termination": "profile_violation"},
+      "runs": {"release": 30, "asan": 10}
+    },
+    {
+      "name": "serve-relative-out",
+      "kind": "e2e",
+      "scenario": "market",
+      "out_mode": "relative",
+      "expect": {"exit": [0, 0], "status": "pass", "termination": "initiator_logout"},
+      "runs": {"release": 20, "asan": 5}
+    },
+    {
+      "name": "serve-start-stop",
+      "kind": "start-stop",
+      "expect": {"exit": [2], "status": "error", "termination": "logon_timeout"},
+      "runs": {"release": 30, "asan": 5}
+    },
+    {
+      "name": "session-only",
+      "kind": "e2e",
+      "scenario": "session-only",
+      "expect": {"exit": [0, 0], "status": "pass", "termination": "hold_completed"},
+      "runs": {"release": 50, "asan": 20}
+    }
+  ]
+}
