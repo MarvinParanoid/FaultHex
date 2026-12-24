@@ -308,6 +308,7 @@ struct Observed {
   std::optional<fixtures::LogonDecision> logon_decision;
   /// The origin of the run's first order (SC-1, SC-2).
   fixtures::OrderOrigin origin{fixtures::OrderOrigin::confirmed};
+  std::string origin_detail;
   /// Orders that arrived in a later session than the run's first: never
   /// executed, never compared with the run's order.
   std::vector<json> outside_orders;
@@ -682,6 +683,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     const auto detail = std::format("the run's first order carried {}: a possible duplicate of an order this "
                                     "run never saw. It is not executed and not refused",
                                     flag);
+    seen_.origin_detail = detail;
     seen_.origin_id = note("order_origin_unconfirmed", {{"origin", fixtures::to_string(seen_.origin)},
                                                         {"detail", detail}});
     say(std::format("Order not executed: {}", detail));
@@ -1312,6 +1314,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
                  {"poss_dup", seen_.first->poss_dup},
                  {"poss_resend", seen_.first->poss_resend},
                  {"origin", fixtures::to_string(seen_.origin)},
+                 {"origin_detail", seen_.origin_detail.empty() ? json(nullptr) : json(seen_.origin_detail)},
                  {"origin_event_id", seen_.origin_id != 0 ? json(seen_.origin_id) : json(nullptr)},
                  {"structure", structure_json(seen_.first->body)}};
     if (seen_.first->order) {
