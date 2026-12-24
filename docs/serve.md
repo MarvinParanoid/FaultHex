@@ -176,6 +176,11 @@ new-then-fill:
 session-only:
   initializing → listening → waiting_logon → session_established
     → holding → hold_completed → closing → done
+
+both, a refused Logon:
+  initializing → listening → waiting_logon → done
+new-then-fill, a first order of unconfirmed origin:
+  … → waiting_order → closing → done
 ```
 
 `closing` is the broker ending the session itself. `done` may follow any
@@ -197,6 +202,8 @@ Every run ends with exactly one termination reason:
 | `connection_lost` | the session ended without a Logout (reconnecting and logging on again does not resume it) |
 | `profile_violation` | the first order is not one the profile takes; the broker refused it and logged out |
 | `hold_completed` | `session-only`: the session was held for the whole period and the initiator answered the broker's Logout |
+| `logon_rejected` | the run's first Logon did not agree with the new session state; refused before it was answered. See [FIX session sequence numbers](#fix-session-sequence-numbers) |
+| `unconfirmed_order_origin` | the run's first order carried `PossDupFlag=Y` or `PossResend=Y`; not executed, not refused; the broker logged out |
 | `internal_error` | the simulator itself could not continue (port in use, a send refused, …) |
 | `interrupted` | Ctrl+C or SIGTERM (on Windows also Ctrl+Break and closing the console window); artifacts are still written |
 
@@ -208,6 +215,11 @@ session itself ended: `initiator_logout`, `broker_logout_answered`,
 
 The first NewOrderSingle decides the run. It is accepted if:
 
+- it is the run's own: it arrived in the run's first FIX session, without
+  `PossDupFlag` or `PossResend` (see
+  [Order origin](#order-origin-and-the-idempotency-boundary)). This is
+  checked first; an order that fails it is neither checked against the
+  profile nor refused;
 - `ClOrdID` and `Symbol` are present and not empty;
 - `Side` is Buy (`54=1`);
 - `OrdType` is Market (`40=1`) or Limit (`40=2`) and is listed in `ord_types`;
@@ -280,20 +292,26 @@ as `correspondence` in the `later_order` event:
 | `different_order` | a different or absent `ClOrdID` | second order |
 | `unclassifiable` | a body could not be read | second order: lack of information is never taken for a repeat |
 
-A **repeated delivery** is ignored, recorded and mentioned in a warning
-(`PossDupFlag` and `PossResend` are recorded and do not change the outcome).
+A **repeated delivery** is ignored, recorded and mentioned in a warning.
+For a later order, `PossDupFlag` and `PossResend` are recorded and do not
+change the outcome. On the run's **first** order they do: see
+[Order origin](#order-origin-and-the-idempotency-boundary).
 A **second order** is not executed, and it makes the run a FAIL
 (`profile.single_order`). The event also lists `differing_fields` (the paths
 of the fields that differ, never their values) and `transact_time_differs`.
 
 The comparison covers one run only. Nothing is remembered between runs or
-processes, so a run says nothing about an order seen by another one.
+processes, so a run says nothing about an order seen by another one. An
+order from a later FIX session of the same process is never compared: it is
+not the run's (see
+[The run's lifecycle](#the-runs-lifecycle-and-the-fix-sessions)).
 
 ### Supported messages
 
 | Inbound | Handling |
 |---------|----------|
-| Logon, Logout, Heartbeat, TestRequest, ResendRequest, SequenceReset | QuickFIX's standard session handling. A ResendRequest is answered from the run's store |
+| Logon | checked against the [sequence policy](#the-sequence-policy) before QuickFIX answers it |
+| Logout, Heartbeat, TestRequest, ResendRequest, SequenceReset | QuickFIX's standard session handling. A ResendRequest is answered from the run's store |
 | Reject (`3`) | counted; the run is a FAIL |
 | NewOrderSingle (`D`) | as above |
 | BusinessMessageReject (`j`) | counted; the run is a FAIL |
@@ -310,6 +328,218 @@ Repeating groups on the order (for example `Parties` with nested
 top-level tags, which of them the simulator does not model, the number of
 entries of each group and the fields used in groups. Only the modelled fields
 have their values recorded.
+
+## FIX session sequence numbers
+
+Every run starts a **new FIX session state**, and the broker accepts a Logon
+only if it agrees with that state. This section is the contract an initiator
+has to meet. The design is in `docs/adr/0006-serve-sequence-policy.md`.
+
+### The fresh-store contract
+
+Each run creates its own QuickFIX store under `<out>/quickfix/`. Nothing is
+carried over from an earlier run or another process. When the acceptor
+starts, the broker therefore expects incoming MsgSeqNum 1 and will send
+outgoing MsgSeqNum 1. Both numbers are read from the session before the
+first connection is taken and recorded in
+`summary.json` → `session.sequence.initial`.
+
+There is no way to configure a run to continue an earlier session, and no
+permissive mode. A run that has to resume numbers from an earlier session
+is outside what `serve` supports.
+
+### The sequence policy
+
+The policy is named `strict`. It is applied to every Logon of the run, in
+the broker's `fromAdmin` callback. That is after QuickFIX's own session
+checks and before QuickFIX answers the Logon, so before it could send a
+ResendRequest. The Logon is compared with the session's **current**
+expectation. For the run's first Logon that is the fresh store's 1/1.
+
+| Logon | Decision | `reason` |
+|-------|----------|----------|
+| `34=1`, no `141` (or `141=N`) | accepted | `matches_expected` |
+| `34=1`, `141=Y` | accepted: an agreed reset, both sides start at 1 | `reset_with_seq_num_1` |
+| `34` above the expected number, no reset | **refused** | `msg_seq_num_mismatch` |
+| `141=Y` with any `34` other than 1 | **refused** | `reset_requires_seq_num_1` |
+| `789` (NextExpectedMsgSeqNum) present and not the broker's next outgoing number | **refused** | `next_expected_mismatch` |
+| `789` present and equal to it | accepted if `34`/`141` are | as above |
+| `34` absent or unreadable | **refused**; never assumed | `msg_seq_num_unreadable` |
+| the session's numbers could not be read | **refused** | `session_state_unavailable` |
+| any Logon after the run has already refused one | **refused**, even a good one | `run_already_refused` |
+
+Two kinds of Logon never reach the policy:
+
+- **`34` below the expectation.** QuickFIX refuses it itself ("MsgSeqNum too
+  low"). On a fresh store this can only be `34=0`. It is recorded as
+  `decided_by: fix_engine`, `reason: rejected_by_fix_engine`, with
+  QuickFIX's Logout text as the detail. The Logon's own values are then
+  `unavailable`, not invented.
+- **CompIDs or BeginString that do not match the configuration.** QuickFIX
+  closes the connection without telling the broker. The run sees no Logon
+  and ends with `logon_timeout`, as before.
+
+A refused Logon is answered with one Logout (`35=5`), MsgSeqNum 1, whose
+`Text` (`58`) is QuickFIX's `Rejected Logon Attempt: ` followed by the
+reason, for example:
+
+```
+Rejected Logon Attempt: MsgSeqNum 5 does not match the expected 1: each run
+starts a new FIX session state; log on with MsgSeqNum 1 or with
+ResetSeqNumFlag=Y and MsgSeqNum 1
+```
+
+Then the connection is closed. No Logon answer, no ResendRequest and no
+SequenceReset are sent, and nothing of the session is accepted. The run ends
+at once with termination `logon_rejected` and result **ERROR**, and the
+terminal says `Logon rejected: <reason>`. The FIX session was never
+established (`session_ended_by: never_established`), so nothing can have
+been executed. `session-only` behaves the same: the hold never starts.
+
+### Reset semantics
+
+`ResetSeqNumFlag=Y` (`141=Y`) is honoured only together with `34=1`. That is
+the only form in which both sides agree on the new numbers without anything
+being retransmitted. QuickFIX resets the session state, the policy confirms
+it, and the session continues from 1/1. `141=Y` is not accepted
+unconditionally: with any other MsgSeqNum it is refused. A reset requested
+later, by a SequenceReset (`35=4`), is QuickFIX's standard handling and is
+counted in `session.sequence.observed`.
+
+`serve` never resets its own numbers on Logon (`ResetOnLogon=N`). An
+initiator that wants a clean start sends the reset itself.
+
+### Persistent initiators
+
+An initiator that keeps its store between runs (for example QuickFIX with a
+`FileStore` and `ResetOnLogon=N`) logs on to its second run with the next
+number from its own store. That Logon does not agree with the new run's
+state and is refused, as above. Before this version, such a Logon was
+accepted, the broker asked for a resend, and the initiator's replayed
+messages could reach the run.
+
+Supported ways to run a persistent initiator against `serve`:
+
+- reset on Logon (`ResetOnLogon=Y` in QuickFIX, or `141=Y` with `34=1` in
+  any engine). The Logon is accepted with `reset_with_seq_num_1`;
+- clear the initiator's store before each run, so it logs on with `34=1`.
+
+Not supported: continuing an earlier session's numbers, a gap filled by
+resend at Logon, and Logons that rely on NextExpectedMsgSeqNum to skip
+numbers.
+
+### Order origin and the idempotency boundary
+
+Sequence numbers decide which session the broker takes. The **origin** of
+the run's first order decides whether that order may be executed. It is
+recorded in `summary.json` → `order.origin`:
+
+| `origin` | When | Outcome |
+|----------|------|---------|
+| `confirmed` | the first order of the run's first session, without `PossDupFlag` or `PossResend` | checked against the profile as usual |
+| `poss_dup` | the first order carries `43=Y` | **not executed, not refused**: ERROR |
+| `poss_resend` | the first order carries `97=Y` | **not executed, not refused**: ERROR |
+| `outside_run_session` | the order arrived in a later session (see below) | never the run's order; never executed |
+
+An order marked as a possible duplicate, arriving before any fresh order, is
+a copy of something this run never saw. Executing it could double an
+execution made elsewhere. Refusing it would judge an order the broker cannot
+place. So it is neither executed nor refused. The event
+`order_origin_unconfirmed` records it, `order.origin_detail` says why, the
+broker logs out, and the termination is `unconfirmed_order_origin` with
+result **ERROR**. The broker engine enforces the same rule on its own: an
+order whose origin is not confirmed cannot be accepted into its ledger.
+
+After a confirmed order has been accepted, later orders in the same session
+are handled as in [Later orders](#later-orders). A repeat with the same
+content leaves one execution, whatever its flags. A different order is a
+second order, never a second execution.
+
+The boundary is the run:
+
+- Within the run, an order already executed is never executed again, with
+  or without `43`/`97`.
+- An order from another run cannot reach this one through a resend: the
+  persistent initiator's Logon is refused before any resend could be asked
+  for.
+- A **fresh** order (`34=1` Logon, no `43`/`97`) whose ClOrdID happens to
+  equal one from an earlier run is a new order to this run and is executed.
+  Nothing is remembered between runs, and `serve` cannot know about it.
+
+### The run's lifecycle and the FIX session's
+
+A run is one process with one store. The **run's session** is the first FIX
+session established in it: the session between the run's first accepted
+Logon and its end. Only that session carries the run's order. The run ends
+when its session ends. That remains true when the initiator reconnects and
+logs on again before the process has exited.
+
+QuickFIX may accept such a later Logon if it agrees with the session's
+current numbers (the policy compares with the current expectation, so a
+reconnection continuing the numbers is accepted). The later session has no
+meaning for the run. Its Logons are counted in
+`session.sequence.later_logons`. Any order it sends is recorded in
+`summary.json` → `orders_outside_run_session` and as an
+`order_outside_run_session` event, with a warning, and is never executed.
+That holds even if the run had not yet looked for an order when the later
+order arrived. If the run's session ended without an order, the run is an
+ERROR as before.
+
+### Sequence evidence
+
+`summary.json` → `session.sequence` records the policy and the state the
+decision was made on. Every value is one of:
+
+- **configured**: set by `serve` itself;
+- **observed**: read from the session or the Logon;
+- **derived**: computed by the policy from observed values;
+- **unavailable**: not known. Written as `null`, never as 0, with `source`
+  saying so.
+
+| Key | Kind | Meaning |
+|-----|------|---------|
+| `policy` | configured | `strict` |
+| `store` | configured | `new_per_run` |
+| `initial.expected_incoming`, `initial.next_outgoing` | observed | the store's numbers before the first connection; `initial.source` is `observed` or `unavailable` |
+| `logon.status` | derived | `accepted`, `rejected_by_policy`, `rejected_by_fix_engine` or `not_observed` |
+| `logon.msg_seq_num`, `logon.reset_seq_num_flag`, `logon.next_expected_msg_seq_num` | observed | the run's first Logon as received; `null` when absent, or when the Logon never reached the broker (`logon.source: unavailable`) |
+| `at_decision.expected_incoming`, `at_decision.next_outgoing` | observed | the session's numbers when the policy decided |
+| `decision` | derived | `accepted`, `rejected` or `none` (no Logon) |
+| `decided_by` | derived | `sequence_policy` or `fix_engine` |
+| `reason` | derived | one of the reasons above, `rejected_by_fix_engine`, or `no_logon_observed` |
+| `detail` | derived | the reason in words: the same text as the Logout's; bounded like other diagnostic text |
+| `session_accepted` | derived | whether the run's session was established |
+| `decision_event_id` | derived | the event that records the decision: `session_established` (whose context carries `sequence`), `logon_rejected`, or `null` |
+| `later_logons.accepted`, `later_logons.rejected` | observed | Logons after the run's first |
+| `observed.resend_requests_in/out`, `sequence_resets_in/out`, `gap_fills_in/out` | observed | the session's retransmission traffic over the whole run |
+| `meaning` | configured | these rules, in one sentence |
+
+`session.counters` also has `gap_fills_in` and `gap_fills_out`. The same
+decision is written to `events.jsonl`: in the `session_established` event's
+`sequence` context when accepted, as a `logon_rejected` event when refused.
+Two evidence checks report it. `session.sequence_policy` holds when the
+run's first Logon agreed with the new session state; it is present whenever
+a Logon was decided on. `serve.order_origin_confirmed` holds when the run's
+first order came from the run's own session without resend flags. The keys
+hold numbers, flags and reason codes. `detail` is text written by `serve` or
+by QuickFIX, never a value copied from the initiator, and it follows the
+same bounds as other diagnostic text.
+
+### Reproducing it
+
+All of this can be reproduced locally with the test suite's own synthetic
+initiators. Nothing outside `127.0.0.1` is involved:
+
+```bash
+ctest --test-dir build/gcc -R 'cli\.serve\.e2e\.(sequence-mismatch|persistent-reset|resend-first|session-only-mismatch)'
+build/gcc/tests/integration/faulthex_integration_tests '[sequence]'
+```
+
+With an initiator of your own, start a run and log on once. Stop the
+initiator without clearing its store, start a second run on the same port,
+and log on again: the second Logon is refused with `msg_seq_num_mismatch`
+and the run ends as an ERROR. Set `ResetOnLogon=Y` (or send `141=Y` with
+`34=1`) and the same initiator is accepted.
 
 ## The session-only profile
 
@@ -345,6 +575,7 @@ Outcomes:
 | the connection drops during the hold | `connection_lost` | ERROR |
 | held, but the Logout is not answered | `broker_initiated_logout` | ERROR; `summary.json` → `hold.completed` still records the completed hold |
 | no Logon in time | `logon_timeout` | ERROR |
+| the Logon does not agree with the new session state | `logon_rejected` | ERROR: the session is never established and the hold never starts |
 | an order (or any application message) arrives | `hold_completed` if held | FAIL: it is answered with BusinessMessageReject `380=3` and nothing is executed |
 | Ctrl+C or SIGTERM | `interrupted` | ERROR; the broker logs out first |
 
@@ -360,11 +591,22 @@ EVALUATED.
 |------|------------------|---------|
 | 0 | PASS | the simulator completed its profile |
 | 1 | FAIL | the initiator violated the profile or the protocol: an incompatible order, a second order, an application message in `session-only`, a reject |
-| 2 | ERROR | no verdict: cannot listen, a timeout, a connection lost before both reports were sent, an internal or artifact failure |
+| 2 | ERROR | no verdict: cannot listen, a timeout, a refused Logon, a first order of unconfirmed origin, a connection lost before both reports were sent, an internal or artifact failure |
 | 64 | — | the command line, the configuration or the output directory is unusable; nothing listened |
 
 ERROR outranks FAIL: when evidence is missing, the run gives no verdict at
 all.
+
+What the three results mean:
+
+- **PASS**: the simulator did its whole part with a session it agreed on,
+  and with an order that was the run's own. Nothing about your application.
+- **FAIL**: the run's own session and order were established, and the
+  initiator then did something the profile or the protocol does not allow.
+- **ERROR**: no verdict about the initiator's order could be reached. A
+  refused Logon and a first order of unconfirmed origin are ERRORs, not
+  FAILs. The session was never agreed on, or the order cannot be placed, so
+  there is nothing to judge.
 
 The terminal ends with every check that did not hold, the termination, any
 warnings, both verdicts and the artifact path:
@@ -431,7 +673,7 @@ it, and the second is refused before it listens.
 | `config.json` | the configuration as understood, normalised |
 | `manifest.json` | `mode: serve`, the profile, the configuration's file name (not its path), the listen address, the pinned dependencies and the QuickFIX patch stack, the dictionary |
 | `events.jsonl` | every step as a numbered event (see below) |
-| `summary.json` | the verdicts; `termination` (`reason`, `session_ended_by`); `lifecycle`; `evidence.completeness`; the session (Logon details and `counters`); the order as received with its `structure` and `order_id`; `later_orders`; `refusal`; `hold`; `mandatory_reports` (ExecID and hand-off of New and Filled); every report issued with all its quantities and prices; the broker ledger; `text_encoding`; the warnings; every check with the events backing it |
+| `summary.json` | the verdicts; `termination` (`reason`, `session_ended_by`); `lifecycle`; `evidence.completeness`; the session (Logon details, `counters` and `sequence`); the order as received with its `structure`, `order_id`, `origin` and `origin_detail`; `later_orders`; `orders_outside_run_session`; `refusal`; `hold`; `mandatory_reports` (ExecID and hand-off of New and Filled); every report issued with all its quantities and prices; the broker ledger; `text_encoding`; the warnings; every check with the events backing it |
 | `quickfix/` | the acceptor's own store and logs: the exact FIX messages exchanged |
 
 ### What the artifacts contain, and what they do not
@@ -468,11 +710,13 @@ initiator sent, and send only synthetic data.
 
 Events, in the order a run can record them: `serve_initializing`,
 `listening` or `listen_failed`, `state_changed` (every transition),
-`session_established`, `logon_timeout`, `order_received`,
+`session_established`, `logon_timeout`, `logon_rejected`, `order_received`,
+`order_origin_unconfirmed`,
 `order_accepted` or `order_not_accepted`, `profile_violation`,
 `refusal_sent`, `refusal_not_sent` or `refusal_send_failed`, `report_sent`,
 `report_not_sent` or `report_send_failed` (New, then Filled),
 `execution_recorded` or `execution_not_recorded`, `later_order`,
+`order_outside_run_session`,
 `order_timeout`, `session_ended_before_order`, `observation_window_elapsed`,
 `hold_started`, `hold_completed`, `hold_cut_short`, `hold_interrupted`,
 `broker_logout_requested` or `broker_logout_failed`, `logout_unanswered`,
@@ -490,7 +734,9 @@ exactly once. An event context larger than 16 KiB is replaced by
 `summary.json` → `session.counters` counts what the engine saw and sent:
 Logons and Logouts (each direction), application messages in, out, requested
 and resent, session and business rejects each way, unsupported messages,
-Heartbeats, TestRequests, ResendRequests and SequenceResets each way.
+Heartbeats, TestRequests, ResendRequests, SequenceResets and GapFills
+(SequenceResets with `123=Y`) each way. `session.sequence` is described
+under [Sequence evidence](#sequence-evidence).
 
 `summary.json` → `evidence.completeness` is `complete` (every event was
 written and the journal closed), `incomplete` (an event or the journal itself
@@ -525,8 +771,10 @@ The checks:
 | Check | Kind | Holds when |
 |-------|------|------------|
 | `serve.listening` | evidence | the acceptor bound the configured port |
+| `session.sequence_policy` | evidence | the run's first Logon agreed with the new session state (present when a Logon was decided on) |
 | `serve.session_established` | evidence | the configured initiator logged on |
 | `serve.order_received` | evidence | a NewOrderSingle reached the broker |
+| `serve.order_origin_confirmed` | evidence | the run's first order came from the run's own session, without `PossDupFlag` or `PossResend` |
 | `profile.order_compatible` | invariant | the first order satisfies the profile |
 | `serve.order_accepted` | evidence | the broker ledger accepted it |
 | `serve.acknowledgement_sent` | evidence | the FIX engine accepted New for a logged-on session (submission, not delivery) |
@@ -547,7 +795,7 @@ the run never reached are left out rather than reported either way.
 
 The configuration format, the exit codes, the `new-then-fill` profile and
 every existing `summary.json` key keep their meaning. New keys are additive.
-Four behaviours changed on purpose:
+Eight behaviours changed on purpose. C5–C8 come with the sequence policy:
 
 | | Change | Before | Now |
 |-|--------|--------|-----|
@@ -555,6 +803,10 @@ Four behaviours changed on purpose:
 | C2 | a refused first order | Logout only | ExecutionReport *Rejected* (or BusinessMessageReject), then Logout |
 | C3 | the journal | step events only | also a `state_changed` event at every transition; the step events and their order are unchanged |
 | C4 | text from the wire that is not well-formed UTF-8 | the journal failed and no `summary.json` was written (ERROR) | escaped as `\xHH`, the run is classified normally, and `text_encoding` says which fields were escaped |
+| C5 | a Logon above the expected MsgSeqNum without a reset, or `141=Y` with MsgSeqNum other than 1 (for example a persistent initiator's second run) | accepted; the broker sent a ResendRequest; the run often ended with a misleading `order_timeout` | refused before it is answered: Logout with the reason, no ResendRequest, `logon_rejected`, ERROR |
+| C6 | the run's first order carries `PossDupFlag=Y` or `PossResend=Y` | executed; PASS possible | not executed, not refused: `unconfirmed_order_origin`, ERROR |
+| C7 | an order from a later FIX session of the same process | could be taken as the run's order and executed | never executed; recorded in `orders_outside_run_session` with a warning |
+| C8 | `session-only` with a Logon that does not agree | the session was confirmed; PASS possible | `logon_rejected`, ERROR |
 
 ## Limits of this version
 
@@ -565,7 +817,9 @@ Four behaviours changed on purpose:
 - `127.0.0.1` only. No TLS, no authentication, no real credentials.
 - Each run starts with a fresh session store in its own directory. Nothing
   persists from one run to the next, and orders are compared within one run
-  only.
+  only. A run cannot continue an earlier session's sequence numbers. An
+  initiator that keeps its store must reset on Logon. See
+  [Persistent initiators](#persistent-initiators).
 - On Windows, closing the console window gives the run a few seconds to end
   in order and write its artifacts; Windows does not wait longer. Prefer
   Ctrl+C.
@@ -579,7 +833,11 @@ Four behaviours changed on purpose:
 | `cannot listen on 127.0.0.1:PORT` | the port is in use; choose another `listen_port` |
 | exit 64, `already exists and is not empty` | `--out` names a previous run; choose a new directory |
 | `logon_timeout` although the initiator connected | CompIDs or BeginString differ from the configuration: QuickFIX drops a Logon for an unknown session before the broker hears of it. See `quickfix/log/GLOBAL.event.current.log` |
-| the session starts with a ResendRequest | the initiator's sequence numbers continue from an earlier session; start at 1 or send `ResetSeqNumFlag=Y` |
+| `logon_rejected`, `MsgSeqNum N does not match the expected 1` | the initiator's store continues from an earlier session. Clear it, or reset on Logon (`ResetOnLogon=Y`, or `141=Y` with `34=1`). `summary.json` → `session.sequence` has the numbers |
+| `logon_rejected`, `ResetSeqNumFlag=Y requires MsgSeqNum 1` | the initiator sends the reset flag but keeps its old MsgSeqNum; a reset Logon must carry `34=1` |
+| `logon_rejected`, `rejected_by_fix_engine`, `MsgSeqNum too low` | the Logon's MsgSeqNum is below the expected one (on a fresh store: 0). QuickFIX refused it before the broker saw it |
+| `unconfirmed_order_origin` | the initiator marked its first order as a possible duplicate or resend (`43=Y` or `97=Y`). Send a fresh order without either flag |
+| a warning that an order arrived after the run's session had ended | the initiator logged on again after its session ended and sent an order. That order is not the run's; start a new run |
 | a Reject `35=3` instead of reports | the order failed dictionary validation: a missing required field (`TransactTime`, `OrdType`, `Side`, …), a value the dictionary does not define, or a user-defined field with `allow_user_defined_fields: false`. `quickfix/log/*.messages.current.log` has the reason (`58=`) |
 | a Reject for SendingTime accuracy | the clocks differ by more than QuickFIX's tolerance; set `check_latency: false` for a test machine with a skewed clock |
 | `observation_window_elapsed` | the initiator did not log out within `logout` seconds of Filled. Not an error; a warning says so |

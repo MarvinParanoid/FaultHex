@@ -331,6 +331,16 @@ logs out. A later order counts as a repeat only when its content agrees with
 the first, not merely its `ClOrdID`. Every run records its lifecycle as
 explicit state transitions.
 
+Each run starts a new FIX session state with MsgSeqNum 1 on both sides. A
+Logon that does not agree with it is refused before it is answered: a
+Logout with the reason, no ResendRequest, and the run is an ERROR
+(`logon_rejected`). An agreed reset (`ResetSeqNumFlag=Y` with MsgSeqNum 1) is
+accepted, so an initiator that keeps its store between runs must reset on
+Logon. Only the run's own first order can be executed: a first order marked
+`PossDupFlag=Y` or `PossResend=Y`, or an order from a later FIX session, is
+never executed. `summary.json` → `session.sequence` records the decision and
+the numbers it was based on.
+
 A second profile, `session-only` (`examples/serve/session-only.json`),
 executes nothing: it establishes the session, holds it for a planned period
 and closes it, which checks an initiator's session handling alone.
@@ -597,6 +607,9 @@ tests/          unit tests, plus integration tests over real loopback TCP
 - `docs/adr/0005-serve-session-correctness.md` — order identity by content,
   the explicit lifecycle, the answer to a refused order, `session-only`, and
   how wire text reaches the artifacts
+- `docs/adr/0006-serve-sequence-policy.md` — the strict sequence policy at
+  Logon, persistent initiators, and why only the run's own first order can
+  be executed
 - `docs/M1-backlog.md` — what the M0.7 review found and did not fix, with
   priorities and the condition under which each can be called closed
 - `docs/upstream/QF-01-quickfix-thread-safety.md` — the QuickFIX races, the
