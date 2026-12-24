@@ -79,6 +79,16 @@ std::optional<LogonDetails> BrokerEngine::logon_details() const {
   return with_lock([this] { return logon_; });
 }
 
+SequenceObservation BrokerEngine::sequence() const {
+  return with_lock([this] { return sequence_; });
+}
+
+std::optional<LogonDecision> BrokerEngine::first_logon_decision() const {
+  return with_lock([this] {
+    return sequence_.decisions.empty() ? std::optional<LogonDecision>{} : sequence_.decisions.front();
+  });
+}
+
 bool BrokerEngine::logged_on() const {
   return with_lock([this] { return logged_on_; });
 }
@@ -92,6 +102,7 @@ std::expected<void, std::string> BrokerEngine::logout(const std::string &reason)
   if (session == nullptr) {
     return std::unexpected("the session is no longer registered");
   }
+  with_lock([this] { return logout_requested_ = true; });
   session->logout(reason);
   return {};
 }
@@ -138,6 +149,21 @@ std::uint16_t BrokerEngine::start() {
   impl_->log = std::make_unique<FIX::FileLogFactory>(impl_->settings);
   impl_->connector =
       std::make_unique<FIX::SocketAcceptor>(*this, *impl_->store, impl_->settings, *impl_->log);
+  if (run_session_policy_) {
+    // The session exists once the acceptor is constructed and takes no
+    // connection until start(): its store's numbers here are the run's
+    // initial state, read rather than assumed.
+    const auto id = with_lock([this] { return session_; });
+    if (FIX::Session *session = id ? FIX::Session::lookupSession(*id) : nullptr; session != nullptr) {
+      const std::uint64_t incoming = session->getExpectedTargetNum();
+      const std::uint64_t outgoing = session->getExpectedSenderNum();
+      with_lock([&] {
+        sequence_.initial_expected_incoming = incoming;
+        sequence_.initial_next_outgoing = outgoing;
+        return 0;
+      });
+    }
+  }
   impl_->connector->start();
 
   // The configured port may be 0. The bound port is read back from the
@@ -163,6 +189,22 @@ std::expected<void, std::string> BrokerEngine::acknowledge() {
   const auto order = received_order();
   if (!order) {
     return std::unexpected("no order has been received");
+  }
+  if (run_session_policy_) {
+    // The engine's own guard, whatever the caller decided: only the run's
+    // first order, from its first session, with no resend flag, can reach
+    // the ledger.
+    const auto first = with_lock([this] {
+      return inbound_.empty() ? std::optional<InboundOrder>{} : inbound_.front();
+    });
+    if (!first || !first->order || first->order->cl_ord_id != order->cl_ord_id) {
+      return std::unexpected("the order to accept is not the run's first order");
+    }
+    if (const auto origin = order_origin(first->poss_dup, first->poss_resend, first->session_ordinal);
+        origin != OrderOrigin::confirmed) {
+      return std::unexpected(
+          std::format("the order's origin in this run is not confirmed ({}); it is not executed", to_string(origin)));
+    }
   }
   const auto ack = ledger_.accept(*order);
   if (!ack) {
@@ -287,6 +329,7 @@ void BrokerEngine::onLogout(const FIX::SessionID &) {
   const std::lock_guard lock(mutex_);
   counters_.logouts += 1;
   logged_on_ = false;
+  logout_requested_ = false;
   bump();
 }
 
@@ -348,9 +391,28 @@ std::uint64_t seq_num_of(const FIX::Message &message) {
 void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
   // Read-only: what the session engine is about to send on its own account.
   const auto type = msg_type_of(message);
+  const auto text = message.isSetField(FIX::FIELD::Text) ? message.getField(FIX::FIELD::Text) : std::string{};
+  const bool gap_fill = flag_set(message, FIX::FIELD::GapFillFlag);
   const std::lock_guard lock(mutex_);
   if (type == FIX::MsgType_Logout) {
     counters_.logouts_sent += 1;
+    if (run_session_policy_) {
+      if (policy_logout_pending_) {
+        policy_logout_pending_ = false; // the policy's own refusal, already recorded
+      } else if (!logged_on_ && !logout_requested_) {
+        // A Logout before any session is logged on, that nobody here asked
+        // for: the FIX engine refused a Logon before the application saw it.
+        sequence_.decisions.push_back(LogonDecision{.by = LogonDecision::By::fix_engine,
+                                                    .accepted = false,
+                                                    .reason = "rejected_by_fix_engine",
+                                                    .detail = text,
+                                                    .msg_seq_num = std::nullopt,
+                                                    .reset_seq_num_flag = std::nullopt,
+                                                    .next_expected_msg_seq_num = std::nullopt,
+                                                    .expected_incoming = std::nullopt,
+                                                    .next_outgoing = std::nullopt});
+      }
+    }
   } else if (type == FIX::MsgType_Reject) {
     counters_.session_rejects_sent += 1;
   } else if (type == FIX::MsgType_Heartbeat) {
@@ -361,6 +423,9 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
     counters_.resend_requests_out += 1;
   } else if (type == FIX::MsgType_SequenceReset) {
     counters_.sequence_resets_out += 1;
+    if (gap_fill) {
+      counters_.gap_fills_out += 1;
+    }
   } else {
     return; // nothing a waiter cares about
   }
@@ -424,10 +489,12 @@ bool BrokerEngine::wait_logons(std::size_t count, std::chrono::milliseconds time
   return wait_for([&] { return counters_.logons >= count; }, timeout);
 }
 
-void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &)
+void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &id)
     EXCEPT(FIX::FieldNotFound, FIX::IncorrectDataFormat, FIX::IncorrectTagValue, FIX::RejectLogon) {
   const auto type = msg_type_of(message);
+  const bool gap_fill = flag_set(message, FIX::FIELD::GapFillFlag);
   std::optional<LogonDetails> logon;
+  std::optional<LogonFacts> facts;
   if (type == FIX::MsgType_Logon) {
     LogonDetails details;
     if (message.isSetField(FIX::FIELD::HeartBtInt)) {
@@ -438,10 +505,57 @@ void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &
     details.reset_seq_num = flag_set(message, FIX::FIELD::ResetSeqNumFlag);
     details.seq_num = seq_num_of(message);
     logon = details;
+    if (run_session_policy_) {
+      // Read before anything is answered: QuickFIX calls this before it sends
+      // its Logon or a ResendRequest (Session::nextLogon), so a refusal here
+      // accepts nothing of the session.
+      LogonFacts read{.msg_seq_num = std::nullopt,
+                      .reset_seq_num_flag = details.reset_seq_num,
+                      .next_expected_msg_seq_num = std::nullopt,
+                      .expected_incoming = std::nullopt,
+                      .next_outgoing = std::nullopt,
+                      .run_already_refused = false};
+      if (message.getHeader().isSetField(FIX::FIELD::MsgSeqNum)) {
+        if (const auto parsed = parse_quantity(message.getHeader().getField(FIX::FIELD::MsgSeqNum)); parsed) {
+          read.msg_seq_num = static_cast<std::uint64_t>(*parsed);
+        }
+      }
+      if (message.isSetField(FIX::FIELD::NextExpectedMsgSeqNum)) {
+        if (const auto parsed = parse_quantity(message.getField(FIX::FIELD::NextExpectedMsgSeqNum)); parsed) {
+          read.next_expected_msg_seq_num = static_cast<std::uint64_t>(*parsed);
+        }
+      }
+      if (FIX::Session *session = FIX::Session::lookupSession(id); session != nullptr) {
+        const std::uint64_t incoming = session->getExpectedTargetNum();
+        const std::uint64_t outgoing = session->getExpectedSenderNum();
+        read.expected_incoming = incoming;
+        read.next_outgoing = outgoing;
+      }
+      facts = read;
+    }
   }
 
+  std::optional<LogonPolicyDecision> refusal;
+  {
   const std::lock_guard lock(mutex_);
   counters_.admin_messages_in += 1;
+  if (facts) {
+    facts->run_already_refused = !sequence_.decisions.empty() && !sequence_.decisions.front().accepted;
+    auto decision = decide_logon(*facts);
+    sequence_.decisions.push_back(LogonDecision{.by = LogonDecision::By::sequence_policy,
+                                                .accepted = decision.accepted,
+                                                .reason = std::string{to_string(decision.reason)},
+                                                .detail = decision.text,
+                                                .msg_seq_num = facts->msg_seq_num,
+                                                .reset_seq_num_flag = facts->reset_seq_num_flag,
+                                                .next_expected_msg_seq_num = facts->next_expected_msg_seq_num,
+                                                .expected_incoming = facts->expected_incoming,
+                                                .next_outgoing = facts->next_outgoing});
+    if (!decision.accepted) {
+      policy_logout_pending_ = true;
+      refusal = std::move(decision);
+    }
+  }
   if (logon) {
     logon_ = logon;
   } else if (type == FIX::MsgType_Logout) {
@@ -456,8 +570,17 @@ void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &
     counters_.resend_requests_in += 1;
   } else if (type == FIX::MsgType_SequenceReset) {
     counters_.sequence_resets_in += 1;
+    if (gap_fill) {
+      counters_.gap_fills_in += 1;
+    }
   }
   bump();
+  }
+  if (refusal) {
+    // QuickFIX answers this with a Logout carrying the text, and disconnects
+    // (Session::next, catch RejectLogon). Thrown outside the lock.
+    throw FIX::RejectLogon(refusal->text);
+  }
 }
 
 void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id)
@@ -513,6 +636,10 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
   const std::lock_guard lock(mutex_);
   counters_.app_messages_in += 1;
   session_ = id;
+  // QuickFIX hands an application message over only once its session's
+  // Logon was accepted (Session::validLogonState), so the current count of
+  // accepted Logons names the session it arrived in.
+  inbound.session_ordinal = counters_.logons;
   if (!inbound.order) {
     errors_.push_back(inbound.order.error().detail);
   } else if (order_) {

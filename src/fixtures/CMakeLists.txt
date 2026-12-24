@@ -8,6 +8,7 @@ add_library(faulthex_fixtures STATIC
   session_config.cpp
   fix44_mapping.cpp
   engine.cpp
+  sequence_policy.cpp
 )
 add_library(faulthex::fixtures ALIAS faulthex_fixtures)
 faulthex_add_target_defaults(faulthex_fixtures)

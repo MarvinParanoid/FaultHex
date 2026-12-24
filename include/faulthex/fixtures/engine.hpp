@@ -15,6 +15,7 @@
 
 #include "faulthex/fixtures/order_read.hpp"
 #include "faulthex/fixtures/refusal.hpp"
+#include "faulthex/fixtures/sequence_policy.hpp"
 #include "faulthex/model/ledger.hpp"
 
 #include <quickfix/Application.h>
@@ -78,6 +79,9 @@ struct EngineCounters {
   std::size_t resend_requests_out{};
   std::size_t sequence_resets_in{};
   std::size_t sequence_resets_out{};
+  /// The SequenceResets above that were GapFills (123=Y), by direction.
+  std::size_t gap_fills_in{};
+  std::size_t gap_fills_out{};
 };
 
 /// One NewOrderSingle as it reached the application: the order, or why it
@@ -90,6 +94,9 @@ struct InboundOrder {
   /// The whole body as received, for telling a repeated delivery from a
   /// different order under the same ClOrdID. In memory only.
   OrderBody body;
+  /// The accepted session it arrived in: 1 for the first Logon the engine
+  /// accepted, 2 for the next, and so on.
+  std::size_t session_ordinal{};
 };
 
 /// What the counterparty's Logon proposed.
@@ -97,6 +104,38 @@ struct LogonDetails {
   int heartbeat_seconds{};  ///< 108
   bool reset_seq_num{};     ///< 141=Y
   std::uint64_t seq_num{};  ///< 34 of the Logon
+};
+
+/// One decision about a Logon, in the order they were taken. Recorded only by
+/// a broker that enforces the run session policy (serve).
+struct LogonDecision {
+  /// Who decided: the broker's sequence policy, which saw the Logon, or the
+  /// FIX engine itself, which refused it before the application saw it (a
+  /// MsgSeqNum below the expected one, a SendingTime or CompID problem). For
+  /// the latter only the Logout it sent is known.
+  enum class By : std::uint8_t { sequence_policy, fix_engine };
+  By by{};
+  bool accepted{};
+  /// A LogonReason name, or "rejected_by_fix_engine".
+  std::string reason;
+  /// The policy's words, or the Text of the Logout the FIX engine sent.
+  std::string detail;
+  /// The Logon's fields as received; absent when the Logon was not seen.
+  std::optional<std::uint64_t> msg_seq_num;
+  std::optional<bool> reset_seq_num_flag;
+  std::optional<std::uint64_t> next_expected_msg_seq_num;
+  /// The session's numbers when the policy decided.
+  std::optional<std::uint64_t> expected_incoming;
+  std::optional<std::uint64_t> next_outgoing;
+};
+
+/// The session's sequence state as the broker observed it.
+struct SequenceObservation {
+  /// The numbers in the session's store when the acceptor was created, before
+  /// it took any connection.
+  std::optional<std::uint64_t> initial_expected_incoming;
+  std::optional<std::uint64_t> initial_next_outgoing;
+  std::vector<LogonDecision> decisions;
 };
 
 /// An outbound application message the engine retransmitted by itself.
@@ -165,9 +204,20 @@ public:
   /// BusinessMessageReject (380=3). For a session-only run; call before
   /// start().
   void take_no_application_messages() { orders_supported_ = false; }
+  /// Enforces the serve run's session policy; call before start().
+  ///  - Logon: the strict sequence policy (sequence_policy.hpp). A Logon that
+  ///    fails it is refused before QuickFIX answers it, and once the run's
+  ///    first Logon decision is a refusal, every later Logon is refused too.
+  ///  - Orders: acknowledge() refuses an order whose origin in the run is not
+  ///    confirmed (order_origin), whatever the caller decided.
+  /// The demo experiments do not call it: their reconnects are the subject
+  /// under test.
+  void enforce_run_session_policy() { run_session_policy_ = true; }
   void stop();
 
-  /// Accepts the order received so far and sends its acknowledgement.
+  /// Accepts the order received so far and sends its acknowledgement. Under
+  /// the run session policy, only the first order of the run's first
+  /// session, carrying neither PossDupFlag nor PossResend, can be accepted.
   [[nodiscard]] std::expected<void, std::string> acknowledge();
   /// Records one execution and sends its report.
   [[nodiscard]] std::expected<void, std::string>
@@ -216,6 +266,10 @@ public:
   [[nodiscard]] std::vector<InboundOrder> inbound_orders() const;
   /// The most recent Logon the counterparty sent, if any.
   [[nodiscard]] std::optional<LogonDetails> logon_details() const;
+  /// The session's sequence state and every Logon decision so far.
+  [[nodiscard]] SequenceObservation sequence() const;
+  /// The run's first Logon decision, if one has been taken.
+  [[nodiscard]] std::optional<LogonDecision> first_logon_decision() const;
   /// Whether the session is logged on right now: a Logon happened and no
   /// Logout or disconnect has followed it.
   [[nodiscard]] bool logged_on() const;
@@ -263,10 +317,17 @@ private:
   std::optional<model::NewOrder> order_;
   std::vector<InboundOrder> inbound_;
   std::optional<LogonDetails> logon_;
+  SequenceObservation sequence_;
   bool logged_on_{};
+  /// Set while the application itself asked for a Logout, so that the Logout
+  /// is not mistaken for the FIX engine refusing a Logon.
+  bool logout_requested_{};
+  /// Set by a policy refusal until its Logout passes through toAdmin.
+  bool policy_logout_pending_{};
   std::uint64_t generation_{};
   /// Set before start() and only read by callbacks after it.
   bool orders_supported_{true};
+  bool run_session_policy_{false};
 };
 
 /// A started broker and the port it is listening on.

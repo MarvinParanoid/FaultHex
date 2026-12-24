@@ -302,12 +302,20 @@ struct Observed {
   std::size_t repeated_deliveries{};
   std::size_t second_orders{};
   std::vector<json> later_orders;
+  /// The run's first Logon decision (sequence policy or FIX engine).
+  std::optional<fixtures::LogonDecision> logon_decision;
+  /// The origin of the run's first order (SC-1, SC-2).
+  fixtures::OrderOrigin origin{fixtures::OrderOrigin::confirmed};
+  /// Orders that arrived in a later session than the run's first: never
+  /// executed, never compared with the run's order.
+  std::vector<json> outside_orders;
   Termination termination{Termination::internal_error};
   std::string internal_error;
 
   // Journal ids backing each claim.
   std::uint64_t listening_id{}, logon_id{}, order_id{}, accepted_id{}, ack_id{}, recorded_id{},
-      fill_id{}, end_id{}, refusal_id{}, hold_started_id{}, hold_completed_id{}, close_id{};
+      fill_id{}, end_id{}, refusal_id{}, hold_started_id{}, hold_completed_id{}, close_id{},
+      logon_decision_id{}, origin_id{};
 };
 
 enum class Woke : std::uint8_t { condition, timeout, stopped };
@@ -377,6 +385,20 @@ bool first_session_over(const fixtures::BrokerEngine &engine) {
   return !engine.logged_on() || engine.counters().logons > 1;
 }
 
+/// Whether an order of the run's own session (its first accepted one) has
+/// arrived. Orders of a later session are not the run's, however early the
+/// run looks at them (SC-2).
+bool run_order_arrived(const fixtures::BrokerEngine &engine) {
+  const auto inbound = engine.inbound_orders();
+  return !inbound.empty() && inbound.front().session_ordinal == 1;
+}
+
+/// Whether the run's first Logon decision was a refusal.
+bool first_logon_refused(const fixtures::BrokerEngine &engine) {
+  const auto first = engine.first_logon_decision();
+  return first && !first->accepted;
+}
+
 class Run {
 public:
   Run(const ServeOptions &options, const ProgressSink &progress)
@@ -420,6 +442,10 @@ private:
   /// session-only: holds the session for the planned period, then ends it.
   void hold(fixtures::BrokerEngine &engine);
   void take_later_orders(const fixtures::BrokerEngine &engine);
+  void record_outside_order(const fixtures::InboundOrder &order);
+  /// The run's first Logon was refused: record why, and end the run.
+  void logon_rejected(const fixtures::LogonDecision &decision);
+  [[nodiscard]] json decision_json(const fixtures::LogonDecision &decision) const;
   void broker_logout(fixtures::BrokerEngine &engine, const std::string &reason);
   /// Sends the answer to the refused first order and records its hand-off.
   void refuse_order(fixtures::BrokerEngine &engine);
@@ -478,6 +504,10 @@ void Run::take_later_orders(const fixtures::BrokerEngine &engine) {
   const auto inbound = engine.inbound_orders();
   for (; inbound_taken_ < inbound.size(); ++inbound_taken_) {
     const auto &later = inbound[inbound_taken_];
+    if (later.session_ordinal != 1 || !seen_.first) {
+      record_outside_order(later);
+      continue;
+    }
     json event{{"seq_num", later.seq_num},
                {"poss_dup", later.poss_dup},
                {"poss_resend", later.poss_resend},
@@ -513,28 +543,88 @@ void Run::take_later_orders(const fixtures::BrokerEngine &engine) {
   }
 }
 
+void Run::record_outside_order(const fixtures::InboundOrder &order) {
+  json event{{"seq_num", order.seq_num},
+             {"poss_dup", order.poss_dup},
+             {"poss_resend", order.poss_resend},
+             {"session_ordinal", order.session_ordinal},
+             {"origin", fixtures::to_string(fixtures::OrderOrigin::outside_run_session)},
+             {"structure", structure_json(order.body)}};
+  if (order.order) {
+    event["order"] = to_json(*order.order, text_, "orders_outside_run_session.order");
+  } else {
+    event["unreadable"] = to_json(order.order.error(), text_, "orders_outside_run_session");
+  }
+  note("order_outside_run_session", event);
+  say("An order arrived after the run's session had ended; it is not the run's and is not executed");
+  seen_.outside_orders.push_back(std::move(event));
+}
+
+json Run::decision_json(const fixtures::LogonDecision &d) const {
+  const auto optional_number = [](const std::optional<std::uint64_t> &v) { return v ? json(*v) : json(nullptr); };
+  return json{{"policy", fixtures::kSequencePolicyName},
+              {"decided_by", d.by == fixtures::LogonDecision::By::sequence_policy ? "sequence_policy" : "fix_engine"},
+              {"decision", d.accepted ? "accepted" : "rejected"},
+              {"reason", d.reason},
+              {"detail", text_.put("session.sequence.detail", d.detail, kMaxDetailText)},
+              {"msg_seq_num", optional_number(d.msg_seq_num)},
+              {"reset_seq_num_flag", d.reset_seq_num_flag ? json(*d.reset_seq_num_flag) : json(nullptr)},
+              {"next_expected_msg_seq_num", optional_number(d.next_expected_msg_seq_num)},
+              {"expected_incoming", optional_number(d.expected_incoming)},
+              {"next_outgoing", optional_number(d.next_outgoing)}};
+}
+
+void Run::logon_rejected(const fixtures::LogonDecision &decision) {
+  seen_.logon_decision = decision;
+  seen_.logon_decision_id = note("logon_rejected", decision_json(decision));
+  seen_.termination = Termination::logon_rejected;
+  say(std::format("Logon rejected: {}", text_.put("session.sequence.detail", decision.detail, kMaxDetailText)));
+}
+
 void Run::handle_order(fixtures::BrokerEngine &engine) {
   const auto inbound = engine.inbound_orders();
   seen_.first = inbound.front();
   inbound_taken_ = 1;
   const auto &first = *seen_.first;
 
+  seen_.origin = fixtures::order_origin(first.poss_dup, first.poss_resend, first.session_ordinal);
+  const bool origin_confirmed = seen_.origin == fixtures::OrderOrigin::confirmed;
   json event{{"seq_num", first.seq_num},
              {"poss_dup", first.poss_dup},
              {"poss_resend", first.poss_resend},
+             {"origin", fixtures::to_string(seen_.origin)},
              {"structure", structure_json(first.body)}};
   if (first.order) {
     event["order"] = to_json(*first.order, text_, "order");
-    seen_.violation = check(options_.config.profile, *first.order);
   } else {
     event["unreadable"] = to_json(first.order.error(), text_, "order");
-    seen_.violation = check_unreadable(first.order.error());
+  }
+  // A possible duplicate of an order this run never saw is neither checked
+  // against the profile nor refused: an answer about it would claim a state
+  // of the original that the run does not know (SC-1).
+  if (origin_confirmed) {
+    seen_.violation = first.order ? check(options_.config.profile, *first.order)
+                                  : check_unreadable(first.order.error());
   }
   if (seen_.violation) {
     // The detail can quote a value from the wire.
     seen_.violation->detail = text_.put("order.violation.detail", seen_.violation->detail, kMaxDetailText);
   }
   seen_.order_id = note("order_received", event);
+
+  if (!origin_confirmed) {
+    const auto flag = seen_.origin == fixtures::OrderOrigin::poss_dup ? "PossDupFlag=Y" : "PossResend=Y";
+    const auto detail = std::format("the run's first order carried {}: a possible duplicate of an order this "
+                                    "run never saw. It is not executed and not refused",
+                                    flag);
+    seen_.origin_id = note("order_origin_unconfirmed", {{"origin", fixtures::to_string(seen_.origin)},
+                                                        {"detail", detail}});
+    say(std::format("Order not executed: {}", detail));
+    seen_.termination = Termination::unconfirmed_order_origin;
+    broker_logout(engine, std::format("order of unconfirmed origin ({} on the first order); nothing was executed", flag));
+    take_later_orders(engine);
+    return;
+  }
 
   if (!first.order && !seen_.violation) {
     // The broker could not read an order for reasons of its own.
@@ -837,7 +927,9 @@ void Run::session(fixtures::BrokerEngine &engine) {
   // Wait for the event, not the state: a Logon and the disconnect after it
   // can both be handled before this thread looks, and then "logged on now"
   // is false although a session was established. The logon counter keeps it.
-  switch (await(engine, [&] { return engine.counters().logons > 0; },
+  // A refused first Logon ends the waiting too: the policy refuses every
+  // later Logon of the run, so nothing can be established after it.
+  switch (await(engine, [&] { return engine.counters().logons > 0 || first_logon_refused(engine); },
                 after(config.timeouts.logon), options_.stop_requested)) {
   case Woke::condition: break;
   case Woke::timeout:
@@ -849,6 +941,11 @@ void Run::session(fixtures::BrokerEngine &engine) {
     seen_.termination = Termination::interrupted;
     return;
   }
+  if (engine.counters().logons == 0) {
+    logon_rejected(*engine.first_logon_decision());
+    return;
+  }
+  seen_.logon_decision = engine.first_logon_decision();
   seen_.logon = engine.logon_details();
   json logon{{"sender_comp_id", config.session.sender_comp_id},
              {"target_comp_id", config.session.target_comp_id}};
@@ -858,6 +955,7 @@ void Run::session(fixtures::BrokerEngine &engine) {
     logon["seq_num"] = seen_.logon->seq_num;
   }
   seen_.logon_id = note("session_established", logon);
+  seen_.logon_decision_id = seen_.logon_id;
   enter(State::session_established);
   say("Session established");
   if (config.profile.kind == ProfileKind::session_only) {
@@ -869,7 +967,7 @@ void Run::session(fixtures::BrokerEngine &engine) {
 
   // An order, or the session ending without one.
   switch (await(engine,
-                [&] { return !engine.inbound_orders().empty() || first_session_over(engine); },
+                [&] { return run_order_arrived(engine) || first_session_over(engine); },
                 after(config.timeouts.order), options_.stop_requested)) {
   case Woke::condition: break;
   case Woke::timeout:
@@ -883,10 +981,11 @@ void Run::session(fixtures::BrokerEngine &engine) {
     broker_logout(engine, "interrupted");
     return;
   }
-  if (engine.inbound_orders().empty()) {
+  if (!run_order_arrived(engine)) {
     seen_.termination = ended_by(engine.counters(), broker_asked_logout_);
     note("session_ended_before_order", {{"termination", to_string(seen_.termination)}});
     say("The session ended before any order arrived");
+    take_later_orders(engine); // any order of a later session: recorded, not executed
     return;
   }
 
@@ -949,6 +1048,22 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
   if (!seen_.listening) {
     return;
   }
+  if (seen_.logon_decision) {
+    // SC-3: the session state was agreed before anything of the session was
+    // accepted. Present whenever a Logon was decided on; a run that saw none
+    // is the logon timeout's.
+    const auto &d = *seen_.logon_decision;
+    add(CheckKind::evidence, "session.sequence_policy",
+        std::format("the run's first Logon agreed with the broker's new session state ({} policy)",
+                    fixtures::kSequencePolicyName),
+        d.accepted,
+        std::format("{}{}: {}", d.by == fixtures::LogonDecision::By::fix_engine ? "FIX engine " : "", d.reason,
+                    text_.put("session.sequence.detail", d.detail, kMaxDetailText)),
+        {seen_.logon_decision_id});
+    if (!d.accepted) {
+      return;
+    }
+  }
   add(CheckKind::evidence, "serve.session_established",
       std::format("{} logged on as {}", config.session.target_comp_id,
                   config.session.sender_comp_id) + "'s counterparty",
@@ -999,6 +1114,14 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
       seen_.first ? "received" : std::format("none; the run ended by {}", to_string(seen_.termination)),
       {seen_.order_id});
   if (!seen_.first) {
+    return;
+  }
+  // SC-1, SC-2: the order is the run's own before anything is said about it.
+  add(CheckKind::evidence, "serve.order_origin_confirmed",
+      "the run's first order came from the run's own session, without PossDupFlag or PossResend",
+      seen_.origin == fixtures::OrderOrigin::confirmed, std::string{fixtures::to_string(seen_.origin)},
+      {seen_.origin == fixtures::OrderOrigin::confirmed ? seen_.order_id : seen_.origin_id});
+  if (seen_.origin != fixtures::OrderOrigin::confirmed) {
     return;
   }
   add(CheckKind::invariant, "profile.order_compatible",
@@ -1174,6 +1297,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
         {"counters", to_json(counters)}}},
       {"order", order},
       {"later_orders", seen_.later_orders},
+      {"orders_outside_run_session", seen_.outside_orders},
       {"refusal", refusal_json()},
       {"hold", hold_json()},
       {"mandatory_reports",
@@ -1221,6 +1345,11 @@ std::vector<std::string> Run::warnings(Status status) const {
     out.emplace_back("some text from the wire was not well-formed UTF-8, contained control "
                      "characters or was too long; it is shown escaped or cut in the artifacts "
                      "(summary.json: text_encoding). Identities were compared on the original bytes");
+  }
+  if (!seen_.outside_orders.empty()) {
+    out.push_back(std::format("{} order(s) arrived after the run's session had ended; they are not the run's "
+                              "and were not executed",
+                              seen_.outside_orders.size()));
   }
   if (seen_.repeated_deliveries > 0) {
     out.push_back(std::format("the accepted order was delivered again {} time(s); it was not "
@@ -1282,6 +1411,7 @@ ServeOutcome Run::execute() {
         model::OrderIdentity{.order_id = order_id_, .ack_exec_id = ack_exec_id_},
         admission(config.profile));
 
+    engine.enforce_run_session_policy();
     if (config.profile.kind == ProfileKind::session_only) {
       engine.take_no_application_messages();
     }
@@ -1373,6 +1503,8 @@ std::string_view to_string(Termination termination) noexcept {
   case Termination::internal_error:             return "internal_error";
   case Termination::interrupted:                return "interrupted";
   case Termination::hold_completed:             return "hold_completed";
+  case Termination::logon_rejected:             return "logon_rejected";
+  case Termination::unconfirmed_order_origin:   return "unconfirmed_order_origin";
   }
   return "unknown";
 }

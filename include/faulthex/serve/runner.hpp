@@ -45,6 +45,14 @@ enum class Termination : std::uint8_t {
   /// itself (connection_lost, broker_initiated_logout); that the hold
   /// completed then stays in the evidence (D-5).
   hold_completed,
+  /// The run's first Logon did not agree with the broker's session state:
+  /// the sequence policy, or the FIX engine before it, refused it with a
+  /// Logout. Nothing of the session was accepted.
+  logon_rejected,
+  /// The run's first order carried PossDupFlag or PossResend: a possible
+  /// duplicate of an order this run never saw. It was not executed, not
+  /// refused, and the broker ended the session.
+  unconfirmed_order_origin,
 };
 [[nodiscard]] std::string_view to_string(Termination termination) noexcept;
 
