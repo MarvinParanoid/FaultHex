@@ -671,7 +671,7 @@ void Run::refuse_order(fixtures::BrokerEngine &engine) {
   case HandOff::refused:
   case HandOff::not_attempted:
     // The engine would not take the message: the simulator's failure, not a
-    // business refusal (§15: an internal failure is never a refusal).
+    // business refusal: an internal failure is never reported as one.
     seen_.refusal_error = sent ? std::string{"not attempted"} : sent.error();
     event["detail"] = seen_.refusal_error;
     note("refusal_send_failed", event);
@@ -1311,10 +1311,10 @@ ServeOutcome Run::execute() {
 
   const auto finished = journal_.finish();
   if (finished) {
-    completeness_ = "complete";
+    completeness_ = evidence_completeness(true, false);
     completeness_detail_ = std::format("{} events written", journal_.events_recorded());
   } else {
-    completeness_ = journal_.writer_abandoned() ? "unknown" : "incomplete";
+    completeness_ = evidence_completeness(false, journal_.writer_abandoned());
     completeness_detail_ = text_.put("evidence.detail", finished.error(), kMaxDetailText);
   }
   ServeOutcome outcome;
@@ -1385,6 +1385,13 @@ std::string_view to_string(HandOff hand_off) noexcept {
   case HandOff::refused:           return "refused";
   }
   return "unknown";
+}
+
+std::string_view evidence_completeness(bool journal_finished, bool writer_abandoned) noexcept {
+  if (journal_finished) {
+    return "complete";
+  }
+  return writer_abandoned ? "unknown" : "incomplete";
 }
 
 HandOff classify_hand_off(bool engine_accepted, bool logged_on_before, bool logged_on_after) noexcept {

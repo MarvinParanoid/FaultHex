@@ -79,6 +79,13 @@ enum class HandOff : std::uint8_t {
 [[nodiscard]] HandOff classify_hand_off(bool engine_accepted, bool logged_on_before,
                                         bool logged_on_after) noexcept;
 
+/// summary.json -> evidence.completeness, from how the journal finished:
+/// "complete" when it finished cleanly; "unknown" when its writer had to be
+/// abandoned, so what reached the files cannot be established; "incomplete"
+/// for any failure the writer itself reported.
+[[nodiscard]] std::string_view evidence_completeness(bool journal_finished,
+                                                     bool writer_abandoned) noexcept;
+
 struct ServeOptions {
   ServeConfig config;
   /// The configuration file as named on the command line. Only its file name

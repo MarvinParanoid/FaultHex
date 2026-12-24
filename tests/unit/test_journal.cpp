@@ -465,6 +465,9 @@ TEST_CASE("a sink that fails mid-run is reported, not absorbed", "[journal]") {
     const auto finished = journal.finish();
     REQUIRE_FALSE(finished.has_value());
     REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("writing"));
+    // A failure the writer reported itself is known: serve classifies the
+    // evidence as incomplete, not unknown (P1.1.1 G6).
+    CHECK_FALSE(journal.writer_abandoned());
   }
 #endif
 }
@@ -509,6 +512,9 @@ TEST_CASE("finish gives up on a writer that cannot finish", "[journal]") {
     REQUIRE_FALSE(finished.has_value());
     REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("did not finish"));
     REQUIRE_THAT(finished.error(), Catch::Matchers::ContainsSubstring("300"));
+    // The stall is latched as abandonment: what reached the file is not
+    // known, which serve reports as evidence completeness unknown (P1.1.1 G6).
+    CHECK(journal.writer_abandoned());
     // A second call repeats the verdict instead of waiting again.
     const auto again = journal.finish();
     REQUIRE_FALSE(again.has_value());

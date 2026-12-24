@@ -126,3 +126,15 @@ TEST_CASE("only a send around which the session stayed logged on counts as hande
   CHECK(classify_hand_off(false, true, true) == HandOff::refused);
   CHECK(classify_hand_off(false, false, false) == HandOff::refused);
 }
+
+TEST_CASE("evidence completeness: an abandoned writer is unknown, a reported failure incomplete",
+          "[serve][journal][p1.1.1]") {
+  using faulthex::serve::evidence_completeness;
+  // (journal finished, writer abandoned)
+  CHECK(evidence_completeness(true, false) == "complete");
+  CHECK(evidence_completeness(false, false) == "incomplete");
+  CHECK(evidence_completeness(false, true) == "unknown");
+  // finish() only abandons a writer when it does not finish, but a clean
+  // finish wins whatever the flag says.
+  CHECK(evidence_completeness(true, true) == "complete");
+}
