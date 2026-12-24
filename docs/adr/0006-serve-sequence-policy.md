@@ -35,7 +35,16 @@ The QuickFIX review (Session.cpp of v1.16.0) found two facts. First,
 callback after its own checks (logon state, session time, CompIDs, MsgSeqNum
 too low) and before it answers the Logon or checks for a gap. Second, a
 `RejectLogon` thrown there makes QuickFIX send a Logout with the exception's
-text and disconnect. None of the six QuickFIX patches touch this code.
+text and disconnect. Both belong to QuickFIX's public application
+interface: `FIX::Application::fromAdmin` is declared as throwing
+`FIX::RejectLogon`, which exists for exactly this purpose. No internal
+QuickFIX state is changed; the session's numbers are only read, through
+`Session::getExpectedTargetNum` and `getExpectedSenderNum`. None of the six
+QuickFIX patches touch this code.
+
+Because the callback runs before the gap check, a refused Logon never
+reaches QuickFIX's sequence recovery: no ResendRequest is sent and no
+message of the peer's is replayed.
 
 ## Decision
 

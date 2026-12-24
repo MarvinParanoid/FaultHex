@@ -418,6 +418,17 @@ state and is refused, as above. Before this version, such a Logon was
 accepted, the broker asked for a resend, and the initiator's replayed
 messages could reach the run.
 
+The three cases, for an initiator whose store would continue at N > 1:
+
+| Case | Logon sent | Decision | Run |
+|------|------------|----------|-----|
+| persistent initiator **with an agreed reset** (`ResetOnLogon=Y`, or the engine's equivalent) | `34=1`, `141=Y` | accepted, `reset_with_seq_num_1` | the session starts at 1/1; the order is executed as usual |
+| persistent initiator **without a reset** | `34=N`, no `141` | refused, `msg_seq_num_mismatch` | ERROR, `logon_rejected`; no ResendRequest, nothing executed |
+| **reset requested with incompatible numbers** | `34=N`, `141=Y` | refused, `reset_requires_seq_num_1` | ERROR, `logon_rejected`; no ResendRequest, nothing executed |
+
+A store cleared before the run sends `34=1` without `141`, which is the
+plain `matches_expected` case.
+
 Supported ways to run a persistent initiator against `serve`:
 
 - reset on Logon (`ResetOnLogon=Y` in QuickFIX, or `141=Y` with `34=1` in
