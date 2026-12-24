@@ -1886,3 +1886,63 @@ TEST_CASE("serve session-only: a stop request during the hold ends it in order a
   CHECK(lifecycle_of(run.out()) == session_only_head({"closing", "done"}));
   CHECK(read_json(run.out() / "summary.json").at("termination").at("session_ended_by") == "broker_logout_answered");
 }
+
+// ---------------------------------------------------------------------------
+// P11-B02: submission_unconfirmed end to end
+// ---------------------------------------------------------------------------
+
+TEST_CASE("serve: a Filled handed to a session that has ended is submission_unconfirmed -- ERROR",
+          "[serve][runner][p1.1.1][b02]") {
+  // The run is held right after the acknowledgement; the connection is
+  // dropped; only once the broker has certainly processed that is the run
+  // let go to issue the Filled.
+  ServeRun run({}, std::nullopt, "Acknowledgement issued");
+  {
+    RawInitiator raw(run.port());
+    raw.logon();
+    (void)raw.read_messages(1);
+    raw.send(test::synthetic_order("SYN-ORD-B02"), "D");
+    const auto seen = raw.read_messages(2); // the Logon answer and the ExecutionReport New
+    REQUIRE(seen.find("\x01" "150=0\x01") != std::string::npos);
+    REQUIRE(run.wait_printed("Acknowledgement issued"));
+    raw.drop();
+  }
+  // Barrier, on what the broker answers rather than on time: a new
+  // connection's Logon with a MsgSeqNum it has already used is refused with
+  // a Logout, without a second logon -- and the acceptor answers it only once
+  // the dropped session is over. Until then the new connection is closed
+  // unanswered, and the attempt is made again.
+  bool refused_stale_logon = false;
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!refused_stale_logon && std::chrono::steady_clock::now() < deadline) {
+    RawInitiator again(run.port());
+    again.logon();
+    refused_stale_logon = again.read_messages(1).find("\x01" "35=5\x01") != std::string::npos;
+  }
+  REQUIRE(refused_stale_logon);
+  run.release();
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  CHECK(required_check(outcome, "serve.acknowledgement_sent").satisfied);
+  const auto &sent = required_check(outcome, "serve.execution_sent");
+  CHECK_FALSE(sent.satisfied);
+  CHECK(sent.observed.find("submission_unconfirmed") != std::string::npos);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  check_artifacts_agree(outcome, run.out());
+
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &reports = summary.at("mandatory_reports");
+  REQUIRE(reports.size() == 2);
+  CHECK(reports[0].at("hand_off") == "handed_to_session");
+  CHECK(reports[1].at("hand_off") == "submission_unconfirmed");
+  // The ledger recorded the execution; whether it reached anyone is not
+  // claimed. Nothing says the Filled was delivered.
+  CHECK(summary.at("broker_ledger").at("order_status") == "Filled");
+  CHECK(summary.at("session").at("counters").at("logons") == 1);
+  const auto events = read_events(run.out() / "events.jsonl");
+  CHECK(std::ranges::any_of(events, [](const json &e) { return e.at("type") == "report_not_sent"; }));
+  CHECK(std::ranges::count_if(events, [](const json &e) { return e.at("type") == "report_sent"; }) == 1);
+}
