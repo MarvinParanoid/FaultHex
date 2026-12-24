@@ -98,3 +98,36 @@ TEST_CASE("journal: an event with invalid UTF-8 is a failed journal, never a sil
   CHECK(journal.failed());
   CHECK(journal.failure().find("order_received") != std::string::npos);
 }
+
+TEST_CASE("evidence text: the C4 cases one by one", "[p1.1.1][evidence-text]") {
+  using faulthex::serve::evidence_text;
+  // 1. Different invalid sequences stay different.
+  CHECK(evidence_text("SYN-\xE9").text != evidence_text("SYN-\xE8").text);
+  CHECK(evidence_text("\xC0\xAF").text != evidence_text("\xC0\xAE").text);
+  // 2. Ordinary text that spells an escape keeps its own identity: its
+  // backslash is escaped, so it cannot read as the byte.
+  CHECK(evidence_text("SYN-\xE9").text == "SYN-\\xE9");
+  CHECK(evidence_text("SYN-\\xE9").text == "SYN-\\x5CxE9");
+  // 3. A well-formed U+FFFD is kept as it is, and is not the invalid byte.
+  const auto replacement = evidence_text("SYN-\xEF\xBF\xBD");
+  CHECK(replacement.text == "SYN-\xEF\xBF\xBD");
+  CHECK_FALSE(replacement.escaped);
+  CHECK(replacement.text != evidence_text("SYN-\xE9").text);
+  // 5. Cutting is never silent: two long values alike in their first bytes
+  // and their length are shown alike, and both are marked truncated, so the
+  // text is not offered as their identity (which is compared on the bytes;
+  // see test_identity).
+  const auto a = evidence_text(std::string(200, 'A') + "1");
+  const auto b = evidence_text(std::string(200, 'A') + "2");
+  CHECK(a.text == b.text);
+  CHECK(a.truncated);
+  CHECK(b.truncated);
+  // A value short enough to be shown whole never looks like a cut one: the
+  // cut text is longer than the bound, so the same text would itself be cut.
+  CHECK_FALSE(evidence_text(a.text).text == a.text);
+  // 8. Well-formed UTF-8 within the bound is unchanged (compatibility).
+  for (const std::string value : {"SYN-ORD-0001", "caf\xC3\xA9", "\xE2\x82\xAC"}) {
+    CAPTURE(value);
+    CHECK(evidence_text(value).text == value);
+  }
+}

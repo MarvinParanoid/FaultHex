@@ -152,3 +152,29 @@ TEST_CASE("identity: a repeat iff everything but TransactTime agrees (seeded pro
     CHECK(c.differing_fields.size() == changed.size());
   }
 }
+
+TEST_CASE("identity: compared on the bytes as received, whatever the artifacts show (C4)",
+          "[p1.1.1][identity][evidence-text]") {
+  // Values the artifacts show escaped or cut. Identity never reads that text:
+  // each pair below is two different orders, although for the long pair the
+  // artifact text is the same (and marked truncated).
+  const std::string long_a = std::string(200, 'A') + "1";
+  const std::string long_b = std::string(200, 'A') + "2";
+  struct Pair {
+    const char *name;
+    std::string first;
+    std::string later;
+  };
+  for (const auto &p : {Pair{"two different invalid bytes", "SYN-\xE9", "SYN-\xE8"},
+                        Pair{"U+FFFD against an invalid byte", "SYN-\xEF\xBF\xBD", "SYN-\xE9"},
+                        Pair{"an escape lookalike against the byte", "SYN-\\xE9", "SYN-\xE9"},
+                        Pair{"long values alike in their first 128 bytes and their length", long_a, long_b}}) {
+    CAPTURE(p.name);
+    CHECK(compare(order(p.first), order(p.later)).kind == Correspondence::different_order);
+    CHECK(compare(order(p.first), order(p.first)).kind == Correspondence::identical);
+  }
+  // The same holds for a value inside the body, under one ClOrdID.
+  const auto with_account = [](const std::string &account) { return order("SYN-ORD-1", "20261223-10:00:00.000", account); };
+  CHECK(compare(with_account(long_a), with_account(long_b)).kind == Correspondence::content_differs);
+  CHECK(compare(with_account("SYN-\xEF\xBF\xBD"), with_account("SYN-\xE9")).kind == Correspondence::content_differs);
+}
