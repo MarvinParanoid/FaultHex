@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -335,6 +336,92 @@ TEST_CASE("SQ-03: a Logon above the expected MsgSeqNum, without a reset, is refu
   CHECK_FALSE(has_event(run.out(), "session_established"));
   CHECK_FALSE(has_event(run.out(), "logon_timeout"));
   check_nothing_executed(run.out());
+  check_sequence_agrees(outcome, run.out());
+  check_artifacts_agree(outcome, run.out());
+}
+
+namespace {
+
+/// The MsgTypes in the acceptor's own message log, by sender: QuickFIX's
+/// record of the wire, written by the FIX engine and not by the broker.
+std::vector<std::string> logged_types(const std::filesystem::path &out, std::string_view sender) {
+  std::vector<std::string> types;
+  for (const auto &entry : std::filesystem::directory_iterator(out / "quickfix" / "log")) {
+    const auto name = entry.path().filename().string();
+    if (!name.ends_with(".messages.current.log") || name.starts_with("GLOBAL")) {
+      continue;
+    }
+    std::ifstream in(entry.path(), std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+      const auto at = line.find(" : ");
+      const auto message = at == std::string::npos ? line : line.substr(at + 3);
+      if (RawInitiator::field(message, FIX::FIELD::SenderCompID) == sender) {
+        types.push_back(RawInitiator::field(message, FIX::FIELD::MsgType));
+      }
+    }
+  }
+  return types;
+}
+
+} // namespace
+
+TEST_CASE("SQ-03: an incompatible Logon, seen from both ends of the wire and in every artifact (SC-3 evidence)",
+          "[serve][sequence][p1.1.1][sq-03][sc-3]") {
+  ServeRun run({});
+  RawInitiator raw(run.port(), 7);
+  raw.logon();
+
+  // 1. The peer, independently: one Logout with the reason, then the
+  //    connection closed. No Logon answer, no ResendRequest, no
+  //    SequenceReset, no ExecutionReport.
+  check_refused_on_the_wire(raw, "Rejected Logon Attempt: MsgSeqNum 7 does not match the expected 1");
+  for (const char *type : {"A", "2", "4", "8"}) {
+    CAPTURE(type);
+    CHECK(std::ranges::count(raw.types(), std::string{type}) == 0);
+  }
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+
+  // 2. The FIX engine's own log: the peer's Logon in, the broker's single
+  //    Logout out, nothing else.
+  CHECK(logged_types(run.out(), faulthex::test::kSimInitiator) == std::vector<std::string>{"A"});
+  CHECK(logged_types(run.out(), faulthex::test::kSimBroker) == std::vector<std::string>{"5"});
+
+  // 3. The decision: observed, expected, policy, outcome.
+  const auto summary = summary_of(run);
+  const auto &seq = summary.at("session").at("sequence");
+  CHECK(seq.at("policy") == "strict");
+  CHECK(seq.at("logon").at("msg_seq_num") == 7);
+  CHECK(seq.at("logon").at("source") == "observed");
+  CHECK(seq.at("at_decision").at("expected_incoming") == 1);
+  CHECK(seq.at("at_decision").at("source") == "observed");
+  CHECK(seq.at("decision") == "rejected");
+  CHECK(seq.at("decided_by") == "sequence_policy");
+  CHECK(seq.at("reason") == "msg_seq_num_mismatch");
+  CHECK(seq.at("observed").at("resend_requests_out") == 0);
+  CHECK(seq.at("observed").at("sequence_resets_out") == 0);
+  CHECK(summary.at("session").at("counters").at("logouts_sent") == 1);
+
+  // 4. The business side: the ledger is exactly as it started.
+  const auto &ledger = summary.at("broker_ledger");
+  CHECK(ledger.at("order_accepted") == false);
+  CHECK(ledger.at("order_status") == "PendingNew");
+  CHECK(ledger.at("order_id") == "");
+  CHECK(ledger.at("cl_ord_id") == "");
+  CHECK(ledger.at("applied_execution_count") == 0);
+  CHECK(ledger.at("executed_qty") == 0);
+  CHECK(ledger.at("leaves_qty") == 0);
+  CHECK(ledger.at("executed_cost") == 0);
+  CHECK(ledger.at("unique_exec_ids").empty());
+  CHECK(summary.at("reports").empty());
+  for (const auto &report : summary.at("mandatory_reports")) { // New and Filled, as for any run
+    CHECK(report.at("hand_off") == "not_attempted");
+  }
+
+  // 5. The verdict, and the journal agreeing with the summary.
+  CHECK(outcome.simulator == Status::error);
+  CHECK(summary.at("status") == "error");
+  CHECK(summary.at("external_business").at("status") == "not_evaluated");
   check_sequence_agrees(outcome, run.out());
   check_artifacts_agree(outcome, run.out());
 }
