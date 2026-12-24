@@ -259,7 +259,9 @@ json to_json(const fixtures::EngineCounters &c) {
               {"resend_requests_in", c.resend_requests_in},
               {"resend_requests_out", c.resend_requests_out},
               {"sequence_resets_in", c.sequence_resets_in},
-              {"sequence_resets_out", c.sequence_resets_out}};
+              {"sequence_resets_out", c.sequence_resets_out},
+              {"gap_fills_in", c.gap_fills_in},
+              {"gap_fills_out", c.gap_fills_out}};
 }
 
 json to_json(const Check &check) {
@@ -446,6 +448,8 @@ private:
   /// The run's first Logon was refused: record why, and end the run.
   void logon_rejected(const fixtures::LogonDecision &decision);
   [[nodiscard]] json decision_json(const fixtures::LogonDecision &decision) const;
+  /// summary.session.sequence (SC-4).
+  [[nodiscard]] json sequence_json(const fixtures::EngineCounters &counters) const;
   void broker_logout(fixtures::BrokerEngine &engine, const std::string &reason);
   /// Sends the answer to the refused first order and records its hand-off.
   void refuse_order(fixtures::BrokerEngine &engine);
@@ -482,6 +486,8 @@ private:
   /// complete / incomplete / unknown, with why; set once the journal is closed.
   std::string completeness_{"unknown"};
   std::string completeness_detail_;
+  /// The engine's sequence observations, read once its threads are done.
+  fixtures::SequenceObservation sequence_;
   std::string tag_{run_tag()};
   std::string order_id_{std::format("SIM-ORD-{}", tag_)};
   std::string ack_exec_id_{std::format("SIM-EXEC-{}-1", tag_)};
@@ -572,6 +578,65 @@ json Run::decision_json(const fixtures::LogonDecision &d) const {
               {"next_expected_msg_seq_num", optional_number(d.next_expected_msg_seq_num)},
               {"expected_incoming", optional_number(d.expected_incoming)},
               {"next_outgoing", optional_number(d.next_outgoing)}};
+}
+
+json Run::sequence_json(const fixtures::EngineCounters &c) const {
+  const auto number = [](const std::optional<std::uint64_t> &v) { return v ? json(*v) : json(nullptr); };
+  const bool have_initial = sequence_.initial_expected_incoming && sequence_.initial_next_outgoing;
+  json out{{"policy", fixtures::kSequencePolicyName},
+           {"store", "new_per_run"},
+           {"initial",
+            {{"expected_incoming", number(sequence_.initial_expected_incoming)},
+             {"next_outgoing", number(sequence_.initial_next_outgoing)},
+             {"source", have_initial ? "observed" : "unavailable"}}}};
+  if (sequence_.decisions.empty()) {
+    out["logon"] = json{{"status", "not_observed"},
+                        {"msg_seq_num", nullptr},
+                        {"reset_seq_num_flag", nullptr},
+                        {"next_expected_msg_seq_num", nullptr},
+                        {"source", "unavailable"}};
+    out["decision"] = "none";
+    out["decided_by"] = nullptr;
+    out["reason"] = "no_logon_observed";
+    out["detail"] = "no Logon reached the broker, and the FIX engine refused none on its own";
+  } else {
+    const auto &d = sequence_.decisions.front();
+    const bool by_policy = d.by == fixtures::LogonDecision::By::sequence_policy;
+    out["logon"] = json{{"status", d.accepted ? "accepted" : by_policy ? "rejected_by_policy" : "rejected_by_fix_engine"},
+                        {"msg_seq_num", number(d.msg_seq_num)},
+                        {"reset_seq_num_flag", d.reset_seq_num_flag ? json(*d.reset_seq_num_flag) : json(nullptr)},
+                        {"next_expected_msg_seq_num", number(d.next_expected_msg_seq_num)},
+                        {"source", by_policy ? "observed" : "unavailable"}};
+    out["decision"] = d.accepted ? "accepted" : "rejected";
+    out["decided_by"] = by_policy ? "sequence_policy" : "fix_engine";
+    out["reason"] = d.reason;
+    out["detail"] = text_.put("session.sequence.detail", d.detail, kMaxDetailText);
+    out["at_decision"] = json{{"expected_incoming", number(d.expected_incoming)},
+                              {"next_outgoing", number(d.next_outgoing)},
+                              {"source", by_policy ? "observed" : "unavailable"}};
+  }
+  const bool accepted = !sequence_.decisions.empty() && sequence_.decisions.front().accepted;
+  out["session_accepted"] = accepted && c.logons > 0;
+  out["decision_event_id"] = seen_.logon_decision_id != 0 ? json(seen_.logon_decision_id) : json(nullptr);
+  std::size_t later_accepted = 0;
+  std::size_t later_rejected = 0;
+  for (std::size_t i = 1; i < sequence_.decisions.size(); ++i) {
+    (sequence_.decisions[i].accepted ? later_accepted : later_rejected) += 1;
+  }
+  out["later_logons"] = json{{"accepted", later_accepted}, {"rejected", later_rejected}};
+  out["observed"] = json{{"resend_requests_out", c.resend_requests_out},
+                         {"resend_requests_in", c.resend_requests_in},
+                         {"sequence_resets_out", c.sequence_resets_out},
+                         {"sequence_resets_in", c.sequence_resets_in},
+                         {"gap_fills_out", c.gap_fills_out},
+                         {"gap_fills_in", c.gap_fills_in}};
+  out["meaning"] =
+      "policy and store are configured; initial is the broker's store as observed before it took a "
+      "connection; logon holds the run's first Logon as observed (unavailable when the FIX engine "
+      "refused it before the broker saw it, or when none arrived); decision and reason are derived "
+      "by the policy, or taken from the FIX engine's Logout; observed counts the session's "
+      "retransmission traffic over the whole run";
+  return out;
 }
 
 void Run::logon_rejected(const fixtures::LogonDecision &decision) {
@@ -954,6 +1019,9 @@ void Run::session(fixtures::BrokerEngine &engine) {
     logon["reset_seq_num"] = seen_.logon->reset_seq_num;
     logon["seq_num"] = seen_.logon->seq_num;
   }
+  if (seen_.logon_decision) {
+    logon["sequence"] = decision_json(*seen_.logon_decision);
+  }
   seen_.logon_id = note("session_established", logon);
   seen_.logon_decision_id = seen_.logon_id;
   enter(State::session_established);
@@ -1243,6 +1311,8 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
     order = json{{"seq_num", seen_.first->seq_num},
                  {"poss_dup", seen_.first->poss_dup},
                  {"poss_resend", seen_.first->poss_resend},
+                 {"origin", fixtures::to_string(seen_.origin)},
+                 {"origin_event_id", seen_.origin_id != 0 ? json(seen_.origin_id) : json(nullptr)},
                  {"structure", structure_json(seen_.first->body)}};
     if (seen_.first->order) {
       order["fields"] = to_json(*seen_.first->order, text_, "order");
@@ -1294,6 +1364,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
         {"sender_comp_id", options_.config.session.sender_comp_id},
         {"target_comp_id", options_.config.session.target_comp_id},
         {"logon", logon},
+        {"sequence", sequence_json(counters)},
         {"counters", to_json(counters)}}},
       {"order", order},
       {"later_orders", seen_.later_orders},
@@ -1427,6 +1498,7 @@ ServeOutcome Run::execute() {
     // when the counters are read or when the engine is destroyed.
     engine.stop();
     counters = engine.counters();
+    sequence_ = engine.sequence();
     ledger = engine.snapshot();
     for (const auto &id : {ack_exec_id_, fill_exec_id_}) {
       if (const auto report = engine.issued_report(id)) {
