@@ -10,6 +10,8 @@
 #include <quickfix/SessionSettings.h>
 #include <quickfix/SocketAcceptor.h>
 #include <quickfix/SocketInitiator.h>
+#include <quickfix/fix44/BusinessMessageReject.h>
+#include <quickfix/fix44/ExecutionReport.h>
 
 #include <format>
 #include <sstream>
@@ -186,6 +188,43 @@ std::expected<void, std::string> BrokerEngine::repeat(const std::string &exec_id
         std::format("{}: {}", to_string(report.error().kind), report.error().detail));
   }
   return send(*report);
+}
+
+std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusal) {
+  const auto session = with_lock([&] { return session_; });
+  if (!session) {
+    return std::unexpected("no session has been created");
+  }
+  FIX::Message message;
+  if (refusal.form == OrderRefusal::Form::execution_report) {
+    if (refusal.cl_ord_id.empty() || refusal.symbol.empty() || refusal.side.size() != 1) {
+      return std::unexpected("an ExecutionReport Rejected needs ClOrdID, Symbol and a Side");
+    }
+    FIX44::ExecutionReport report(FIX::OrderID("NONE"), FIX::ExecID(refusal.exec_id),
+                                  FIX::ExecType(FIX::ExecType_REJECTED),
+                                  FIX::OrdStatus(FIX::OrdStatus_REJECTED), FIX::Side(refusal.side.front()),
+                                  FIX::LeavesQty(0), FIX::CumQty(0), FIX::AvgPx(0));
+    report.setField(FIX::FIELD::LeavesQty, "0");
+    report.setField(FIX::FIELD::CumQty, "0");
+    report.setField(FIX::FIELD::AvgPx, "0");
+    report.setField(FIX::FIELD::ClOrdID, refusal.cl_ord_id);
+    report.setField(FIX::FIELD::Symbol, refusal.symbol);
+    report.setField(FIX::FIELD::OrdRejReason, std::to_string(refusal.ord_rej_reason));
+    report.setField(FIX::FIELD::Text, refusal.text);
+    report.set(FIX::TransactTime(FIX::UtcTimeStamp::now()));
+    message = report;
+  } else {
+    FIX44::BusinessMessageReject reject(FIX::RefMsgType(FIX::MsgType_NewOrderSingle),
+                                        FIX::BusinessRejectReason(refusal.business_reject_reason));
+    reject.setField(FIX::FIELD::RefSeqNum, std::to_string(refusal.ref_seq_num));
+    reject.setField(FIX::FIELD::Text, refusal.text);
+    message = reject;
+  }
+  with_lock([this] { return counters_.app_messages_requested += 1; });
+  if (!FIX::Session::sendToTarget(message, *session)) {
+    return std::unexpected("sendToTarget refused the refusal");
+  }
+  return {};
 }
 
 std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport &report) {

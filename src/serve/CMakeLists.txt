@@ -6,6 +6,7 @@ add_library(faulthex_serve STATIC
   evidence_text.cpp
   identity.cpp
   lifecycle.cpp
+  refusal.cpp
   profile.cpp
   config.cpp
   runner.cpp

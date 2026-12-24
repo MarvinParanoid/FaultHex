@@ -17,6 +17,7 @@ add_executable(faulthex_unit_tests
   test_evidence_text.cpp
   test_identity.cpp
   test_lifecycle.cpp
+  test_refusal.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)
 

@@ -1,0 +1,37 @@
+#pragma once
+
+// The broker's answer to an order it refuses (P1.1.1 G5, decision D-1 R1).
+// Plain data, free of QuickFIX, so the decision can be made and tested
+// outside the engine; BrokerEngine::refuse() turns it into FIX.
+
+#include <cstdint>
+#include <string>
+
+namespace faulthex::fixtures {
+
+/// The broker's answer to an order it will not take. It is sent outside the
+/// ledger: nothing is accepted or executed, so no ledger report describes it.
+///
+/// execution_report: an ExecutionReport with ExecType=8 and OrdStatus=8
+/// (Rejected), CumQty=0, LeavesQty=0, AvgPx=0 and OrderID "NONE", correlated
+/// by the order's own ClOrdID. Only ClOrdID, Symbol and Side are taken from
+/// the order, because the message requires them; nothing else is echoed.
+///
+/// business_reject: a BusinessMessageReject (35=j) with RefMsgType=D and
+/// RefSeqNum, for an order that lacks what an ExecutionReport needs.
+struct OrderRefusal {
+  enum class Form : std::uint8_t { execution_report, business_reject };
+  Form form{Form::execution_report};
+  std::string exec_id;       ///< 17 (execution_report)
+  std::string cl_ord_id;     ///< 11, as received (execution_report)
+  std::string symbol;        ///< 55, as received (execution_report)
+  std::string side;          ///< 54, as received: a FIX 4.4 Side value (execution_report)
+  int ord_rej_reason{};      ///< 103 (execution_report)
+  std::uint64_t ref_seq_num{};     ///< 45 (business_reject)
+  int business_reject_reason{};    ///< 380 (business_reject)
+  std::string text;          ///< 58: the broker's stable reason code, never text from the wire
+
+  friend bool operator==(const OrderRefusal &, const OrderRefusal &) = default;
+};
+
+} // namespace faulthex::fixtures

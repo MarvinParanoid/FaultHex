@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -749,21 +750,29 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   struct Variant {
     const char *name;
     const char *code;
+    const char *side;
+    int ord_rej_reason;
   };
   // A Sell is correct FIX the model does not represent: the profile's
   // unsupported_side, not an unreadable message.
-  const auto variant = GENERATE(Variant{"sell", "unsupported_side"},
-                                Variant{"above max_qty", "quantity_above_max"},
-                                Variant{"limit below the fill price", "limit_not_marketable"});
+  const auto variant = GENERATE(Variant{"sell", "unsupported_side", "2", 11},
+                                Variant{"above max_qty", "quantity_above_max", "1", 3},
+                                Variant{"limit below the fill price", "limit_not_marketable", "1", 99},
+                                // OrderQty is optional in FIX 4.4, so the order
+                                // reaches the broker and is unreadable to it.
+                                Variant{"no OrderQty", "missing_required_field", "1", 99});
   INFO(variant.name);
 
   ServeRun run({});
   auto initiator = run.initiator();
+  const auto sent_at = std::chrono::steady_clock::now();
   auto order = test::synthetic_order("SYN-ORD-BAD", "SYNX", "100");
   if (std::string_view{variant.code} == "unsupported_side") {
     order.setField(FIX::FIELD::Side, "2");
   } else if (std::string_view{variant.code} == "quantity_above_max") {
     order.setField(FIX::FIELD::OrderQty, "1001");
+  } else if (std::string_view{variant.code} == "missing_required_field") {
+    order.removeField(FIX::FIELD::OrderQty);
   } else {
     order.setField(FIX::FIELD::OrdType, "2");
     order.setField(FIX::FIELD::Price, "99.99");
@@ -780,10 +789,48 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   CHECK(compatible->observed.starts_with(variant.code));
   // Steps that never applied are not claimed either way.
   CHECK(find_check(outcome, "serve.order_accepted") == nullptr);
-  CHECK(initiator->received().empty());
+  // Bounded: the refusal and the Logout take no longer than the broker's
+  // logout grace (10 s), with room for a loaded machine.
+  CHECK(std::chrono::steady_clock::now() - sent_at < 15s);
+
+  // C2 (D-1 R1): the initiator's own reading confirms the terminal refusal,
+  // correlated by its ClOrdID, with nothing executed. Before P1.1.1 the
+  // broker sent nothing and only logged out.
+  const auto received = initiator->received();
+  REQUIRE(received.size() == 1);
+  const auto reject = test::read_reject(received.front());
+  INFO((reject ? std::string{"read"} : reject.error()));
+  REQUIRE(reject.has_value());
+  CHECK(reject->cl_ord_id == "SYN-ORD-BAD");
+  CHECK(reject->symbol == "SYNX");
+  CHECK(reject->side == variant.side);
+  CHECK(reject->order_id == "NONE");
+  CHECK(reject->cum_qty == 0);
+  CHECK(reject->leaves_qty == 0);
+  CHECK(reject->ord_rej_reason == variant.ord_rej_reason);
+  CHECK(reject->text == variant.code);
+  // Only what the message needs is echoed.
+  for (const int tag : {FIX::FIELD::OrderQty, FIX::FIELD::Price, FIX::FIELD::OrdType, FIX::FIELD::Account}) {
+    CAPTURE(tag);
+    CHECK(test::tag_text(received.front(), tag) == "<absent>");
+  }
+  const auto *refusal_sent = find_check(outcome, "serve.refusal_sent");
+  REQUIRE(refusal_sent != nullptr);
+  CHECK(refusal_sent->satisfied);
 
   check_artifacts_agree(outcome, run.out());
   const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("refusal").at("form") == "execution_report_rejected");
+  CHECK(summary.at("refusal").at("exec_id") == reject->exec_id);
+  CHECK(summary.at("refusal").at("hand_off") == "handed_to_session");
+  CHECK(summary.at("refusal").at("ord_rej_reason") == variant.ord_rej_reason);
+  CHECK(summary.at("external_business").at("status") == "not_evaluated");
+  // The refusal was recorded before the broker asked to log out.
+  const auto events = read_events(run.out() / "events.jsonl");
+  const auto at = [&](std::string_view type) {
+    return std::ranges::find_if(events, [&](const json &e) { return e.at("type") == type; }) - events.begin();
+  };
+  CHECK(at("refusal_sent") < at("broker_logout_requested"));
   CHECK(summary.at("order").at("violation").at("code") == variant.code);
   CHECK(summary.at("order").at("order_id").is_null());
   for (const auto &report : summary.at("mandatory_reports")) {
@@ -1369,6 +1416,21 @@ void check_journal_agrees(const std::filesystem::path &out) {
     CHECK(event.at("context").at("to") == lifecycle[i].at("state"));
     CHECK(event.at("context").at("from") == lifecycle[i - 1].at("state"));
   }
+  // Both ways (C3): every recorded state_changed event is a lifecycle step,
+  // each referenced once, so no transition is lost and none is unexplained.
+  std::set<std::uint64_t> referenced;
+  for (std::size_t i = 1; i < lifecycle.size(); ++i) {
+    CHECK(referenced.insert(lifecycle[i].at("event_id").get<std::uint64_t>()).second);
+  }
+  std::size_t state_events = 0;
+  for (const auto &event : events) {
+    if (event.at("type") == "state_changed") {
+      state_events += 1;
+      CHECK(referenced.contains(event.at("event_id").get<std::uint64_t>()));
+      CHECK(event.at("context").at("allowed") == true);
+    }
+  }
+  CHECK(state_events == lifecycle.size() - 1);
   const auto *check = static_cast<const json *>(nullptr);
   for (const auto &c : summary.at("checks")) {
     if (c.at("id") == "serve.lifecycle_consistent") {
@@ -1475,4 +1537,156 @@ TEST_CASE("serve: session-level traffic is counted by type and direction",
     CAPTURE(key);
     CHECK(counters.contains(key));
   }
+}
+
+// ---------------------------------------------------------------------------
+// P1.1.1 G4: a standard FIX 4.4 order with more than the profile models
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The tags G4 adds to the synthetic order, besides its two repeating groups.
+constexpr std::array kExtendedTags{FIX::FIELD::Account,        FIX::FIELD::Currency,      FIX::FIELD::SecurityID,
+                                   FIX::FIELD::SecurityIDSource, FIX::FIELD::ExDestination, FIX::FIELD::OrderCapacity,
+                                   FIX::FIELD::Text,           FIX::FIELD::HandlInst,     FIX::FIELD::SettlType};
+
+/// The synthetic order with standard fields the model does not represent,
+/// two Parties entries -- the first with a nested PartySubIDs group -- and a
+/// TradingSessions group. `sub_id` is the nested value a test may vary.
+FIX44::NewOrderSingle extended_order(const std::string &cl_ord_id, const std::string &sub_id = "SYN-SUB-VALUE-1") {
+  auto order = test::synthetic_order(cl_ord_id, "SYNX", "100");
+  order.setField(FIX::FIELD::Currency, "USD");
+  order.setField(FIX::FIELD::SecurityID, "SYN-SECID-0001");
+  order.setField(FIX::FIELD::SecurityIDSource, "8"); // exchange symbol
+  order.setField(FIX::FIELD::ExDestination, "SYNV");
+  order.setField(FIX::FIELD::OrderCapacity, "A");
+  order.setField(FIX::FIELD::Text, "SYN-FREE-TEXT");
+  order.setField(FIX::FIELD::HandlInst, "1");
+  order.setField(FIX::FIELD::SettlType, "0");
+
+  FIX44::NewOrderSingle::NoPartyIDs trader;
+  trader.setField(FIX::FIELD::PartyID, "SYN-TRADER-1");
+  trader.setField(FIX::FIELD::PartyIDSource, "D");
+  trader.setField(FIX::FIELD::PartyRole, "11");
+  FIX44::NewOrderSingle::NoPartyIDs::NoPartySubIDs sub;
+  sub.setField(FIX::FIELD::PartySubID, sub_id);
+  sub.setField(FIX::FIELD::PartySubIDType, "4000"); // user-defined range
+  trader.addGroup(sub);
+  order.addGroup(trader);
+  FIX44::NewOrderSingle::NoPartyIDs firm;
+  firm.setField(FIX::FIELD::PartyID, "SYN-FIRM-1");
+  firm.setField(FIX::FIELD::PartyIDSource, "D");
+  firm.setField(FIX::FIELD::PartyRole, "1");
+  order.addGroup(firm);
+
+  FIX44::NewOrderSingle::NoTradingSessions session;
+  session.setField(FIX::FIELD::TradingSessionID, "SYN-SESSION-1");
+  order.addGroup(session);
+  return order;
+}
+
+} // namespace
+
+TEST_CASE("serve: a FIX 4.4 order with standard extra fields and nested groups is executed as modelled (G4)",
+          "[serve][runner][p1.1.1][g4][privacy]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(extended_order("SYN-ORD-G4")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+
+  // The initiator's own reading: one acknowledgement, one fill, of exactly
+  // the modelled order; the extra fields changed nothing about it.
+  test::IndependentClient client(model::NewOrder{
+      .cl_ord_id = "SYN-ORD-G4", .symbol = "SYNX", .side = model::Side::Buy, .order_qty = 100});
+  const auto received = initiator->received();
+  REQUIRE(received.size() == 2);
+  for (const auto &message : received) {
+    const auto applied = client.apply(message);
+    INFO((applied ? std::string{"applied"} : applied.error()));
+    CHECK(applied.has_value());
+    // No echo of anything the order carried beyond the modelled fields.
+    for (const int tag : kExtendedTags) {
+      CAPTURE(tag);
+      CHECK(test::tag_text(message, tag) == "<absent>");
+    }
+    for (const int tag : {FIX::FIELD::NoPartyIDs, FIX::FIELD::NoTradingSessions, FIX::FIELD::NoPartySubIDs}) {
+      CAPTURE(tag);
+      CHECK(test::tag_text(message, tag) == "<absent>");
+    }
+  }
+  const auto mine = client.snapshot();
+  CHECK(mine.order_status == model::OrdStatus::Filled);
+  CHECK(mine.executed_qty == 100);
+  CHECK(mine.applied_execution_count == 1);
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  check_artifacts_agree(outcome, run.out());
+
+  // Business identifiers kept; the structure recorded; no unmodelled value.
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("broker_ledger").at("cl_ord_id") == "SYN-ORD-G4");
+  CHECK(summary.at("broker_ledger").at("order_id") == mine.order_id);
+  const auto &structure = summary.at("order").at("structure");
+  CHECK(structure.at("captured") == true);
+  for (const int tag : kExtendedTags) {
+    CAPTURE(tag);
+    CHECK(std::ranges::find(structure.at("unmodelled_tags"), json(tag)) != structure.at("unmodelled_tags").end());
+  }
+  CHECK(structure.at("group_entries").at("453") == 2);
+  CHECK(structure.at("group_entries").at("453.802") == 1);
+  CHECK(structure.at("group_entries").at("386") == 1);
+  const auto &group_fields = structure.at("group_fields");
+  for (const char *path : {"453.448", "453.447", "453.452", "453.802.523", "453.802.803", "386.336"}) {
+    CAPTURE(path);
+    CHECK(std::ranges::find(group_fields, json(path)) != group_fields.end());
+  }
+  const auto artifacts = structured_artifacts(run.out());
+  for (const char *value : {"SYN-SECID-0001", "SYNV", "SYN-FREE-TEXT", "SYN-TRADER-1", "SYN-FIRM-1",
+                            "SYN-SUB-VALUE-1", "SYN-SESSION-1", "SYN-ACC-1"}) {
+    CAPTURE(value);
+    CHECK(artifacts.find(value) == std::string::npos);
+  }
+}
+
+TEST_CASE("serve: a later order differing only inside a nested group is a second order (C1)",
+          "[serve][runner][p1.1.1][g1][g4]") {
+  ServeRun run({});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(extended_order("SYN-ORD-NEST", "SYN-SUB-A")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  // The same order again, and then one whose only difference is the
+  // PartySubID inside the first Parties entry.
+  REQUIRE(initiator->send(extended_order("SYN-ORD-NEST", "SYN-SUB-A")));
+  REQUIRE(run.wait_printed("Repeated delivery of the order already received ignored"));
+  REQUIRE(initiator->send(extended_order("SYN-ORD-NEST", "SYN-SUB-B")));
+  REQUIRE(run.wait_printed("Second order refused"));
+  REQUIRE(initiator->logout(kTimeout));
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::fail);
+  CHECK(initiator->received().size() == 2); // neither later order was executed
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &later = summary.at("later_orders");
+  REQUIRE(later.size() == 2);
+  // TransactTime is stamped anew by each send; only that differs, so the
+  // first is the same intent (D-3), and it is ignored.
+  CHECK(later[0].at("classification") == "repeated_delivery");
+  CHECK(later[0].at("differing_fields") == json::array({"60"}));
+  CHECK(later[1].at("classification") == "second_order");
+  CHECK(later[1].at("correspondence") == "content_differs");
+  CHECK(std::ranges::find(later[1].at("differing_fields"), json("453[0].802[0].523"))
+        != later[1].at("differing_fields").end());
+  // Filled stays terminal: one execution, unchanged by either later order.
+  CHECK(summary.at("broker_ledger").at("order_status") == "Filled");
+  CHECK(summary.at("broker_ledger").at("applied_execution_count") == 1);
+  CHECK(summary.at("broker_ledger").at("executed_qty") == 100);
+  const auto artifacts = structured_artifacts(run.out());
+  CHECK(artifacts.find("SYN-SUB-A") == std::string::npos);
+  CHECK(artifacts.find("SYN-SUB-B") == std::string::npos);
+  check_artifacts_agree(outcome, run.out());
 }

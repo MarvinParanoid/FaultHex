@@ -3,6 +3,7 @@
 #include "faulthex/serve/evidence_text.hpp"
 #include "faulthex/serve/identity.hpp"
 #include "faulthex/serve/lifecycle.hpp"
+#include "faulthex/serve/refusal.hpp"
 
 #include "experiment/checks.hpp"
 
@@ -291,6 +292,10 @@ struct Observed {
   bool fill_sent{};
   HandOff fill_hand_off{HandOff::not_attempted};
   std::string fill_error;
+  /// The answer to a refused order (D-1 R1), and what became of it.
+  std::optional<fixtures::OrderRefusal> refusal;
+  HandOff refusal_hand_off{HandOff::not_attempted};
+  std::string refusal_error;
   std::size_t repeated_deliveries{};
   std::size_t second_orders{};
   std::vector<json> later_orders;
@@ -299,7 +304,7 @@ struct Observed {
 
   // Journal ids backing each claim.
   std::uint64_t listening_id{}, logon_id{}, order_id{}, accepted_id{}, ack_id{}, recorded_id{},
-      fill_id{}, end_id{};
+      fill_id{}, end_id{}, refusal_id{};
 };
 
 enum class Woke : std::uint8_t { condition, timeout, stopped };
@@ -411,6 +416,8 @@ private:
   void wait_logout(fixtures::BrokerEngine &engine);
   void take_later_orders(const fixtures::BrokerEngine &engine);
   void broker_logout(fixtures::BrokerEngine &engine, const std::string &reason);
+  /// Sends the answer to the refused first order and records its hand-off.
+  void refuse_order(fixtures::BrokerEngine &engine);
   /// Records what became of one mandatory report; true only if it was
   /// handed to a logged-on session.
   bool hand_off(const fixtures::BrokerEngine &engine, HandOff result,
@@ -426,6 +433,7 @@ private:
   json summary(const ServeOutcome &outcome, const fixtures::EngineCounters &counters,
                const model::BrokerSnapshot &ledger, const std::vector<json> &reports) const;
   json manifest() const;
+  [[nodiscard]] json refusal_json() const;
 
   const ServeOptions &options_;
   const ProgressSink &progress_;
@@ -446,6 +454,7 @@ private:
   std::string order_id_{std::format("SIM-ORD-{}", tag_)};
   std::string ack_exec_id_{std::format("SIM-EXEC-{}-1", tag_)};
   std::string fill_exec_id_{std::format("SIM-EXEC-{}-2", tag_)};
+  std::string refusal_exec_id_{std::format("SIM-EXEC-{}-R", tag_)};
 };
 
 void Run::broker_logout(fixtures::BrokerEngine &engine, const std::string &reason) {
@@ -537,6 +546,9 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     say(std::format("Order refused: {} ({})", seen_.violation->code, seen_.violation->detail));
     enter(State::refused);
     seen_.termination = Termination::profile_violation;
+    // R1 (D-1): the order's terminal answer first, then the broker's Logout.
+    // QuickFIX sends both on the one session, in that order.
+    refuse_order(engine);
     broker_logout(engine, std::format("profile violation: {}", seen_.violation->code));
     // Anything that arrived before the session ended is classified too: a
     // repeat of the refused order is not refused a second time (F-08, E
@@ -612,6 +624,55 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
     seen_.termination = Termination::internal_error;
     seen_.internal_error = text_.put(
         "internal_error", std::format("the execution was not recorded: {}", seen_.fill_error), kMaxDetailText);
+  }
+}
+
+void Run::refuse_order(fixtures::BrokerEngine &engine) {
+  const auto &first = *seen_.first;
+  const auto answer = refusal_answer(first.body, first.seq_num, *seen_.violation, refusal_exec_id_);
+  seen_.refusal = answer;
+  const bool er = answer.form == fixtures::OrderRefusal::Form::execution_report;
+  const bool before = engine.logged_on();
+  const auto sent = engine.refuse(answer);
+  const bool after_send = engine.logged_on();
+  seen_.refusal_hand_off = classify_hand_off(sent.has_value(), before, after_send);
+
+  json event{{"form", er ? "execution_report_rejected" : "business_message_reject"},
+             {"hand_off", to_string(seen_.refusal_hand_off)},
+             {"text", answer.text}};
+  if (er) {
+    event["exec_id"] = answer.exec_id;
+    event["ord_rej_reason"] = answer.ord_rej_reason;
+  } else {
+    event["ref_seq_num"] = answer.ref_seq_num;
+    event["business_reject_reason"] = answer.business_reject_reason;
+  }
+  switch (seen_.refusal_hand_off) {
+  case HandOff::handed_to_session:
+    seen_.refusal_id = note("refusal_sent", event);
+    say(er ? std::format("Rejection issued: ExecutionReport Rejected (OrdRejReason={})", answer.ord_rej_reason)
+           : std::string{"Rejection issued: BusinessMessageReject"});
+    return;
+  case HandOff::submission_unconfirmed:
+    // As for any report: the session was not logged on throughout, so
+    // whether the answer went out cannot be established.
+    seen_.refusal_error = "the session was not logged on throughout the hand-off; whether the "
+                          "refusal was transmitted cannot be established";
+    event["detail"] = seen_.refusal_error;
+    note("refusal_not_sent", event);
+    say("Rejection submission unconfirmed: the session ended around it");
+    return;
+  case HandOff::refused:
+  case HandOff::not_attempted:
+    // The engine would not take the message: the simulator's failure, not a
+    // business refusal (§15: an internal failure is never a refusal).
+    seen_.refusal_error = sent ? std::string{"not attempted"} : sent.error();
+    event["detail"] = seen_.refusal_error;
+    note("refusal_send_failed", event);
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = std::format("the refusal was not sent: {}", seen_.refusal_error);
+    say(std::format("Internal error: {}", seen_.internal_error));
+    return;
   }
 }
 
@@ -841,6 +902,16 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
       seen_.violation ? std::format("{}: {}", seen_.violation->code, seen_.violation->detail)
                       : std::string{"compatible"},
       {seen_.order_id});
+  if (seen_.violation && seen_.refusal) {
+    const bool er = seen_.refusal->form == fixtures::OrderRefusal::Form::execution_report;
+    add(CheckKind::evidence, "serve.refusal_sent",
+        std::format("the FIX engine accepted the {} for the logged-on session (submission, not delivery)",
+                    er ? "ExecutionReport Rejected" : "BusinessMessageReject"),
+        seen_.refusal_hand_off == HandOff::handed_to_session,
+        std::format("{}{}{}", er ? refusal_exec_id_ + " " : std::string{}, to_string(seen_.refusal_hand_off),
+                    seen_.refusal_error.empty() ? "" : ": " + seen_.refusal_error),
+        {seen_.refusal_id});
+  }
   if (!seen_.violation) {
     add(CheckKind::evidence, "serve.order_accepted", "the broker ledger accepted the order",
         seen_.order_accepted, seen_.order_accepted ? "accepted" : seen_.accept_error,
@@ -889,6 +960,30 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
                   counters.business_rejects_sent, counters.business_rejects_received,
                   counters.unsupported_messages_in),
       {});
+}
+
+json Run::refusal_json() const {
+  if (!seen_.refusal) {
+    return nullptr;
+  }
+  const auto &r = *seen_.refusal;
+  const bool er = r.form == fixtures::OrderRefusal::Form::execution_report;
+  json out{{"form", er ? "execution_report_rejected" : "business_message_reject"},
+           {"text", r.text},
+           {"hand_off", to_string(seen_.refusal_hand_off)},
+           {"detail", seen_.refusal_error},
+           {"meaning", "the broker's terminal answer to the refused order, sent before its Logout. "
+                       "hand_off has the same meaning as for the mandatory reports: it is not "
+                       "evidence that the initiator received or applied the answer"}};
+  if (er) {
+    out["exec_id"] = r.exec_id;
+    out["order_id"] = "NONE";
+    out["ord_rej_reason"] = r.ord_rej_reason;
+  } else {
+    out["ref_seq_num"] = r.ref_seq_num;
+    out["business_reject_reason"] = r.business_reject_reason;
+  }
+  return out;
 }
 
 json Run::manifest() const {
@@ -974,6 +1069,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
         {"counters", to_json(counters)}}},
       {"order", order},
       {"later_orders", seen_.later_orders},
+      {"refusal", refusal_json()},
       {"mandatory_reports",
        json::array({json{{"report", "New"},
                          {"exec_id", ack_exec_id_},

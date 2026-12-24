@@ -145,6 +145,65 @@ read_report(const FIX::Message &message) {
   return r;
 }
 
+/// A terminal refusal as this client reads it: an ExecutionReport with
+/// ExecType=8 and OrdStatus=8, nothing executed, and the reason the broker
+/// gave. Read with this file's own parsing, like every report here.
+struct TerminalReject {
+  std::string order_id;
+  std::string exec_id;
+  std::string cl_ord_id;
+  std::string symbol;
+  std::string side;
+  std::int64_t cum_qty{};
+  std::int64_t leaves_qty{};
+  std::int64_t ord_rej_reason{};
+  std::string text;
+};
+
+/// Reads an ExecutionReport Rejected; refuses anything else, including a
+/// reject that claims an execution (CumQty, LeavesQty or AvgPx not zero).
+[[nodiscard]] inline std::expected<TerminalReject, std::string> read_reject(const FIX::Message &message) {
+  const auto &header = message.getHeader();
+  if (!header.isSetField(35) || header.getField(35) != "8") {
+    return std::unexpected("not an ExecutionReport");
+  }
+  TerminalReject r;
+  for (const auto &[tag, field] : {std::pair{37, &r.order_id}, std::pair{17, &r.exec_id}, std::pair{11, &r.cl_ord_id},
+                                   std::pair{55, &r.symbol}, std::pair{54, &r.side}, std::pair{58, &r.text}}) {
+    auto value = raw_tag(message, tag);
+    if (!value) {
+      return std::unexpected(value.error());
+    }
+    *field = std::move(*value);
+  }
+  for (const auto &[tag, expected] : {std::pair{150, "8"}, std::pair{39, "8"}}) {
+    const auto value = raw_tag(message, tag);
+    if (!value) {
+      return std::unexpected(value.error());
+    }
+    if (*value != expected) {
+      return std::unexpected(std::format("tag {} is '{}', not Rejected (8)", tag, *value));
+    }
+  }
+  for (const auto &[tag, field] : {std::pair{14, &r.cum_qty}, std::pair{151, &r.leaves_qty},
+                                   std::pair{103, &r.ord_rej_reason}}) {
+    const auto value = read_whole(message, tag);
+    if (!value) {
+      return std::unexpected(value.error());
+    }
+    *field = *value;
+  }
+  const auto avg = read_cents(message, 6);
+  if (!avg) {
+    return std::unexpected(avg.error());
+  }
+  if (r.cum_qty != 0 || r.leaves_qty != 0 || *avg != 0) {
+    return std::unexpected(std::format("a reject claims CumQty={} LeavesQty={} AvgPx(cents)={}", r.cum_qty,
+                                       r.leaves_qty, *avg));
+  }
+  return r;
+}
+
 /// A ClientLedger fed by read_report: what the external application would
 /// hold if it applied the reports correctly.
 class IndependentClient {

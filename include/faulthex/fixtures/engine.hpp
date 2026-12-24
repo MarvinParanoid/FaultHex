@@ -14,6 +14,7 @@
 // (`acknowledge`, `fill`, `send_order`) are issued from the test thread.
 
 #include "faulthex/fixtures/order_read.hpp"
+#include "faulthex/fixtures/refusal.hpp"
 #include "faulthex/model/ledger.hpp"
 
 #include <quickfix/Application.h>
@@ -178,6 +179,11 @@ public:
   ///
   /// The broker's own ledger is untouched: one execution, described twice.
   [[nodiscard]] std::expected<void, std::string> repeat(const std::string &exec_id);
+
+  /// Sends the answer to an order the broker refuses. The ledger is not
+  /// touched. Success means the FIX engine took the message for the
+  /// session, as for every other send here; it says nothing of delivery.
+  [[nodiscard]] std::expected<void, std::string> refuse(const OrderRefusal &refusal);
 
   [[nodiscard]] bool wait_logon(std::chrono::milliseconds timeout) const;
   [[nodiscard]] bool wait_order(std::chrono::milliseconds timeout) const;
