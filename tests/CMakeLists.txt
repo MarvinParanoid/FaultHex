@@ -145,6 +145,60 @@ foreach(scenario market limit second refused session-only)
     TIMEOUT ${_faulthex_serve_e2e_timeout} RUN_SERIAL TRUE)
 endforeach()
 
+# The same, with --config and --out relative to another working directory.
+add_test(NAME cli.serve.e2e.relative-out COMMAND ${CMAKE_COMMAND}
+  -DFAULTHEX=$<TARGET_FILE:faulthex>
+  -DDRIVER=$<TARGET_FILE:faulthex_serve_driver>
+  -DDICTIONARY=${FAULTHEX_FIX44_XML}
+  -DSCENARIO=market
+  -DOUT_MODE=relative
+  "-DRUN_ROOT=${FAULTHEX_CLI_RUNS}/serve e2e relative-out"
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexServeE2E.cmake"
+)
+set_tests_properties(cli.serve.e2e.relative-out PROPERTIES
+  TIMEOUT ${_faulthex_serve_e2e_timeout} RUN_SERIAL TRUE)
+
+# The installed kit (P1.1.1 Stage F): staged with `cmake --install` into a
+# prefix outside the source tree, then driven as its own process with the
+# kit's dictionary, from another working directory. The driver is the same
+# independent initiator; only faulthex comes from the kit.
+set(FAULTHEX_KIT "${FAULTHEX_CLI_RUNS}/installed kit")
+add_test(NAME cli.serve.kit.stage COMMAND ${CMAKE_COMMAND}
+  -DBUILD_DIR=${PROJECT_BINARY_DIR}
+  "-DPREFIX=${FAULTHEX_KIT}"
+  -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+  -DBINDIR=${CMAKE_INSTALL_BINDIR}
+  -DDATADIR=${CMAKE_INSTALL_DATADIR}
+  -DDOCDIR=${CMAKE_INSTALL_DOCDIR}
+  -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexStageKit.cmake"
+)
+set_tests_properties(cli.serve.kit.stage PROPERTIES TIMEOUT 120 FIXTURES_SETUP faulthex_kit RUN_SERIAL TRUE)
+set(_faulthex_kit_bin "${FAULTHEX_KIT}/${CMAKE_INSTALL_BINDIR}/faulthex${CMAKE_EXECUTABLE_SUFFIX}")
+set(_faulthex_kit_dictionary "${FAULTHEX_KIT}/${CMAKE_INSTALL_DATADIR}/faulthex/FIX44.xml")
+foreach(case "market;absolute" "refused;relative" "session-only;relative")
+  list(GET case 0 scenario)
+  list(GET case 1 mode)
+  add_test(NAME cli.serve.kit.e2e.${scenario} COMMAND ${CMAKE_COMMAND}
+    "-DFAULTHEX=${_faulthex_kit_bin}"
+    -DDRIVER=$<TARGET_FILE:faulthex_serve_driver>
+    "-DDICTIONARY=${_faulthex_kit_dictionary}"
+    -DSCENARIO=${scenario}
+    -DOUT_MODE=${mode}
+    "-DRUN_ROOT=${FAULTHEX_CLI_RUNS}/kit e2e ${scenario}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexServeE2E.cmake"
+  )
+  set_tests_properties(cli.serve.kit.e2e.${scenario} PROPERTIES
+    TIMEOUT ${_faulthex_serve_e2e_timeout} RUN_SERIAL TRUE FIXTURES_REQUIRED faulthex_kit)
+endforeach()
+add_test(NAME cli.serve.kit.config.invalid COMMAND ${CMAKE_COMMAND}
+  -DFAULTHEX_EXPECT_EXIT=64
+  "-DFAULTHEX_EXPECT_OUTPUT=session-only"
+  "-DFAULTHEX_COMMAND=${_faulthex_kit_bin};serve;--config;${FAULTHEX_SERVE_BAD}/unknown-profile.json;--out;${FAULTHEX_SERVE_UNUSED}"
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexExpectExit.cmake"
+)
+set_tests_properties(cli.serve.kit.config.invalid PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED faulthex_kit)
+
 # Output content, separate from the exit code.
 add_test(NAME cli.version_reports_pins COMMAND faulthex --version)
 set_tests_properties(cli.version_reports_pins PROPERTIES

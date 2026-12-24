@@ -12,6 +12,9 @@
 #         -DSCENARIO=<market|limit|second|refused|session-only>
 #         -DRUN_ROOT=<dir> -P FaultHexServeE2E.cmake
 #
+# Optional: -DOUT_MODE=relative runs serve from a working directory of its
+# own (with a space in its name) and gives --config and --out relative to it.
+#
 # serve's expected exit code and verdict follow from the scenario: refused is
 # FAIL (exit 1), every other scenario PASS (exit 0). The driver must exit 0.
 
@@ -44,13 +47,26 @@ if(NOT config_rc STREQUAL "0")
   message(FATAL_ERROR "the driver could not write a configuration (${config_rc})")
 endif()
 
+set(serve_config "${config}")
+set(serve_out "${run}")
+set(serve_cwd "${RUN_ROOT}")
+if(OUT_MODE STREQUAL "relative")
+  set(serve_cwd "${RUN_ROOT}/serve cwd")
+  file(MAKE_DIRECTORY "${serve_cwd}")
+  set(serve_config "../serve config.json")
+  set(serve_out "../serve run")
+elseif(DEFINED OUT_MODE AND NOT OUT_MODE STREQUAL "absolute")
+  message(FATAL_ERROR "OUT_MODE must be absolute or relative")
+endif()
+
 execute_process(
-  COMMAND "${FAULTHEX}" serve --config "${config}" --out "${run}"
+  COMMAND "${FAULTHEX}" serve --config "${serve_config}" --out "${serve_out}"
   COMMAND "${DRIVER}" drive --scenario "${SCENARIO}" --run "${run}" --work "${work}"
           --dictionary "${DICTIONARY}"
   RESULTS_VARIABLE exit_codes
   OUTPUT_VARIABLE out
   ERROR_VARIABLE err
+  WORKING_DIRECTORY "${serve_cwd}"
   TIMEOUT 180
 )
 
@@ -77,3 +93,10 @@ string(JSON external GET "${summary_text}" "external_business" "status")
 if(NOT status STREQUAL expected_status OR NOT external STREQUAL "not_evaluated")
   message(FATAL_ERROR "summary.json says status '${status}', external_business '${external}'")
 endif()
+
+# Every documented artifact is where --out said, whichever way it was given.
+foreach(artifact config.json manifest.json events.jsonl summary.json quickfix)
+  if(NOT EXISTS "${run}/${artifact}")
+    message(FATAL_ERROR "no ${artifact} in ${run}")
+  endif()
+endforeach()
