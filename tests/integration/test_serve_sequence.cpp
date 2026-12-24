@@ -59,7 +59,10 @@ json sequence_of(const ServeRun &run) { return summary_of(run).at("session").at(
 
 States lifecycle_of(const std::filesystem::path &out) {
   States states;
-  for (const auto &entry : read_json(out / "summary.json").at("lifecycle")) {
+  // A named document: a range-for over a member of a temporary dangles
+  // before C++23's lifetime extension (P2718), which GCC 14 lacks.
+  const auto summary = read_json(out / "summary.json");
+  for (const auto &entry : summary.at("lifecycle")) {
     states.push_back(entry.at("state").get<std::string>());
   }
   return states;
@@ -524,7 +527,7 @@ void check_unconfirmed_first_order(const ServeRun &run, const serve::ServeOutcom
   const auto logouts = std::ranges::count(raw.types(), std::string{"5"});
   CHECK(logouts == 1);
   const auto summary = summary_of(run);
-  CHECK(summary.at("order").at("origin") == origin);
+  CHECK(summary.at("order").at("origin") == json(origin)); // json == string_view is ambiguous on MSVC (C2666)
   CHECK(summary.at("order").at("violation").is_null());
   CHECK(summary.at("order").at("order_id").is_null());
   CHECK(summary.at("refusal").is_null());
