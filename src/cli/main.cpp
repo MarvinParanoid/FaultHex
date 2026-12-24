@@ -26,7 +26,12 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -87,9 +92,14 @@ constexpr std::string_view kServeUsage =
     "  faulthex serve --config FILE --out DIR\n"
     "\n"
     "Listens on 127.0.0.1 at the configured port and waits for the configured\n"
-    "initiator to log on. The first NewOrderSingle the profile accepts is\n"
-    "answered with an ExecutionReport New and an ExecutionReport Filled at the\n"
-    "profile's price; the run then waits for the initiator's Logout.\n"
+    "initiator to log on. Two profiles:\n"
+    "  new-then-fill  the first NewOrderSingle the profile accepts is answered\n"
+    "                 with an ExecutionReport New and an ExecutionReport Filled\n"
+    "                 at the profile's price, and the run waits for the\n"
+    "                 initiator's Logout. An order the profile refuses is\n"
+    "                 answered with an ExecutionReport Rejected, then a Logout.\n"
+    "  session-only   the session is held for the planned period, then the\n"
+    "                 broker logs out. No order is taken or executed.\n"
     "\n"
     "Only synthetic sessions on the local machine are in scope. All FIX traffic\n"
     "is stored in the run directory (QuickFIX store and logs): never use real\n"
@@ -97,7 +107,8 @@ constexpr std::string_view kServeUsage =
     "\n"
     "Options:\n"
     "  --config FILE  the serve configuration (JSON). Checked before anything\n"
-    "                 listens. Example: examples/serve/new-then-fill.json in\n"
+    "                 listens. Examples: examples/serve/new-then-fill.json and\n"
+    "                 examples/serve/session-only.json in\n"
     "                 the sources, share/doc/faulthex/examples/serve/ when\n"
     "                 installed; reference: docs/serve.md.\n"
     "  --out DIR      the run's directory. Required. Refused if it exists and\n"
@@ -129,6 +140,34 @@ constexpr std::string_view kServeUsage =
 std::atomic<bool> g_stop_requested{false};
 
 extern "C" void request_stop(int) { g_stop_requested.store(true); }
+
+/// Set once the serve run has returned and written its artifacts.
+std::atomic<bool> g_run_finished{false};
+
+#ifdef _WIN32
+/// G13: a console window's Ctrl+C, Ctrl+Break and close button all end the
+/// run in order, as SIGINT does on Linux. Ctrl+C and Ctrl+Break return at
+/// once and the run ends as `interrupted`. Closing the window ends the
+/// process as soon as this handler returns, so the handler waits -- at most
+/// 4.5 s, inside the time Windows allows -- for the run to write its
+/// artifacts. If the run needs longer, they may be incomplete.
+BOOL WINAPI console_stop(DWORD type) {
+  switch (type) {
+  case CTRL_C_EVENT:
+  case CTRL_BREAK_EVENT:
+    g_stop_requested.store(true);
+    return TRUE;
+  case CTRL_CLOSE_EVENT:
+    g_stop_requested.store(true);
+    for (int waited = 0; waited < 45 && !g_run_finished.load(); ++waited) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return TRUE;
+  default:
+    return FALSE;
+  }
+}
+#endif
 
 /// A usage error carries the message the user needs; nothing else is printed.
 struct Usage {
@@ -323,6 +362,9 @@ int run_serve(const std::vector<std::string_view> &args) {
   g_stop_requested.store(false);
   std::signal(SIGINT, request_stop);
   std::signal(SIGTERM, request_stop);
+#ifdef _WIN32
+  SetConsoleCtrlHandler(console_stop, TRUE);
+#endif
 
   // The banner is printed with the run's first line, so that a refused
   // output directory -- a usage error, before any run -- prints none.
@@ -344,6 +386,7 @@ int run_serve(const std::vector<std::string_view> &args) {
     banner();
     line(text);
   });
+  g_run_finished.store(true);
   if (outcome.refused_output) {
     std::println(stderr, "faulthex serve: {}", outcome.summary);
     return faulthex::to_int(ExitCode::usage);
