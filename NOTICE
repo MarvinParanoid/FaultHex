@@ -21,6 +21,11 @@ QuickFIX/C++ -- https://github.com/quickfix/quickfix
   binary packages carry them in quickfix-patches/ beside this file.
   Includes the FIX 4.4 data dictionary (spec/FIX44.xml), distributed under
   the same license terms (see spec/COPYRIGHT.xml in the upstream tree).
+  The QuickFIX tree bundles code that is compiled into its library, and so
+  into the faulthex executable:
+    pugixml 1.14 -- Copyright (c) 2006-2024 Arseny Kapoulkine; MIT License.
+    double-conversion -- Copyright 2010 the V8 project authors; BSD 3-Clause.
+    scope_guard -- released into the public domain (The Unlicense).
 
 Asio (standalone) -- https://github.com/chriskohlhoff/asio
   Pinned commit 190a8d8daf1cc62909b4e0c72ff491ba264ca98e (tag asio-1-39-0)
@@ -29,10 +34,14 @@ Asio (standalone) -- https://github.com/chriskohlhoff/asio
 Catch2 -- https://github.com/catchorg/Catch2
   Pinned commit 08092139210881f01a34e60c5f2fd6afa0ea4024 (tag v3.16.1)
   Boost Software License, Version 1.0.
+  Used by the tests only; it is not part of the faulthex executable.
 
 nlohmann/json -- https://github.com/nlohmann/json
   Pinned commit 55f93686c01528224f448c19128836e7df245f72 (tag v3.12.0)
   MIT License.
+
+THIRD_PARTY_NOTICES.md lists every component with its licence. Binary
+packages carry the licence texts in licenses/ beside this file.
 
 FIX Protocol is a trademark of FIX Protocol Ltd. FaultHex is an independent
 project and is not affiliated with, endorsed by, or sponsored by FIX Protocol
