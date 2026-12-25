@@ -272,6 +272,11 @@ TEST_CASE("scenario S05: an explicit reject is the scenario's outcome, not a FAI
   CHECK(tag(ers[0], 14) == "0");
   CHECK(tag(ers[0], 151) == "0");
   CHECK(outcome.simulator == Status::pass);
+  // SR-10: an ExecutionReport Rejected is not a Session Reject.
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &rejects = summary.at("session").at("session_rejects");
+  CHECK(rejects.at("outbound") == 0);
+  CHECK(rejects.at("inbound") == 0);
 }
 
 // F-M15, F-M16, SR-01: an order the broker's session engine refuses (a tag

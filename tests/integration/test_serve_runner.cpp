@@ -1208,6 +1208,57 @@ TEST_CASE("serve: session-level traffic is counted by type and direction",
   }
 }
 
+// F-M15/F-M16, SR-18: the legacy new-then-fill profile records the Session
+// Reject of an order the engine refuses, and explains the missing order.
+TEST_CASE("serve: an order the session engine rejects is recorded in the legacy profile",
+          "[serve][runner][m1.1][session_reject]") {
+  ServeRun run({.order = 3});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  FIX::Message order = test::synthetic_order("SYN-SR-LEGACY", "SYNX", "100");
+  order.setField(660, "12"); // AcctIDSource outside the FIX 4.4 enumeration
+  raw.send(order, "D");
+  const auto seen = raw.read_for(std::chrono::seconds(6));
+  CHECK(seen.find("\x01" "35=3\x01") != std::string::npos);
+  CHECK(seen.find("\x01" "35=8\x01") == std::string::npos); // SR-16
+  const auto &outcome = run.finish();
+  CHECK(outcome.termination == Termination::order_timeout);
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &rejects = summary.at("session").at("session_rejects");
+  CHECK(rejects.at("outbound") == 1);
+  REQUIRE(rejects.at("events").size() == 1);
+  CHECK(rejects.at("events")[0].at("ref_tag_id") == 660);
+  CHECK(rejects.at("events")[0].at("session_reject_reason") == 5);
+  CHECK(summary.dump().find("SYN-SR-LEGACY") == std::string::npos);
+  bool explained = false;
+  for (const auto &warning : outcome.warnings) {
+    explained = explained || warning.find("rejected by the session engine") != std::string::npos;
+  }
+  CHECK(explained);
+}
+
+// SR-17: the session-only profile records a Reject the initiator sends.
+TEST_CASE("serve session-only: a Reject from the initiator is recorded", "[serve][runner][m1.1][session_reject]") {
+  ServeRun run({.hold = 2});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  FIX::Message reject;
+  reject.setField(FIX::FIELD::RefSeqNum, "1");
+  reject.setField(FIX::FIELD::SessionRejectReason, "99");
+  raw.send(reject, "3");
+  (void)raw.read_for(std::chrono::seconds(5));
+  (void)run.finish();
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &rejects = summary.at("session").at("session_rejects");
+  CHECK(rejects.at("inbound") == 1);
+  CHECK(rejects.at("outbound") == 0);
+  REQUIRE(rejects.at("events").size() == 1);
+  CHECK(rejects.at("events")[0].at("direction") == "inbound");
+  CHECK(rejects.at("events")[0].at("session_reject_reason") == 99);
+}
+
 // ---------------------------------------------------------------------------
 // P1.1.1 G4: a standard FIX 4.4 order with more than the profile models
 // ---------------------------------------------------------------------------
