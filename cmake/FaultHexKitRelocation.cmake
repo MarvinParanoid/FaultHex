@@ -16,8 +16,12 @@
 #         -DBUILD_DIR=<build tree> -DSOURCE_DIR=<source tree>
 #         -DMINIMAL_PATH=<ON|OFF> -P FaultHexKitRelocation.cmake
 #
-# MINIMAL_PATH runs the kit with PATH emptied. It is OFF only where the
-# build itself needs a runtime from PATH (MSVC AddressSanitizer).
+# MINIMAL_PATH runs the kit with nothing of the user's PATH: empty on Linux,
+# and on Windows the system directory alone. Windows needs a value there:
+# `cmake -E env PATH= <exe>` fails to start any process with CMake 4.2.1
+# (R02-F-01), and faulthex.exe imports only DLLs of the system directory. It
+# is OFF only where the build itself needs a runtime from PATH (MSVC
+# AddressSanitizer).
 
 foreach(var KIT WORK BINDIR DATADIR DOCDIR BUILD_DIR SOURCE_DIR)
   if(NOT DEFINED ${var})
@@ -40,7 +44,14 @@ file(WRITE "${cwd}/share/faulthex/FIX44.xml" "this is not a FIX dictionary eithe
 
 set(env "${CMAKE_COMMAND}" -E env)
 if(MINIMAL_PATH)
-  list(APPEND env "PATH=")
+  set(minimal_path "")
+  if(CMAKE_HOST_WIN32)
+    if("$ENV{SystemRoot}" STREQUAL "")
+      message(FATAL_ERROR "SystemRoot is not set: cannot name the Windows system directory")
+    endif()
+    file(TO_NATIVE_PATH "$ENV{SystemRoot}/System32" minimal_path)
+  endif()
+  list(APPEND env "PATH=${minimal_path}")
 endif()
 
 function(kit_run kit out_rc out_stdout out_stderr)
