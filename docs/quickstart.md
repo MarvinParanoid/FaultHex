@@ -43,7 +43,7 @@ KIT=$PWD/faulthex-0.2.0-alpha.1
 
 ```
 faulthex 0.2.0-alpha.1
-  build          Release (GNU 14.2.0)
+  build          Release (GNU 16.2.1)
   quickfix       2ce8a60667d95a55cdc57a210f165e19cb757126
   quickfix patch 0001-0006 (6 patches, stack 700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8)
   asio           1.39.0 (190a8d8daf1cc62909b4e0c72ff491ba264ca98e)
@@ -254,7 +254,34 @@ recognise an order your application already sent to an earlier run.
 
 ### 6. Results
 
-The terminal ends with the verdict, and the exit codes are those of Part 1.
+While the run goes on, the terminal follows it. After your Logout it ends
+with the verdict:
+
+```
+Session established
+Waiting for order
+Order accepted
+  ClOrdID: SYN-ORD-0001
+  Symbol: SYNX
+  Quantity: 100
+Acknowledgement issued
+Execution issued
+  LastQty: 100
+  LastPx: 100.00
+  AvgPx: 100.00
+  CumQty: 100
+  LeavesQty: 0
+Waiting for Logout
+
+Termination: initiator_logout
+Simulator result: PASS
+External business verdict: NOT EVALUATED
+serve: the simulator completed new-then-fill (ended by initiator_logout)
+
+Artifacts: runs/serve-001
+```
+
+The exit codes are those of Part 1.
 `runs/serve-001/summary.json` holds the verdict, the session's sequence
 decisions, the order and the reports sent; `events.jsonl` is the journal.
 
