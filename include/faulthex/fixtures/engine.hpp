@@ -13,6 +13,7 @@
 // call from inside a callback is how these harnesses deadlock. Commands
 // (`acknowledge`, `fill`, `send_order`) are issued from the test thread.
 
+#include "faulthex/fixtures/event_queue.hpp"
 #include "faulthex/fixtures/order_read.hpp"
 #include "faulthex/fixtures/refusal.hpp"
 #include "faulthex/fixtures/sequence_policy.hpp"
@@ -25,7 +26,9 @@
 #include <filesystem>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -97,6 +100,79 @@ struct InboundOrder {
   /// The accepted session it arrived in: 1 for the first Logon the engine
   /// accepted, 2 for the next, and so on.
   std::size_t session_ordinal{};
+};
+
+/// One session-level message as the broker's engine saw it (M1.1, F-M16,
+/// F-M17): Logon, Logout, Heartbeat, TestRequest, ResendRequest,
+/// SequenceReset and Reject in both directions, and BusinessMessageReject.
+///
+/// Only numbers and flags. A field is present only if the message carried it
+/// and it reads as what FIX says it is; otherwise it is absent, and a tag
+/// that was there but unreadable is listed in `unreadable_fields`. No text
+/// from the wire is kept: Text (58), TestReqID (112) and the like are
+/// reduced to "present" or to a comparison made in memory.
+///
+/// Outbound means QuickFIX passed the message to toAdmin/toApp on its way
+/// out: handed to the session, not proven delivered.
+struct SessionMessageRecord {
+  enum class Direction : std::uint8_t { inbound, outbound };
+  std::uint64_t ordinal{};  ///< 1, 2, ... in the order the engine saw them
+  Direction direction{Direction::inbound};
+  std::string msg_type;     ///< 35, one or two letters or digits
+  std::optional<std::uint64_t> msg_seq_num; ///< 34
+  std::int64_t t_ms{};      ///< steady milliseconds since the engine was created
+  // Reject (35=3), BusinessMessageReject (35=j)
+  std::optional<std::uint64_t> ref_seq_num;  ///< 45
+  std::optional<std::uint64_t> ref_tag_id;   ///< 371 (Reject)
+  std::optional<std::string> ref_msg_type;   ///< 372
+  std::optional<std::uint64_t> reason;       ///< 373 (Reject) or 380 (BMR)
+  bool ref_id_present{};                     ///< 379 (BMR)
+  bool text_present{};                       ///< 58, never copied
+  // Logon (35=A)
+  std::optional<std::uint64_t> heart_bt_int; ///< 108
+  std::optional<bool> reset_seq_num_flag;    ///< 141
+  // Heartbeat (35=0): does its 112 answer a TestRequest the other side sent?
+  std::optional<bool> answers_test_request;
+  bool test_req_id_present{};                ///< 112 (Heartbeat, TestRequest)
+  // ResendRequest (35=2) and SequenceReset (35=4)
+  std::optional<std::uint64_t> begin_seq_no; ///< 7
+  std::optional<std::uint64_t> end_seq_no;   ///< 16
+  std::optional<std::uint64_t> new_seq_no;   ///< 36
+  std::optional<bool> gap_fill;              ///< 123
+  std::vector<int> unreadable_fields;
+
+  friend bool operator==(const SessionMessageRecord &, const SessionMessageRecord &) = default;
+};
+
+/// The records kept, and how many did not fit. Counters stay exact either
+/// way; only the records are bounded.
+struct SessionMessageLog {
+  static constexpr std::size_t kCapacity = 512;
+  std::vector<SessionMessageRecord> records;
+  std::size_t dropped{};
+};
+
+/// An OrderCancelRequest (35=F) or OrderCancelReplaceRequest (35=G) the
+/// scenario broker received. Identifiers as received, in memory only.
+struct InboundRequest {
+  char msg_type{'F'};
+  std::optional<std::string> cl_ord_id;      ///< 11
+  std::optional<std::string> orig_cl_ord_id; ///< 41
+  std::optional<std::string> order_id;       ///< 37
+  std::uint64_t seq_num{};
+  bool poss_dup{};
+  std::size_t session_ordinal{};
+};
+
+/// An OrderCancelReject (35=9) to send.
+struct CancelReject {
+  std::string order_id;       ///< 37: the broker's OrderID, or "NONE"
+  std::string cl_ord_id;      ///< 11 of the request
+  std::string orig_cl_ord_id; ///< 41 of the request
+  char ord_status{'0'};       ///< 39: the order's current status (FIX value)
+  char response_to{'1'};      ///< 434: 1 cancel, 2 cancel/replace
+  int reason{99};             ///< 102
+  std::string text;           ///< 58: the broker's stable code
 };
 
 /// What the counterparty's Logon proposed.
@@ -213,6 +289,14 @@ public:
   /// The demo experiments do not call it: their reconnects are the subject
   /// under test.
   void enforce_run_session_policy() { run_session_policy_ = true; }
+  /// The scenario profile (M1.1): OrderCancelRequest and
+  /// OrderCancelReplaceRequest are recorded for the runner, which answers
+  /// them itself with an OrderCancelReject, instead of being refused by the
+  /// FIX engine with a BusinessMessageReject. Call before start().
+  void record_cancel_requests() { cancel_requests_recorded_ = true; }
+  /// Called after each inbound event is recorded, outside the engine's lock,
+  /// from QuickFIX's thread. Set before start().
+  void set_event_sink(std::function<void(Inbound)> sink) { sink_ = std::move(sink); }
   void stop();
 
   /// Accepts the order received so far and sends its acknowledgement. Under
@@ -239,6 +323,18 @@ public:
   /// touched. Success means the FIX engine took the message for the
   /// session, as for every other send here; it says nothing of delivery.
   [[nodiscard]] std::expected<void, std::string> refuse(const OrderRefusal &refusal);
+
+  /// Sends a report built elsewhere (the scenario runner's ReportFactory).
+  /// The engine's own ledger is not involved.
+  [[nodiscard]] std::expected<void, std::string> send_report(const model::ExecutionReport &report) {
+    return send(report);
+  }
+  /// Sends an OrderCancelReject. The ledger is not touched.
+  [[nodiscard]] std::expected<void, std::string> send_cancel_reject(const CancelReject &reject);
+  /// Every OrderCancelRequest and OrderCancelReplaceRequest recorded.
+  [[nodiscard]] std::vector<InboundRequest> inbound_requests() const;
+  /// The session-level messages seen so far, and how many did not fit.
+  [[nodiscard]] SessionMessageLog session_messages() const;
 
   [[nodiscard]] bool wait_logon(std::chrono::milliseconds timeout) const;
   [[nodiscard]] bool wait_order(std::chrono::milliseconds timeout) const;
@@ -307,6 +403,10 @@ private:
   [[nodiscard]] std::expected<void, std::string> send(const model::ExecutionReport &report);
   /// Under the lock: records that something happened, and wakes waiters.
   void bump();
+  /// Under the lock: keeps one session-level record (bounded).
+  void keep(SessionMessageRecord record);
+  /// Outside the lock.
+  void emit(InboundKind kind, std::size_t index) const;
 
   model::BrokerLedger ledger_;
   std::unique_ptr<Impl> impl_;
@@ -328,6 +428,19 @@ private:
   /// Set before start() and only read by callbacks after it.
   bool orders_supported_{true};
   bool run_session_policy_{false};
+  bool cancel_requests_recorded_{false};
+  std::function<void(Inbound)> sink_;
+  std::vector<InboundRequest> requests_;
+  SessionMessageLog session_log_;
+  std::uint64_t session_ordinal_{};
+  std::chrono::steady_clock::time_point created_{std::chrono::steady_clock::now()};
+  /// TestReqIDs awaiting a Heartbeat, by the side that sent the TestRequest.
+  /// Compared in memory, never written anywhere; at most a few each.
+  std::deque<std::string> test_requests_from_peer_;
+  std::deque<std::string> test_requests_from_us_;
+  /// ClOrdIDs of application messages the FIX engine is about to refuse with
+  /// a BusinessMessageReject, by MsgSeqNum, so toApp can add 379.
+  std::deque<std::pair<std::uint64_t, std::string>> refused_ref_ids_;
 };
 
 /// A started broker and the port it is listening on.

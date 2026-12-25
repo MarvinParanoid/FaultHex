@@ -12,7 +12,9 @@
 #include <quickfix/SocketInitiator.h>
 #include <quickfix/fix44/BusinessMessageReject.h>
 #include <quickfix/fix44/ExecutionReport.h>
+#include <quickfix/fix44/OrderCancelReject.h>
 
+#include <algorithm>
 #include <format>
 #include <sstream>
 #include <utility>
@@ -251,6 +253,9 @@ std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusa
     report.setField(FIX::FIELD::AvgPx, "0");
     report.setField(FIX::FIELD::ClOrdID, refusal.cl_ord_id);
     report.setField(FIX::FIELD::Symbol, refusal.symbol);
+    if (!refusal.order_qty.empty()) {
+      report.setField(FIX::FIELD::OrderQty, refusal.order_qty);
+    }
     report.setField(FIX::FIELD::OrdRejReason, std::to_string(refusal.ord_rej_reason));
     report.setField(FIX::FIELD::Text, refusal.text);
     report.set(FIX::TransactTime(FIX::UtcTimeStamp::now()));
@@ -259,12 +264,37 @@ std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusa
     FIX44::BusinessMessageReject reject(FIX::RefMsgType(FIX::MsgType_NewOrderSingle),
                                         FIX::BusinessRejectReason(refusal.business_reject_reason));
     reject.setField(FIX::FIELD::RefSeqNum, std::to_string(refusal.ref_seq_num));
+    if (!refusal.business_reject_ref_id.empty()) {
+      reject.setField(FIX::FIELD::BusinessRejectRefID, refusal.business_reject_ref_id);
+    }
     reject.setField(FIX::FIELD::Text, refusal.text);
     message = reject;
   }
   with_lock([this] { return counters_.app_messages_requested += 1; });
   if (!FIX::Session::sendToTarget(message, *session)) {
     return std::unexpected("sendToTarget refused the refusal");
+  }
+  return {};
+}
+
+std::expected<void, std::string> BrokerEngine::send_cancel_reject(const CancelReject &reject) {
+  const auto session = with_lock([&] { return session_; });
+  if (!session) {
+    return std::unexpected("no session has been created");
+  }
+  if (reject.order_id.empty() || reject.cl_ord_id.empty() || reject.orig_cl_ord_id.empty()) {
+    return std::unexpected("an OrderCancelReject needs OrderID, ClOrdID and OrigClOrdID");
+  }
+  FIX44::OrderCancelReject message(FIX::OrderID(reject.order_id), FIX::ClOrdID(reject.cl_ord_id),
+                                   FIX::OrigClOrdID(reject.orig_cl_ord_id), FIX::OrdStatus(reject.ord_status),
+                                   FIX::CxlRejResponseTo(reject.response_to));
+  message.setField(FIX::FIELD::CxlRejReason, std::to_string(reject.reason));
+  if (!reject.text.empty()) {
+    message.setField(FIX::FIELD::Text, reject.text);
+  }
+  with_lock([this] { return counters_.app_messages_requested += 1; });
+  if (!FIX::Session::sendToTarget(message, *session)) {
+    return std::unexpected("sendToTarget refused the OrderCancelReject");
   }
   return {};
 }
@@ -318,19 +348,54 @@ void BrokerEngine::onCreate(const FIX::SessionID &id) {
 }
 
 void BrokerEngine::onLogon(const FIX::SessionID &id) {
-  const std::lock_guard lock(mutex_);
-  session_ = id;
-  counters_.logons += 1;
-  logged_on_ = true;
-  bump();
+  std::size_t ordinal = 0;
+  {
+    const std::lock_guard lock(mutex_);
+    session_ = id;
+    counters_.logons += 1;
+    ordinal = counters_.logons;
+    logged_on_ = true;
+    bump();
+  }
+  emit(InboundKind::logon, ordinal);
 }
 
 void BrokerEngine::onLogout(const FIX::SessionID &) {
-  const std::lock_guard lock(mutex_);
-  counters_.logouts += 1;
-  logged_on_ = false;
-  logout_requested_ = false;
-  bump();
+  std::size_t ordinal = 0;
+  {
+    const std::lock_guard lock(mutex_);
+    counters_.logouts += 1;
+    ordinal = counters_.logouts;
+    logged_on_ = false;
+    logout_requested_ = false;
+    bump();
+  }
+  emit(InboundKind::session_ended, ordinal);
+}
+
+void BrokerEngine::emit(InboundKind kind, std::size_t index) const {
+  if (sink_) {
+    sink_(Inbound{.kind = kind, .index = index});
+  }
+}
+
+void BrokerEngine::keep(SessionMessageRecord record) {
+  record.ordinal = session_log_.records.size() + session_log_.dropped + 1;
+  record.t_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - created_)
+                    .count();
+  if (session_log_.records.size() < SessionMessageLog::kCapacity) {
+    session_log_.records.push_back(std::move(record));
+  } else {
+    session_log_.dropped += 1;
+  }
+}
+
+SessionMessageLog BrokerEngine::session_messages() const {
+  return with_lock([this] { return session_log_; });
+}
+
+std::vector<InboundRequest> BrokerEngine::inbound_requests() const {
+  return with_lock([this] { return requests_; });
 }
 
 namespace {
@@ -343,6 +408,111 @@ std::string msg_type_of(const FIX::Message &message) {
 
 bool flag_set(const FIX::FieldMap &fields, int tag) {
   return fields.isSetField(tag) && fields.getField(tag) == "Y";
+}
+
+/// A MsgType as FIX 4.4 writes them: one or two letters or digits. Anything
+/// else is not repeated into evidence.
+bool readable_msg_type(std::string_view value) {
+  return !value.empty() && value.size() <= 2
+      && std::ranges::all_of(value, [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+         });
+}
+
+/// A non-negative integer field, if present and readable; an unreadable one
+/// is listed and left absent -- never reported as 0.
+std::optional<std::uint64_t> number(const FIX::FieldMap &fields, int tag, std::vector<int> &unreadable) {
+  if (!fields.isSetField(tag)) {
+    return std::nullopt;
+  }
+  const auto &value = fields.getField(tag);
+  if (value.empty() || value.size() > 18 || value.find_first_not_of("0123456789") != std::string::npos) {
+    unreadable.push_back(tag);
+    return std::nullopt;
+  }
+  return std::stoull(value);
+}
+
+std::optional<bool> yes_no(const FIX::FieldMap &fields, int tag, std::vector<int> &unreadable) {
+  if (!fields.isSetField(tag)) {
+    return std::nullopt;
+  }
+  const auto &value = fields.getField(tag);
+  if (value == "Y" || value == "N") {
+    return value == "Y";
+  }
+  unreadable.push_back(tag);
+  return std::nullopt;
+}
+
+/// The record of one session-level message, without ordinal and time.
+SessionMessageRecord read_session_message(const FIX::Message &message, SessionMessageRecord::Direction direction,
+                                          const std::string &type) {
+  SessionMessageRecord r;
+  r.direction = direction;
+  r.msg_type = readable_msg_type(type) ? type : std::string{"?"};
+  const auto &header = message.getHeader();
+  r.msg_seq_num = number(header, FIX::FIELD::MsgSeqNum, r.unreadable_fields);
+  r.text_present = message.isSetField(FIX::FIELD::Text);
+  if (type == FIX::MsgType_Reject || type == FIX::MsgType_BusinessMessageReject) {
+    r.ref_seq_num = number(message, FIX::FIELD::RefSeqNum, r.unreadable_fields);
+    if (message.isSetField(FIX::FIELD::RefMsgType)) {
+      const auto &ref = message.getField(FIX::FIELD::RefMsgType);
+      if (readable_msg_type(ref)) {
+        r.ref_msg_type = ref;
+      } else {
+        r.unreadable_fields.push_back(FIX::FIELD::RefMsgType);
+      }
+    }
+    if (type == FIX::MsgType_Reject) {
+      r.ref_tag_id = number(message, FIX::FIELD::RefTagID, r.unreadable_fields);
+      r.reason = number(message, FIX::FIELD::SessionRejectReason, r.unreadable_fields);
+    } else {
+      r.reason = number(message, FIX::FIELD::BusinessRejectReason, r.unreadable_fields);
+      r.ref_id_present = message.isSetField(FIX::FIELD::BusinessRejectRefID);
+    }
+  } else if (type == FIX::MsgType_Logon) {
+    r.heart_bt_int = number(message, FIX::FIELD::HeartBtInt, r.unreadable_fields);
+    r.reset_seq_num_flag = yes_no(message, FIX::FIELD::ResetSeqNumFlag, r.unreadable_fields);
+  } else if (type == FIX::MsgType_Heartbeat || type == FIX::MsgType_TestRequest) {
+    r.test_req_id_present = message.isSetField(FIX::FIELD::TestReqID);
+  } else if (type == FIX::MsgType_ResendRequest) {
+    r.begin_seq_no = number(message, FIX::FIELD::BeginSeqNo, r.unreadable_fields);
+    r.end_seq_no = number(message, FIX::FIELD::EndSeqNo, r.unreadable_fields);
+  } else if (type == FIX::MsgType_SequenceReset) {
+    r.new_seq_no = number(message, FIX::FIELD::NewSeqNo, r.unreadable_fields);
+    r.gap_fill = yes_no(message, FIX::FIELD::GapFillFlag, r.unreadable_fields);
+  }
+  return r;
+}
+
+std::optional<std::string> field_if_set(const FIX::FieldMap &fields, int tag) {
+  return fields.isSetField(tag) ? std::optional<std::string>{fields.getField(tag)} : std::nullopt;
+}
+
+/// Answers a pending TestRequest of the other side, if `id` is one of them,
+/// and forgets it. Comparison only; the values are never written out.
+bool answer(std::deque<std::string> &pending, const std::optional<std::string> &id) {
+  if (!id) {
+    return false;
+  }
+  const auto found = std::ranges::find(pending, *id);
+  if (found == pending.end()) {
+    return false;
+  }
+  pending.erase(found);
+  return true;
+}
+
+void remember(std::deque<std::string> &pending, const std::optional<std::string> &id) {
+  constexpr std::size_t kPending = 8;
+  if (!id) {
+    return;
+  }
+  if (pending.size() == kPending) {
+    pending.pop_front();
+  }
+  pending.push_back(*id);
 }
 
 /// Every field of `map` and of its repeating groups, depth first, each with
@@ -393,6 +563,10 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
   const auto type = msg_type_of(message);
   const auto text = message.isSetField(FIX::FIELD::Text) ? message.getField(FIX::FIELD::Text) : std::string{};
   const bool gap_fill = flag_set(message, FIX::FIELD::GapFillFlag);
+  auto record = read_session_message(message, SessionMessageRecord::Direction::outbound, type);
+  const auto test_req_id = field_if_set(message, FIX::FIELD::TestReqID);
+  bool reject = false;
+  {
   const std::lock_guard lock(mutex_);
   if (type == FIX::MsgType_Logout) {
     counters_.logouts_sent += 1;
@@ -415,10 +589,15 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
     }
   } else if (type == FIX::MsgType_Reject) {
     counters_.session_rejects_sent += 1;
+    reject = true;
   } else if (type == FIX::MsgType_Heartbeat) {
     counters_.heartbeats_out += 1;
+    if (test_req_id) {
+      record.answers_test_request = answer(test_requests_from_peer_, test_req_id);
+    }
   } else if (type == FIX::MsgType_TestRequest) {
     counters_.test_requests_out += 1;
+    remember(test_requests_from_us_, test_req_id);
   } else if (type == FIX::MsgType_ResendRequest) {
     counters_.resend_requests_out += 1;
   } else if (type == FIX::MsgType_SequenceReset) {
@@ -426,10 +605,13 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
     if (gap_fill) {
       counters_.gap_fills_out += 1;
     }
-  } else {
-    return; // nothing a waiter cares about
   }
+  keep(std::move(record));
   bump();
+  }
+  if (reject) {
+    emit(InboundKind::session_message, 0);
+  }
 }
 
 void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(FIX::DoNotSend) {
@@ -464,11 +646,33 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
   }
 
   const bool business_reject = msg_type_of(message) == FIX::MsgType_BusinessMessageReject;
+  std::optional<std::uint64_t> ref_seq;
+  if (business_reject && message.isSetField(FIX::FIELD::RefSeqNum)) {
+    if (const auto parsed = parse_quantity(message.getField(FIX::FIELD::RefSeqNum)); parsed) {
+      ref_seq = static_cast<std::uint64_t>(*parsed);
+    }
+  }
 
   const std::lock_guard lock(mutex_);
   counters_.app_messages_out += 1;
   if (business_reject) {
     counters_.business_rejects_sent += 1;
+    // A BusinessMessageReject QuickFIX built for a message it refused on our
+    // behalf (UnsupportedMessageType) carries no 379. FIX 4.4 requires it
+    // whenever the refused message had an ID field: add the ClOrdID the
+    // refused message carried. Never on a retransmission: that is resent as
+    // it was first sent.
+    if (!poss_dup && ref_seq && !message.isSetField(FIX::FIELD::BusinessRejectRefID)) {
+      const auto found = std::ranges::find_if(refused_ref_ids_, [&](const auto &entry) { return entry.first == *ref_seq; });
+      if (found != refused_ref_ids_.end()) {
+        message.setField(FIX::FIELD::BusinessRejectRefID, found->second);
+        refused_ref_ids_.erase(found);
+      }
+    }
+    if (!poss_dup) {
+      keep(read_session_message(message, SessionMessageRecord::Direction::outbound,
+                                FIX::MsgType_BusinessMessageReject));
+    }
   }
   if (poss_dup) {
     counters_.app_messages_resent += 1;
@@ -535,10 +739,18 @@ void BrokerEngine::fromAdmin(const FIX::Message &message, const FIX::SessionID &
     }
   }
 
+  auto record = read_session_message(message, SessionMessageRecord::Direction::inbound, type);
+  const auto test_req_id = field_if_set(message, FIX::FIELD::TestReqID);
   std::optional<LogonPolicyDecision> refusal;
   {
   const std::lock_guard lock(mutex_);
   counters_.admin_messages_in += 1;
+  if (type == FIX::MsgType_Heartbeat && test_req_id) {
+    record.answers_test_request = answer(test_requests_from_us_, test_req_id);
+  } else if (type == FIX::MsgType_TestRequest) {
+    remember(test_requests_from_peer_, test_req_id);
+  }
+  keep(std::move(record));
   if (facts) {
     facts->run_already_refused = !sequence_.decisions.empty() && !sequence_.decisions.front().accepted;
     auto decision = decide_logon(*facts);
@@ -592,19 +804,58 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
   // Copy, record, notify. Nothing is sent from here: the reply is the
   // caller's decision, issued from its own thread.
   const auto msg_type = message.getHeader().getField(FIX::FIELD::MsgType);
+  const bool cancel_request =
+      msg_type == FIX::MsgType_OrderCancelRequest || msg_type == FIX::MsgType_OrderCancelReplaceRequest;
+  if (cancel_request && cancel_requests_recorded_ && orders_supported_) {
+    // The scenario broker answers these itself, with an OrderCancelReject.
+    InboundRequest request{.msg_type = msg_type.front(),
+                           .cl_ord_id = field_if_set(message, FIX::FIELD::ClOrdID),
+                           .orig_cl_ord_id = field_if_set(message, FIX::FIELD::OrigClOrdID),
+                           .order_id = field_if_set(message, FIX::FIELD::OrderID),
+                           .seq_num = seq_num_of(message),
+                           .poss_dup = flag_set(message.getHeader(), FIX::FIELD::PossDupFlag),
+                           .session_ordinal = 0};
+    std::size_t index = 0;
+    {
+      const std::lock_guard lock(mutex_);
+      counters_.app_messages_in += 1;
+      session_ = id;
+      request.session_ordinal = counters_.logons;
+      index = requests_.size();
+      requests_.push_back(std::move(request));
+      bump();
+    }
+    emit(msg_type == FIX::MsgType_OrderCancelRequest ? InboundKind::cancel_request : InboundKind::replace_request,
+         index);
+    return;
+  }
   if (msg_type != FIX::MsgType_NewOrderSingle || !orders_supported_) {
     const bool business_reject = msg_type == FIX::MsgType_BusinessMessageReject;
+    std::size_t unsupported_index = 0;
     {
       const std::lock_guard lock(mutex_);
       counters_.app_messages_in += 1;
       session_ = id;
       if (business_reject) {
         counters_.business_rejects_received += 1;
+        keep(read_session_message(message, SessionMessageRecord::Direction::inbound, msg_type));
       } else {
         counters_.unsupported_messages_in += 1;
+        unsupported_index = counters_.unsupported_messages_in;
         errors_.push_back(std::format("MsgType {} is not modelled by this fixture", msg_type));
+        // For the 379 of the BusinessMessageReject QuickFIX is about to send.
+        if (message.isSetField(FIX::FIELD::ClOrdID)) {
+          constexpr std::size_t kRemembered = 16;
+          if (refused_ref_ids_.size() == kRemembered) {
+            refused_ref_ids_.pop_front();
+          }
+          refused_ref_ids_.emplace_back(seq_num_of(message), message.getField(FIX::FIELD::ClOrdID));
+        }
       }
       bump();
+    }
+    if (!business_reject) {
+      emit(InboundKind::unsupported_message, unsupported_index);
     }
     if (!business_reject) {
       // QuickFIX answers this with a BusinessMessageReject (380=3), which is
@@ -633,6 +884,8 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
                        .seq_num = seq_num_of(message),
                        .body = body_of(message)};
 
+  std::size_t index = 0;
+  {
   const std::lock_guard lock(mutex_);
   counters_.app_messages_in += 1;
   session_ = id;
@@ -647,8 +900,11 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
   } else {
     order_ = *inbound.order;
   }
+  index = inbound_.size();
   inbound_.push_back(std::move(inbound));
   bump();
+  }
+  emit(InboundKind::order, index);
 }
 
 // ---------------------------------------------------------------------------
