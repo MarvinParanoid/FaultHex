@@ -14,13 +14,14 @@ add_library(faulthex_serve STATIC
 add_library(faulthex::serve ALIAS faulthex_serve)
 faulthex_add_target_defaults(faulthex_serve)
 
+# trace is public: ServeOptions carries the journal's limits.
 target_link_libraries(faulthex_serve PUBLIC
   faulthex::public_headers
   faulthex::model
+  faulthex::trace
 )
 target_link_libraries(faulthex_serve PRIVATE
   faulthex::fixtures
-  faulthex::trace
   faulthex::experiment
   faulthex::build_info
   nlohmann_json::nlohmann_json

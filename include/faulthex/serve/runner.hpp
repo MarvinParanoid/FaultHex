@@ -19,6 +19,7 @@
 
 #include "faulthex/experiment/scenario.hpp"
 #include "faulthex/serve/config.hpp"
+#include "faulthex/trace/journal.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -104,6 +105,11 @@ struct ServeOptions {
   /// Set from outside (a signal handler) to end the run early. The run then
   /// ends as `interrupted`, with its artifacts written.
   const std::atomic<bool> *stop_requested{nullptr};
+  /// Bounds of the run's journal (events.jsonl). The defaults are the
+  /// product's, and the command line never changes them. A library caller
+  /// may tighten them: a journal that runs out of room fails, and a run
+  /// whose journal failed never reports PASS or FAIL (journal.complete).
+  trace::JournalLimits journal_limits{};
 };
 
 struct ServeOutcome {

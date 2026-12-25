@@ -405,7 +405,7 @@ bool first_logon_refused(const fixtures::BrokerEngine &engine) {
 class Run {
 public:
   Run(const ServeOptions &options, const ProgressSink &progress)
-      : options_(options), progress_(progress), journal_(options.out) {}
+      : options_(options), progress_(progress), journal_(options.out, options.journal_limits) {}
 
   ServeOutcome execute();
 

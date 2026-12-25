@@ -11,6 +11,7 @@
 #include "faulthex/fixtures/run_directory.hpp"
 #include "faulthex/serve/config.hpp"
 #include "faulthex/serve/runner.hpp"
+#include "faulthex/trace/journal.hpp"
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -113,11 +114,13 @@ public:
   /// release() (or the test's timeout). The run prints "Waiting for ..."
   /// just before each wait, so holding there lets a test make things happen
   /// before the run looks, whatever the scheduler would have done.
+  /// `journal_limits`: the run's journal bounds (ServeOptions), for tests
+  /// that make the journal fail.
   explicit ServeRun(Timeouts timeouts, std::optional<std::uint16_t> fixed_port = std::nullopt,
-                    std::string hold_at = {})
+                    std::string hold_at = {}, trace::JournalLimits journal_limits = {})
       : dir_(std::filesystem::temp_directory_path(), "faulthex-serve-runner",
              fixtures::RunDirectory::OnDestroy::remove),
-        hold_at_(std::move(hold_at)) {
+        hold_at_(std::move(hold_at)), journal_limits_(journal_limits) {
     // A probed port can be taken again between the probe and the bind; that
     // shows up as a listen failure, and only then is another port tried.
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -214,7 +217,8 @@ private:
       const serve::ServeOptions options{.config = config_,
                                         .config_file = "serve-test.json",
                                         .out = out_,
-                                        .stop_requested = &stop_};
+                                        .stop_requested = &stop_,
+                                        .journal_limits = journal_limits_};
       auto result = serve::serve(options, [this](std::string_view line) {
         std::unique_lock lock(mutex_);
         lines_.emplace_back(line);
@@ -253,6 +257,7 @@ private:
 
   fixtures::RunDirectory dir_;
   std::string hold_at_;
+  trace::JournalLimits journal_limits_;
   serve::ServeConfig config_;
   std::filesystem::path out_;
   std::atomic<bool> stop_{false};
