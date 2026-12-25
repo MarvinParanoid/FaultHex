@@ -260,7 +260,9 @@ TEST_CASE("serve: an order outside the model is classified at the mapping bounda
     const char *value;
     const char *code;
   };
-  const auto v = GENERATE(Variant{FIX::FIELD::Side, "2", "unsupported_side"},        // Sell
+  // M1.1: Side=2 Sell is read (the legacy profile refuses it in its own
+  // check); Side=5 Sell short is still outside the model.
+  const auto v = GENERATE(Variant{FIX::FIELD::Side, "5", "unsupported_side"},        // Sell short
                           Variant{FIX::FIELD::OrdType, "3", "unsupported_ord_type"}, // Stop
                           Variant{FIX::FIELD::OrderQty, "100.5", "unsupported_quantity"});
   CAPTURE(v.tag, v.value);

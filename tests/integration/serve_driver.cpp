@@ -306,7 +306,10 @@ int drive_refused(const DriveArgs &args) {
       checks.equal(reject->text, std::string{"quantity_above_max"}, "reject 58");
       wire_exec_id = reject->exec_id;
     }
-    for (const int tag : {1, 38, 453}) {
+    // M1.1 (B01): FIX 4.4 requires OrderQty on the report; 38 is echoed as
+    // received. Nothing else of the order is.
+    checks.equal(tag_text(received[0], 38), std::string{"1001"}, "reject 38 as received");
+    for (const int tag : {1, 453}) {
       checks.equal(tag_text(received[0], tag), std::string{"<absent>"}, std::format("tag {} not echoed", tag));
     }
   }

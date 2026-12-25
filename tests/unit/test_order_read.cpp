@@ -11,6 +11,7 @@
 #include "fixtures/fix44_mapping.hpp"
 
 #include "faulthex/serve/profile.hpp"
+#include "faulthex/serve/refusal.hpp"
 #include "faulthex/serve/runner.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -48,6 +49,26 @@ TEST_CASE("a complete Buy order is read", "[serve][mapping][p1.1]") {
   CHECK(read->order_qty == 100);
 }
 
+// M1.1 stage B: a Sell order is read as Sell (the scenario profile takes
+// it). The legacy new-then-fill profile still refuses it, under the same code
+// unsupported_side, now from the profile check rather than the reader (D-03).
+TEST_CASE("a Sell order is read, and the legacy profile refuses it as before", "[serve][mapping][m1.1]") {
+  auto message = order();
+  message.setField(FIX::FIELD::Side, "2");
+  const auto read = from_fix_order(message);
+  REQUIRE(read.has_value());
+  CHECK(read->side == faulthex::model::Side::Sell);
+
+  faulthex::serve::Profile legacy;
+  legacy.accept.sides = {faulthex::model::Side::Buy};
+  legacy.accept.ord_types = {read->ord_type};
+  legacy.accept.max_qty = 1000;
+  const auto violation = faulthex::serve::check(legacy, *read);
+  REQUIRE(violation.has_value());
+  CHECK(violation->code == "unsupported_side");
+  CHECK(faulthex::serve::ord_rej_reason(violation->code) == 11);
+}
+
 TEST_CASE("each way an order cannot be read is its own kind", "[serve][mapping][p1.1]") {
   struct Variant {
     int tag;
@@ -70,7 +91,6 @@ TEST_CASE("each way an order cannot be read is its own kind", "[serve][mapping][
       Variant{FIX::FIELD::OrderQty, "1e3", Kind::malformed_value, "malformed_value"},
       Variant{FIX::FIELD::Price, "ten", Kind::malformed_value, "malformed_value"},
       // unsupported: correct FIX the model does not represent
-      Variant{FIX::FIELD::Side, "2", Kind::unsupported_value, "unsupported_side"},        // Sell
       Variant{FIX::FIELD::Side, "5", Kind::unsupported_value, "unsupported_side"},        // Sell short
       Variant{FIX::FIELD::OrdType, "3", Kind::unsupported_value, "unsupported_ord_type"}, // Stop
       Variant{FIX::FIELD::OrdType, "P", Kind::unsupported_value, "unsupported_ord_type"}, // Pegged

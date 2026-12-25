@@ -110,6 +110,10 @@ TEST_CASE("serve: New then Filled, and the initiator logs out -- PASS",
       "serve_complete"};
   auto steps = event_types(run.out());
   std::erase(steps, "state_changed");
+  // M1.1 (F-M16, F-M17): the session's admin messages are recorded as
+  // session_message events, after the engine stops; additive.
+  const auto session_messages = std::erase(steps, "session_message");
+  CHECK(session_messages >= 2); // at least the Logon and the Logout in each direction
   CHECK(steps == expected);
   // And the transitions themselves, in the journal and in summary.json (G2).
   const std::vector<std::string> states{"initializing", "listening", "waiting_logon",
@@ -401,7 +405,10 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
                                 Variant{"limit below the fill price", "limit_not_marketable", "1", 99},
                                 // OrderQty is optional in FIX 4.4, so the order
                                 // reaches the broker and is unreadable to it.
+                                // M1.1 (B01): an ExecutionReport must carry 38,
+                                // so the answer is a BusinessMessageReject.
                                 Variant{"no OrderQty", "missing_required_field", "1", 99});
+  const bool bmr = std::string_view{variant.code} == "missing_required_field";
   INFO(variant.name);
 
   ServeRun run({});
@@ -439,6 +446,22 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   // broker sent nothing and only logged out.
   const auto received = initiator->received();
   REQUIRE(received.size() == 1);
+  if (bmr) {
+    // M1.1 (B01, B02): 380=5 (the required field is missing) and 379 = the
+    // order's ClOrdID, so the initiator can correlate it.
+    const auto &message = received.front();
+    CHECK(message.getHeader().getField(FIX::FIELD::MsgType) == "j");
+    CHECK(test::tag_text(message, FIX::FIELD::RefMsgType) == "D");
+    CHECK(test::tag_text(message, FIX::FIELD::BusinessRejectReason) == "5");
+    CHECK(test::tag_text(message, FIX::FIELD::BusinessRejectRefID) == "SYN-ORD-BAD");
+    CHECK(test::tag_text(message, FIX::FIELD::Text) == variant.code);
+    const auto summary = read_json(run.out() / "summary.json");
+    CHECK(summary.at("refusal").at("form") == "business_message_reject");
+    CHECK(summary.at("refusal").at("hand_off") == "handed_to_session");
+    CHECK(summary.at("reports").empty());
+    check_artifacts_agree(outcome, run.out());
+    return;
+  }
   const auto reject = test::read_reject(received.front());
   INFO((reject ? std::string{"read"} : reject.error()));
   REQUIRE(reject.has_value());
@@ -450,8 +473,11 @@ TEST_CASE("serve: an order the profile refuses is a FAIL and is never executed",
   CHECK(reject->leaves_qty == 0);
   CHECK(reject->ord_rej_reason == variant.ord_rej_reason);
   CHECK(reject->text == variant.code);
-  // Only what the message needs is echoed.
-  for (const int tag : {FIX::FIELD::OrderQty, FIX::FIELD::Price, FIX::FIELD::OrdType, FIX::FIELD::Account}) {
+  // Only what the message needs is echoed. M1.1 (B01): FIX 4.4 requires
+  // OrderQty on the report, so 38 is echoed as received.
+  CHECK(test::tag_text(received.front(), FIX::FIELD::OrderQty)
+        == test::tag_text(order, FIX::FIELD::OrderQty));
+  for (const int tag : {FIX::FIELD::Price, FIX::FIELD::OrdType, FIX::FIELD::Account}) {
     CAPTURE(tag);
     CHECK(test::tag_text(received.front(), tag) == "<absent>");
   }

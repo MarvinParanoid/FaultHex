@@ -85,7 +85,7 @@ std::expected<model::Quantity, std::string> parse_quantity(std::string_view valu
 FIX44::NewOrderSingle to_fix(const model::NewOrder &order) {
   FIX44::NewOrderSingle message(
       FIX::ClOrdID(order.cl_ord_id),
-      FIX::Side(FIX::Side_BUY),
+      FIX::Side(order.side == model::Side::Sell ? FIX::Side_SELL : FIX::Side_BUY),
       FIX::TransactTime(FIX::UtcTimeStamp::now()),
       FIX::OrdType(order.ord_type == model::OrdType::Market ? FIX::OrdType_MARKET
                                                             : FIX::OrdType_LIMIT));
@@ -179,11 +179,13 @@ std::expected<model::NewOrder, OrderReadError> from_fix_order(const FIX::Message
   if (!side) {
     return std::unexpected(side.error());
   }
-  if (*side != FIX::Side_BUY) {
+  switch (*side) {
+  case FIX::Side_BUY:  order.side = model::Side::Buy; break;
+  case FIX::Side_SELL: order.side = model::Side::Sell; break;
+  default:
     return order_error(Kind::unsupported_value, FIX::FIELD::Side, std::string(1, *side),
-                       std::format("Side (54) '{}' is valid FIX but only Buy is modelled", *side));
+                       std::format("Side (54) '{}' is valid FIX but only Buy and Sell are modelled", *side));
   }
-  order.side = model::Side::Buy;
 
   const auto ord_type = enumerated(message, FIX::FIELD::OrdType, "OrdType", kFix44OrdTypes);
   if (!ord_type) {
@@ -264,7 +266,25 @@ std::optional<WireStatus> wire_status(model::ExecType type, model::OrdStatus sta
       return WireStatus{FIX::ExecType_TRADE, FIX::OrdStatus_FILLED};
     case model::OrdStatus::PendingNew:
     case model::OrdStatus::New:
+    case model::OrdStatus::Rejected:
+    case model::OrdStatus::Canceled:
+    case model::OrdStatus::Expired:
       return std::nullopt;
+    }
+    return std::nullopt;
+  case model::ExecType::Rejected:
+    if (status == model::OrdStatus::Rejected) {
+      return WireStatus{FIX::ExecType_REJECTED, FIX::OrdStatus_REJECTED};
+    }
+    return std::nullopt;
+  case model::ExecType::Canceled:
+    if (status == model::OrdStatus::Canceled) {
+      return WireStatus{FIX::ExecType_CANCELED, FIX::OrdStatus_CANCELED};
+    }
+    return std::nullopt;
+  case model::ExecType::Expired:
+    if (status == model::OrdStatus::Expired) {
+      return WireStatus{FIX::ExecType_EXPIRED, FIX::OrdStatus_EXPIRED};
     }
     return std::nullopt;
   }
@@ -288,7 +308,7 @@ std::expected<FIX44::ExecutionReport, std::string> to_fix(const model::Execution
       FIX::ExecID(report.exec_id),
       FIX::ExecType(exec_type),
       FIX::OrdStatus(ord_status),
-      FIX::Side(FIX::Side_BUY),
+      FIX::Side(report.side == model::Side::Sell ? FIX::Side_SELL : FIX::Side_BUY),
       FIX::LeavesQty(0),
       FIX::CumQty(0),
       FIX::AvgPx(0));
@@ -296,7 +316,8 @@ std::expected<FIX44::ExecutionReport, std::string> to_fix(const model::Execution
   // generated constructor requires.
   message.setField(FIX::FIELD::LeavesQty, std::to_string(report.leaves_qty));
   message.setField(FIX::FIELD::CumQty, std::to_string(report.cum_qty));
-  message.setField(FIX::FIELD::AvgPx, report.avg_px.to_string());
+  // Six decimals in the scenario profile (D-02), two everywhere else.
+  message.setField(FIX::FIELD::AvgPx, report.avg_px6 ? report.avg_px6->to_string() : report.avg_px.to_string());
 
   message.set(FIX::ClOrdID(report.cl_ord_id));
   message.set(FIX::Symbol(report.symbol));
@@ -307,6 +328,15 @@ std::expected<FIX44::ExecutionReport, std::string> to_fix(const model::Execution
   }
   if (report.last_px) {
     message.setField(FIX::FIELD::LastPx, report.last_px->to_string());
+  }
+  if (report.price) {
+    message.setField(FIX::FIELD::Price, report.price->to_string());
+  }
+  if (report.ord_rej_reason) {
+    message.setField(FIX::FIELD::OrdRejReason, std::to_string(*report.ord_rej_reason));
+  }
+  if (!report.text.empty()) {
+    message.setField(FIX::FIELD::Text, report.text);
   }
   return message;
 }
@@ -361,10 +391,12 @@ std::expected<model::ExecutionReport, std::string> from_fix_report(const FIX::Me
   if (!side) {
     return std::unexpected(side.error());
   }
-  if (*side != FIX::Side_BUY) {
+  switch (*side) {
+  case FIX::Side_BUY:  report.side = model::Side::Buy; break;
+  case FIX::Side_SELL: report.side = model::Side::Sell; break;
+  default:
     return bad(std::format("Side '{}' is not modelled by this fixture", *side));
   }
-  report.side = model::Side::Buy;
 
   for (const auto &[tag, target] : {
            std::pair<int, model::Quantity *>{FIX::FIELD::OrderQty, &report.order_qty},

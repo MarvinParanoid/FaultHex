@@ -32,9 +32,14 @@ inline constexpr std::string_view kNewThenFill = "new-then-fill";
 /// log out. No order is taken and nothing is executed.
 inline constexpr std::string_view kSessionOnly = "session-only";
 
+/// The broker's behaviour comes from a separate scenario file
+/// (faulthex.scenario/1, M1.1); the configuration names only the profile.
+inline constexpr std::string_view kScenario = "scenario";
+
 enum class ProfileKind : std::uint8_t {
   new_then_fill,
   session_only,
+  scenario,
 };
 
 struct AcceptRules {
@@ -82,8 +87,9 @@ struct ProfileViolation {
 /// The profile's answer to an order that could not be read at all.
 ///
 /// A correct FIX value the model does not represent is the profile not
-/// covering it, under the same code `check` would use: Side=2 Sell is
-/// unsupported_side, OrdType=3 Stop is unsupported_ord_type. A missing tag is
+/// covering it, under the same code `check` would use: Side=5 Sell short is
+/// unsupported_side, OrdType=3 Stop is unsupported_ord_type. (Side=2 Sell is
+/// read since M1.1; a profile that does not take it refuses it in `check`.) A missing tag is
 /// missing_required_field; an invalid representation is malformed_value.
 /// An internal conversion failure is not the initiator's doing and is no
 /// violation: nothing is returned, and the caller reports an internal error.

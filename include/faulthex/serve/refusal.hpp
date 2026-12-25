@@ -38,6 +38,10 @@ namespace faulthex::serve {
 /// Whether `value` is a Side (54) value FIX 4.4 defines: 1-9 or A-G.
 [[nodiscard]] bool fix44_side(std::string_view value) noexcept;
 
+/// Whether a value has the shape of a FIX Qty: an optional minus sign, digits
+/// and an optional fraction, at most 32 characters. Shape only.
+[[nodiscard]] bool fix_qty_shaped(std::string_view value) noexcept;
+
 /// OrdRejReason (103) for a violation code.
 [[nodiscard]] int ord_rej_reason(std::string_view code) noexcept;
 

@@ -27,6 +27,12 @@ struct OrderRefusal {
   std::string symbol;        ///< 55, as received (execution_report)
   std::string side;          ///< 54, as received: a FIX 4.4 Side value (execution_report)
   int ord_rej_reason{};      ///< 103 (execution_report)
+  /// 38 as received (execution_report): FIX 4.4 requires OrderQty on a
+  /// Rejected report unless CashOrderQty (152) was given. Empty: omitted,
+  /// which the caller allows only when the order carried 152.
+  std::string order_qty{};
+  /// 379 (business_reject): the ClOrdID of the refused order, if it had one.
+  std::string business_reject_ref_id{};
   std::uint64_t ref_seq_num{};     ///< 45 (business_reject)
   int business_reject_reason{};    ///< 380 (business_reject)
   std::string text;          ///< 58: the broker's stable reason code, never text from the wire
