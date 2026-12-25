@@ -282,6 +282,9 @@ jobs:
           cmake --preset ${{ matrix.preset }} -DFAULTHEX_WERROR=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Toolchain
+        run: ./.github/scripts/windows-toolchain.ps1 -BuildDir build/${{ matrix.preset }}
+
       - name: Build
         run: |
           cmake --build --preset ${{ matrix.preset }}

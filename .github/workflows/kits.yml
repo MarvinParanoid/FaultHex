@@ -3,8 +3,9 @@
 # Started by hand (Actions > kits > Run workflow). Each job builds the Release
 # preset, runs the full test suite against it, and packages the kit with
 # cmake/FaultHexPackage.cmake, which checks the kit's contents and runs the
-# extracted kit before it reports success. The kits are kept as workflow
-# artifacts of the run.
+# extracted kit before it reports success. When both kits exist, a last job
+# hashes them again and writes the SHA256SUMS that covers both. The kits and
+# SHA256SUMS are kept as workflow artifacts of the run.
 #
 # This workflow publishes nothing: no GitHub Release, no tag, no push, no
 # deployment. It needs no secret and reads the repository only.
@@ -35,7 +36,10 @@ jobs:
       # As in ci.yml: the preset names the unversioned g++, which is older
       # than the floor on this image, so the compiler is named here.
       - name: Configure
-        run: cmake --preset gcc-release -DFAULTHEX_WERROR=ON -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+        run: |
+          cmake --preset gcc-release -DFAULTHEX_WERROR=ON -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          echo "runner image: $ImageOS $ImageVersion"
+          grep -E '^(compiler|compiler_version|cmake_version|build_type|target_arch): ' build/gcc-release/BUILD-INFO.txt.in
 
       - name: Build
         run: cmake --build --preset gcc-release
@@ -86,6 +90,9 @@ jobs:
           cmake --preset msvc-release -DFAULTHEX_WERROR=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Toolchain
+        run: ./.github/scripts/windows-toolchain.ps1 -BuildDir build/msvc-release
+
       - name: Build
         run: |
           cmake --build --preset msvc-release
@@ -112,4 +119,38 @@ jobs:
           path: |
             dist/faulthex-*.zip
             dist/faulthex-*.zip.sha256
+          if-no-files-found: error
+
+  # One SHA256SUMS for the whole release. It runs only if both kits were built
+  # and tested, downloads the artifacts of this run by name, and fails on a
+  # missing, extra, ambiguous or altered file.
+  checksums:
+    name: SHA256SUMS
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: faulthex-linux-x86_64
+          path: kits/linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: faulthex-windows-x86_64
+          path: kits/windows
+
+      - name: Check both kits and write SHA256SUMS
+        run: cmake -D INPUT_DIR=kits -D OUTPUT_DIR=release -P cmake/FaultHexReleaseChecksums.cmake
+
+      - name: sha256sum agrees
+        working-directory: release
+        run: sha256sum --check --strict SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: faulthex-SHA256SUMS
+          path: release/SHA256SUMS
           if-no-files-found: error
