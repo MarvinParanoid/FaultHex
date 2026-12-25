@@ -321,7 +321,24 @@ message the FIX engine sent is not proof that your application processed it.
 the session, holds it for the configured period, and logs out. Use it to check
 your initiator's session handling alone.
 
-### 8. The output directory and privacy
+### 8. The scenario profile
+
+The `scenario` profile follows a script you write: many orders, Buy and Sell,
+partial fills at different prices, rejects, holds, venue cancels and expiries,
+with delays. The kit has ten examples and a configuration for them:
+
+```bash
+EX="$KIT/share/doc/faulthex/examples/scenarios"
+"$KIT/bin/faulthex" scenario validate "$EX/new-partial-filled.json" --config "$EX/serve-scenario.json"
+"$KIT/bin/faulthex" serve --config "$EX/serve-scenario.json" \
+  --scenario "$EX/new-partial-filled.json" --out runs/scenario
+```
+
+Connect your initiator as in step 4 (port 19877). Besides the files of step 6,
+the run directory holds `broker_state.json`, the broker's book at the end.
+Reference: `share/doc/faulthex/scenarios.md` in the kit.
+
+### 9. The output directory and privacy
 
 - `--out` must not exist or must be empty; an earlier run is never
   overwritten (exit 64).

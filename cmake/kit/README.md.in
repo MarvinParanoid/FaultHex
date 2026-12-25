@@ -38,13 +38,40 @@ deliberate defect, and FaultHex finds it.
 `faulthex serve` is the simulated broker alone. It needs a FIX 4.4 initiator
 that you run yourself, and waits for it; the kit does not contain one.
 
+## Scripted broker: the scenario profile
+
+With the `scenario` profile, `faulthex serve` follows a script you write in a
+separate JSON file: per expected order, acknowledge, execute in parts at
+given prices, reject, hold, cancel the rest or expire, with delays. Ten
+examples and a matching configuration are in
+[`@FAULTHEX_KIT_DOC@examples/scenarios/`](@FAULTHEX_KIT_DOC@examples/scenarios/).
+The reference is [scenarios.md](@FAULTHEX_KIT_DOC@scenarios.md).
+
+From the top directory of the kit, check a scenario without running it, then
+run it (Linux; on Windows use `.\bin\faulthex.exe` and backslashes):
+
+```bash
+bin/faulthex scenario validate share/doc/faulthex/examples/scenarios/new-partial-filled.json \
+  --config share/doc/faulthex/examples/scenarios/serve-scenario.json
+bin/faulthex serve --config share/doc/faulthex/examples/scenarios/serve-scenario.json \
+  --scenario share/doc/faulthex/examples/scenarios/new-partial-filled.json --out runs/scenario
+```
+
+The broker then listens on `127.0.0.1:19877` as `SIM_BROKER` and waits for
+your FIX 4.4 initiator (`SIM_INITIATOR`); the kit does not contain one. The
+evidence of the run is in `runs/scenario/`: `summary.json` (verdict, scenario
+outcome, every step), `broker_state.json` (the broker's book at the end),
+`events.jsonl` (the journal) and `manifest.json`.
+
 ## Documentation
 
 - [Quickstart](@FAULTHEX_KIT_DOC@quickstart.md): first runs on Linux and Windows, and your own
   initiator
 - [`faulthex serve` reference](@FAULTHEX_KIT_DOC@serve.md)
+- [Scenarios](@FAULTHEX_KIT_DOC@scenarios.md): the `scenario` profile, a scripted broker
 - [Order model](@FAULTHEX_KIT_DOC@order-model.md): order states, quantity invariants, `AvgPx`
 - [Example configurations](@FAULTHEX_KIT_DOC@examples/serve/)
+- [Example scenarios](@FAULTHEX_KIT_DOC@examples/scenarios/)
 
 The architecture, build instructions, changelog and design decisions are in
 the source repository, <https://github.com/MarvinParanoid/FaultHex>. In a

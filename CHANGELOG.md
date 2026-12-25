@@ -21,7 +21,14 @@ Not part of 0.2.0-alpha.1.
 - **`faulthex scenario validate FILE [--config FILE]`** checks a scenario
   without running it; every problem is reported with its JSON path.
 - **`broker_state.json`**: the simulated broker's book at the end of a
-  scenario run.
+  scenario run, with every trade and report of each order.
+- **Scenario evidence in `summary.json`:** the scenario's outcome
+  (`completed`, `ended_by_policy`, `not_completed`), which order each script
+  took, how each application message from the initiator was classified, and
+  every step's state and stages (business transition, pre-send check,
+  submission; delivery is never observed).
+- The kit's README and the quickstart describe the scenario profile and its
+  examples.
 - **Session Rejects are reported** in every serve run: `summary.json`
   `session.session_rejects` lists each session-level Reject the broker's FIX
   engine sent or received, with its reason, tag and message, and an order
