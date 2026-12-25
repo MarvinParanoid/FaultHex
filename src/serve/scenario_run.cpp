@@ -392,9 +392,9 @@ void ScenarioRun::end_by_policy(fixtures::BrokerEngine &engine, std::string_view
 void ScenarioRun::run_scripts(fixtures::BrokerEngine &engine) {
   const auto &config = options_.config;
   running_ = true;
-  const auto far = Clock::time_point::max();
+  const auto no_deadline = Clock::time_point::max();
   while (running_) {
-    const auto waited = queue_.wait_next(far, options_.stop_requested);
+    const auto waited = queue_.wait_next(no_deadline, options_.stop_requested);
     if (waited.woke == EventQueue::Woke::stopped) {
       termination_ = Termination::interrupted;
       interrupt_open("the run was interrupted");
