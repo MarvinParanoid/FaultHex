@@ -1,0 +1,2 @@
+{ "schema": "faulthex.scenario/1", "name": "typo",
+  "orders": [ { "id": "o1", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "price": "100.00" } } ] } ] }

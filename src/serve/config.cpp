@@ -375,17 +375,27 @@ std::expected<ServeConfig, ConfigError> parse_config(std::string_view text) {
     if (auto ok = parse_session_only(profile, config); !ok) {
       return std::unexpected(ok.error());
     }
+  } else if (*name == kScenario) {
+    // Everything the broker does is in the scenario file; here only the name.
+    if (auto ok = exact_keys(profile, "profile", {"name"}); !ok) {
+      return std::unexpected(ok.error());
+    }
+    config.profile.name = std::string{kScenario};
+    config.profile.kind = ProfileKind::scenario;
+    config.profile.accept = {};
+    config.profile.fill_price = {};
   } else {
-    return bad("profile.name", std::format("'{}' is not a known profile; known profiles are '{}' and '{}'",
-                                           *name, kNewThenFill, kSessionOnly));
+    return bad("profile.name", std::format("'{}' is not a known profile; known profiles are '{}', '{}' and '{}'",
+                                           *name, kNewThenFill, kSessionOnly, kScenario));
   }
 
   // --- timeouts ----------------------------------------------------------
   const bool takes_orders = config.profile.kind == ProfileKind::new_then_fill;
+  const bool scenario = config.profile.kind == ProfileKind::scenario;
   const json &timeouts = root["timeouts_seconds"];
-  const auto keys_ok = takes_orders
-                           ? exact_keys(timeouts, "timeouts_seconds", {"logon", "order", "logout"})
-                           : exact_keys(timeouts, "timeouts_seconds", {"logon", "logout"});
+  const auto keys_ok = takes_orders ? exact_keys(timeouts, "timeouts_seconds", {"logon", "order", "logout"})
+                       : scenario   ? exact_keys(timeouts, "timeouts_seconds", {"logon", "scenario", "logout"})
+                                    : exact_keys(timeouts, "timeouts_seconds", {"logon", "logout"});
   if (!keys_ok) {
     return std::unexpected(keys_ok.error());
   }
@@ -393,6 +403,9 @@ std::expected<ServeConfig, ConfigError> parse_config(std::string_view text) {
       {"logon", &config.timeouts.logon}, {"logout", &config.timeouts.logout}};
   if (takes_orders) {
     wanted.insert(wanted.begin() + 1, {"order", &config.timeouts.order});
+  }
+  if (scenario) {
+    wanted.insert(wanted.begin() + 1, {"scenario", &config.timeouts.scenario});
   }
   for (const auto &[key, target_field] : wanted) {
     const auto seconds =
@@ -434,6 +447,15 @@ std::string normalized_json(const ServeConfig &config) {
                {"listen_port", config.session.listen_port},
                {"allow_user_defined_fields", config.session.allow_user_defined_fields},
                {"check_latency", config.session.check_latency}};
+  if (config.profile.kind == ProfileKind::scenario) {
+    const json out{{"session", session},
+                   {"profile", {{"name", config.profile.name}}},
+                   {"timeouts_seconds",
+                    {{"logon", config.timeouts.logon.count()},
+                     {"scenario", config.timeouts.scenario.count()},
+                     {"logout", config.timeouts.logout.count()}}}};
+    return out.dump(2);
+  }
   if (config.profile.kind == ProfileKind::session_only) {
     const json out{
         {"session", session},

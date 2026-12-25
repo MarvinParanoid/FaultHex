@@ -1,0 +1,3 @@
+{ "schema": "faulthex.scenario/1", "name": "overfill",
+  "orders": [ { "id": "o1", "match": { "qty": "100" },
+    "steps": [ { "ack": {} }, { "trade": { "qty": "60", "px": "100.00" } }, { "trade": { "qty": "60", "px": "100.00" } } ] } ] }

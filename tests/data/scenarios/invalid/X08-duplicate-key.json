@@ -1,0 +1,2 @@
+{ "schema": "faulthex.scenario/1", "name": "dup", "name": "dup2",
+  "orders": [ { "id": "o1", "steps": [ { "ack": {} }, { "hold": {} } ] } ] }

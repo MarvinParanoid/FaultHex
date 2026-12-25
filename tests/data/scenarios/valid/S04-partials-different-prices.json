@@ -1,0 +1,15 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partials-different-prices",
+  "description": "Three partial fills at three prices; AvgPx is the VWAP (scale 6).",
+  "orders": [
+    { "id": "o1",
+      "match": { "qty": "300" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "100", "px": "100.00" }, "after_ms": 200 },
+        { "trade": { "qty": "100", "px": "100.01" }, "after_ms": 200 },
+        { "trade": { "qty": "100", "px": "100.02" }, "after_ms": 200 }
+      ] }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "limit-sell-fill",
+  "description": "Limit Sell filled in full at its limit price.",
+  "orders": [
+    { "id": "sell",
+      "match": { "side": "sell", "ord_type": "limit" },
+      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "limit" } } ] }
+  ]
+}

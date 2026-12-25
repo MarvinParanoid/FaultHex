@@ -1,0 +1,12 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "cross-sequence",
+  "description": "two buys filled, a reducing sell, then a sell at 99 that crosses the earlier buys.",
+  "orders": [
+    { "id": "o1", "match": { "side": "buy",  "qty": "100" }, "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } } ] },
+    { "id": "o2", "match": { "side": "buy",  "qty": "100" }, "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "102.00" } } ] },
+    { "id": "o3", "match": { "side": "sell", "qty": "50" },  "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "103.00" } } ] },
+    { "id": "o4", "match": { "side": "sell", "qty": "150" }, "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "99.00" } } ] }
+  ],
+  "unmatched_orders": "end_run"
+}

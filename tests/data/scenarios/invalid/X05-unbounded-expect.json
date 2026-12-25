@@ -1,0 +1,2 @@
+{ "schema": "faulthex.scenario/1", "name": "unbounded-expect",
+  "orders": [ { "id": "o1", "steps": [ { "ack": {} }, { "expect": { "message": "cancel_request" } } ], "on_cancel": "accept" } ] }

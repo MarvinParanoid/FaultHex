@@ -37,7 +37,13 @@ struct Timeouts {
   std::chrono::seconds order{};
   /// new-then-fill: from Filled to the initiator's Logout.
   /// session-only: from the broker's Logout to the initiator's answer.
+  /// scenario: from the broker's Logout to the answer, or, with
+  /// end.logout = await_initiator, how long the broker waits for the
+  /// initiator's own Logout.
   std::chrono::seconds logout{};
+  /// scenario only: from the confirmed Logon to the end of the last script
+  /// (F-M11). Zero for the other profiles.
+  std::chrono::seconds scenario{};
 };
 
 struct ServeConfig {

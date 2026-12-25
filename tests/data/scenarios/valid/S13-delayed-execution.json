@@ -1,0 +1,9 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "delayed-execution",
+  "description": "The execution happens 5 s after the acknowledgement (the business event is delayed).",
+  "orders": [
+    { "id": "o1",
+      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" }, "after_ms": 5000 } ] }
+  ]
+}

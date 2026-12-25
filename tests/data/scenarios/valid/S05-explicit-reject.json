@@ -1,0 +1,9 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "explicit-reject",
+  "description": "The broker rejects a supported order on purpose. Expected outcome, not a FAIL.",
+  "orders": [
+    { "id": "o1",
+      "steps": [ { "reject": { "reason": "broker_option", "text": "scenario reject" } } ] }
+  ]
+}

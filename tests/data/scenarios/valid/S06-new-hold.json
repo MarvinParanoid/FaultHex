@@ -1,0 +1,7 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "new-hold",
+  "description": "Acknowledge and keep the order working until the run ends.",
+  "orders": [ { "id": "o1", "steps": [ { "ack": {} }, { "hold": {} } ] } ],
+  "end": { "after_last_step_ms": 30000, "logout": "await_initiator" }
+}

@@ -1,0 +1,2 @@
+{ "schema": "faulthex.scenario/1", "name": "json-numbers",
+  "orders": [ { "id": "o1", "match": { "qty": 100 }, "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": 100.005 } } ] } ] }
