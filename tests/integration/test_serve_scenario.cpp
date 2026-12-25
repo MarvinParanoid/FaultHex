@@ -117,7 +117,7 @@ TEST_CASE("scenario S03: New, a partial and the rest, with AvgPx at six decimals
 
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("profile") == "scenario");
-  CHECK(summary.at("broker_scenario").at("outcome") == "completed");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
   CHECK(summary.at("external_business").at("status") == "not_evaluated");
   const auto &o1 = script(summary, "o1");
   CHECK(o1.at("state") == "completed");

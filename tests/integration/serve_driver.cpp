@@ -549,7 +549,7 @@ int drive_scenario_partial_fill(const DriveArgs &args) {
   if (summary.is_object()) {
     checks.equal(summary.at("status").get<std::string>(), std::string{"pass"}, "summary status");
     checks.equal(summary.at("profile").get<std::string>(), std::string{"scenario"}, "profile");
-    checks.equal(summary.at("broker_scenario").at("outcome").get<std::string>(), std::string{"completed"},
+    checks.equal(summary.at("scenario").at("outcome").get<std::string>(), std::string{"completed"},
                  "broker scenario");
     checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
                  "external_business");

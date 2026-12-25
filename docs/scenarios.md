@@ -143,7 +143,7 @@ The rules of a script, checked before anything runs:
   notional, in integers only: 40 @ 100.00 and 60 @ 101.00 give
   `100.600000`. Quantities up to 10^12.
 - **OrderQty, Side, Symbol, ClOrdID** as the order gave them, on every
-  report. Price (44) is echoed for a limit order.
+  report. Price (44) is echoed when the order carried one.
 
 Every report is checked before it is sent (identities, quantities, status
 and ExecType agree, AvgPx present, LastQty and LastPx on trades only). A
@@ -179,15 +179,28 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
 | File                | Contents                                                      |
 |---------------------|---------------------------------------------------------------|
 | `scenario.json`     | the scenario as understood, defaults made explicit            |
-| `broker_state.json` | every order the broker held at the end: quantities, AvgPx, executed notional, status, ExecIDs |
+| `broker_state.json` | every order the broker held at the end: quantities, AvgPx, executed notional, status, its trades (ExecID, quantity, price) and its reports (ExecID, ExecType, hand-off), each with the event that recorded it. Written also when a run ends early |
 
-`summary.json` adds `broker_scenario` (completed or not), `scripts` (each
-step with its planned and actual time and how late it was),
-`unmatched_orders`, `unexpected`, and under `session` the
-`session_rejects`: every session-level Reject the broker's FIX engine sent
-or received, with its reason, the tag and the message it refers to. When the
-engine refuses an incoming order before the broker sees it, the run says so
-instead of reporting a missing order.
+`summary.json` adds:
+
+- under `scenario`: the scenario's name, schema and SHA-256, and its
+  `outcome`: `completed` (every script finished), `ended_by_policy` (an
+  `end_run` policy ended the run) or `not_completed`;
+- `scripts`: each script's state and every step, `executed`, `failed` or
+  `not_reached`, with its planned and actual time and how late it was;
+- `bindings`: which order each script took;
+- `client_input`: how each application message from your initiator was
+  classified: `conformant`, `fix_violation` (for example a different order
+  under a ClOrdID already used), `unsupported_by_scenario` (a valid message
+  the scenario does not handle, such as a cancel request, or an order no
+  script takes), `unexpected_in_scenario` (a possible duplicate of an order
+  the run never saw) or `outside_run_session`. A classification describes
+  the input; it is not a verdict on your application;
+- `unmatched_orders` and `unexpected`, with the events behind them;
+- under `session`, the `session_rejects`: every session-level Reject the
+  broker's FIX engine sent or received, with its reason, the tag and the
+  message it refers to. When the engine refuses an incoming order before the
+  broker sees it, the run says so instead of reporting a missing order.
 
 ## Limits of this version
 

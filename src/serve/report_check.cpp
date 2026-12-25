@@ -71,4 +71,32 @@ std::vector<std::string> pre_send_violations(const model::ExecutionReport &r) {
   return out;
 }
 
+std::vector<std::string> pre_send_violations(const model::ExecutionReport &r, const model::BookOrder &book,
+                                             const model::NewOrder &order) {
+  auto out = pre_send_violations(r);
+  const auto require = [&](bool ok, std::string rule) {
+    if (!ok) {
+      out.push_back(std::move(rule));
+    }
+  };
+  // The order as received.
+  require(r.cl_ord_id == order.cl_ord_id, "ClOrdID (11) is not the order's");
+  require(r.symbol == order.symbol, "Symbol (55) is not the order's");
+  require(r.side == order.side, std::format("Side (54) {} is not the order's {}", model::to_string(r.side),
+                                            model::to_string(order.side)));
+  require(r.order_qty == order.order_qty,
+          std::format("OrderQty (38) {} is not the order's {}", r.order_qty, order.order_qty));
+  require(r.price == order.price, "Price (44) is not echoed as the order gave it");
+  // The book after the action.
+  require(r.order_id == book.order_id, "OrderID (37) is not the book's");
+  require(r.cum_qty == book.cum_qty, std::format("CumQty {} is not the book's {}", r.cum_qty, book.cum_qty));
+  require(r.leaves_qty == book.leaves_qty,
+          std::format("LeavesQty {} is not the book's {}", r.leaves_qty, book.leaves_qty));
+  require(r.ord_status == book.status, std::format("OrdStatus {} is not the book's {}",
+                                                   model::to_string(r.ord_status), model::to_string(book.status)));
+  require(r.avg_px6 == book.avg_px6, "AvgPx (6) is not the book's");
+  require(!book.exec_ids.empty() && book.exec_ids.back() == r.exec_id, "ExecID (17) is not the book's latest");
+  return out;
+}
+
 } // namespace faulthex::serve

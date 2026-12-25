@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -220,6 +221,16 @@ private:
   std::vector<json> unexpected_;
   std::size_t unexpected_count_{};
   std::vector<json> outside_orders_;
+  // client_input (contract 4.6): how each application message from the
+  // initiator was classified, counted always, listed up to kMaxListed.
+  std::map<std::string, std::size_t> client_input_counts_;
+  std::vector<json> client_input_;
+  void classify_input(std::string_view classification, std::uint64_t event_id, std::string_view detail) {
+    client_input_counts_[std::string{classification}] += 1;
+    if (client_input_.size() < kMaxListed) {
+      client_input_.push_back(json{{"classification", classification}, {"event_id", event_id}, {"detail", detail}});
+    }
+  }
   std::size_t repeated_deliveries_{};
   std::size_t conflicting_orders_{};
   std::vector<std::string> pre_send_failures_;
@@ -561,6 +572,7 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
       outside_orders_.push_back(json{{"event_id", received_id}, {"seq_num", inbound.seq_num}});
     }
     note("order_outside_run_session", {{"event_id", received_id}});
+    classify_input("outside_run_session", received_id, "an order of a later session");
     return;
   }
 
@@ -576,12 +588,14 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
       if (decision == LaterDecision::ignore_as_repeat) {
         ++repeated_deliveries_;
         note("order_repeated", {{"event_id", received_id}, {"correspondence", to_string(comparison.kind)}});
+        classify_input("conformant", received_id, "repeated delivery of an order already held");
         return;
       }
       ++conflicting_orders_;
       note("order_conflicts_with_held_clordid",
            {{"event_id", received_id}, {"correspondence", to_string(comparison.kind)},
             {"differing_fields", comparison.differing_fields}});
+      classify_input("fix_violation", received_id, "a different order under a ClOrdID already held");
       refuse_unbound(engine, inbound, "duplicate_cl_ord_id", 6, "a different order under a ClOrdID already held");
       return;
     }
@@ -596,10 +610,13 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
                                  {"origin", fixtures::to_string(origin)}});
     }
     note("order_origin_unconfirmed", {{"event_id", received_id}, {"origin", fixtures::to_string(origin)}});
+    classify_input("unexpected_in_scenario", received_id, "unconfirmed_origin");
     return;
   }
 
-  const auto unmatched = [&](const std::string &code, int reason, std::string_view why, json candidates) {
+  const auto unmatched = [&](const std::string &code, int reason, std::string_view why, json candidates,
+                             std::string_view classification = "unsupported_by_scenario") {
+    classify_input(classification, received_id, code);
     ++unmatched_count_;
     if (unmatched_.size() < kMaxListed) {
       unmatched_.push_back(json{{"event_id", received_id}, {"code", code}, {"candidates", std::move(candidates)}});
@@ -614,7 +631,11 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
   if (!inbound.order) {
     const auto violation = check_unreadable(inbound.order.error());
     const auto code = violation ? violation->code : std::string{"unreadable_order"};
-    unmatched(code, ord_rej_reason(code), "the order could not be read as one the broker models", json::array());
+    // A correct FIX value the scenario profile does not model is outside the
+    // scenario; a missing or malformed field is the initiator's.
+    const bool modelled_gap = inbound.order.error().kind == fixtures::OrderReadError::Kind::unsupported_value;
+    unmatched(code, ord_rej_reason(code), "the order could not be read as one the broker models", json::array(),
+              modelled_gap ? "unsupported_by_scenario" : "fix_violation");
     return;
   }
   const auto &order = *inbound.order;
@@ -676,6 +697,7 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
                                             {"script", scenario_.orders[*chosen].id},
                                             {"order_id", order_id},
                                             {"candidates", candidates}});
+  classify_input("conformant", received_id, scenario_.orders[*chosen].id);
   say(std::format("Order bound to script '{}'", scenario_.orders[*chosen].id));
   schedule_step(*chosen, script.registered);
 }
@@ -760,7 +782,13 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   record.report = to_json(*report, text_);
 
   // ReportFactory: checked independently before it may leave.
-  if (const auto violations = pre_send_violations(*report); !violations.empty()) {
+  const auto book_now = ledger_.book();
+  const auto booked = std::ranges::find_if(book_now.orders,
+                                           [&](const model::BookOrder &o) { return o.order_id == script.order_id; });
+  const auto violations = booked == book_now.orders.end()
+                              ? std::vector<std::string>{"the book has no order for the report"}
+                              : pre_send_violations(*report, *booked, script.order);
+  if (!violations.empty()) {
     script.state = ScriptState::failed;
     script.detail = std::format("the report failed its pre-send check: {}", violations.front());
     record.detail = script.detail;
@@ -864,6 +892,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index) 
   }
   event["detail"] = error;
   const auto id = note(cancel ? "cancel_request_refused" : "replace_request_refused", event);
+  classify_input("unsupported_by_scenario", id, cancel ? "order_cancel_request" : "order_cancel_replace_request");
   if (unexpected_.size() < kMaxListed) {
     unexpected_.push_back(json{{"event_id", id}, {"kind", cancel ? "order_cancel_request" : "order_cancel_replace_request"}});
   }
@@ -875,6 +904,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index) 
 void ScenarioRun::on_unsupported(std::size_t index) {
   ++unexpected_count_;
   const auto id = note("unsupported_message", {{"count", index}, {"answer", "business_message_reject (by the FIX engine)"}});
+  classify_input("unsupported_by_scenario", id, "unsupported_application_message");
   if (unexpected_.size() < kMaxListed) {
     unexpected_.push_back(json{{"event_id", id}, {"kind", "unsupported_application_message"}});
   }
@@ -1003,20 +1033,33 @@ json ScenarioRun::scripts_json() const {
   json out = json::array();
   for (std::size_t i = 0; i < scripts_.size(); ++i) {
     const auto &s = scripts_[i];
+    // Every planned step: executed (its report handed to the session, or
+    // the hold begun), failed (attempted, and the attempt went wrong or was
+    // not due), or not_reached.
     json steps = json::array();
-    for (const auto &r : s.steps) {
-      const auto &plan = scenario_.orders[i].steps[r.index];
-      steps.push_back(json{{"index", r.index},
+    const auto &planned = scenario_.orders[i].steps;
+    for (std::size_t k = 0; k < planned.size(); ++k) {
+      const auto &plan = planned[k];
+      const auto r = std::ranges::find_if(s.steps, [&](const StepRecord &x) { return x.index == k && x.event_id != 0; });
+      if (r == s.steps.end()) {
+        steps.push_back(json{{"index", k}, {"action", to_string(plan.action)}, {"label", plan.label},
+                             {"after_ms", plan.after_ms}, {"state", "not_reached"}});
+        continue;
+      }
+      const bool executed = plan.action == Action::hold ? r->detail.empty()
+                                                        : r->hand_off == HandOff::handed_to_session;
+      steps.push_back(json{{"index", r->index},
                            {"action", to_string(plan.action)},
                            {"label", plan.label},
                            {"after_ms", plan.after_ms},
-                           {"planned_ms", r.planned_ms},
-                           {"actual_ms", r.actual_ms},
-                           {"late_by_ms", r.late_by_ms},
-                           {"exec_id", r.exec_id.empty() ? json(nullptr) : json(r.exec_id)},
-                           {"hand_off", to_string(r.hand_off)},
-                           {"detail", r.detail},
-                           {"event_id", r.event_id}});
+                           {"state", executed ? "executed" : "failed"},
+                           {"planned_ms", r->planned_ms},
+                           {"actual_ms", r->actual_ms},
+                           {"late_by_ms", r->late_by_ms},
+                           {"exec_id", r->exec_id.empty() ? json(nullptr) : json(r->exec_id)},
+                           {"hand_off", plan.action == Action::hold ? json(nullptr) : json(to_string(r->hand_off))},
+                           {"detail", r->detail},
+                           {"event_id", r->event_id}});
     }
     out.push_back(json{{"id", scenario_.orders[i].id},
                        {"state", to_string(s.state)},
@@ -1051,6 +1094,34 @@ json ScenarioRun::broker_state(const model::BookSnapshot &book) const {
         {"status", model::to_string(o.status)},
         {"executions", o.executions},
         {"exec_ids", o.exec_ids}});
+    auto &entry = orders.back();
+    json trades = json::array();
+    json reports = json::array();
+    if (script != scripts_.end()) {
+      const auto tif = tif_of(script->order);
+      entry["time_in_force"] = tif ? json(to_string(*tif)) : json(nullptr);
+      const auto &planned = scenario_.orders[static_cast<std::size_t>(script - scripts_.begin())].steps;
+      for (const auto &r : script->steps) {
+        if (r.exec_id.empty()) {
+          continue;
+        }
+        const auto action = planned[r.index].action;
+        reports.push_back(json{{"exec_id", r.exec_id},
+                               {"exec_type", r.report.value("exec_type", "")},
+                               {"step", r.index},
+                               {"hand_off", to_string(r.hand_off)},
+                               {"event_id", r.event_id}});
+        if (action == Action::trade) {
+          trades.push_back(json{{"exec_id", r.exec_id},
+                                {"qty", r.report.value("last_qty", json(nullptr))},
+                                {"px", r.report.value("last_px", json(nullptr))},
+                                {"event_id", r.event_id}});
+        }
+      }
+      entry["bound_event_id"] = script->bound_event;
+    }
+    entry["trades"] = trades;
+    entry["reports"] = reports;
   }
   return json{{"schema", "faulthex.broker_state/1"},
               {"scenario", {{"name", scenario_.name}, {"sha256", scenario_.sha256}}},
@@ -1143,18 +1214,21 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
     }
     return counters.logouts_received > 0 ? "initiator_logout" : "connection_lost";
   }();
+  json bindings = json::array();
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    if (scripts_[i].inbound) {
+      bindings.push_back(json{{"script", scenario_.orders[i].id},
+                              {"order_id", scripts_[i].order_id},
+                              {"cl_ord_id", text_.put("bindings.cl_ord_id", scripts_[i].order.cl_ord_id)},
+                              {"event_id", scripts_[i].bound_event}});
+    }
+  }
   return json{
       {"mode", "serve"},
       {"status", experiment::to_string(outcome.simulator)},
       {"summary", outcome.summary},
       {"profile", options_.config.profile.name},
       {"simulator", {{"status", experiment::to_string(outcome.simulator)}}},
-      {"broker_scenario",
-       {{"outcome", termination_ == Termination::ended_by_policy ? "ended_by_policy"
-                    : completed == scripts_.size()                ? "completed"
-                                                                  : "not_completed"},
-        {"scripts_completed", completed},
-        {"scripts", scripts_.size()}}},
       {"external_business",
        {{"status", to_string(outcome.external_business)},
         {"reason", "serve observes only the simulated broker; the external application's handling of the reports "
@@ -1169,9 +1243,20 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
                     {"name", scenario_.name},
                     {"sha256", scenario_.sha256},
                     {"file", options_.scenario_file.filename().string()},
+                    {"outcome", termination_ == Termination::ended_by_policy ? "ended_by_policy"
+                                : completed == scripts_.size()                ? "completed"
+                                                                              : "not_completed"},
+                    {"scripts_required", scripts_.size()},
+                    {"scripts_completed", completed},
                     {"unmatched_orders", scenario_.unmatched_orders == UnmatchedPolicy::reject ? "reject" : "end_run"},
                     {"on_unexpected", scenario_.on_unexpected == UnexpectedPolicy::reject ? "reject" : "end_run"}}},
       {"scripts", scripts_json()},
+      {"bindings", bindings},
+      {"client_input", {{"counts", client_input_counts_},
+                        {"listed", client_input_},
+                        {"meaning", "how each application message from the initiator was classified: conformant, "
+                                    "fix_violation, unsupported_by_scenario, unexpected_in_scenario, "
+                                    "outside_run_session. A classification is about the input, not a verdict"}}},
       {"unmatched_orders", {{"count", unmatched_count_}, {"listed", unmatched_}}},
       {"unexpected", {{"count", unexpected_count_}, {"listed", unexpected_}}},
       {"orders_outside_run_session", outside_orders_},
