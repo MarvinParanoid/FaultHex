@@ -44,6 +44,8 @@ enum class State : std::uint8_t {
   waiting_logout,
   holding,
   hold_completed,
+  /// scenario: the scripts are being executed (M1.1).
+  running_scenario,
   closing,
   done,
 };

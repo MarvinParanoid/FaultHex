@@ -19,11 +19,13 @@
 
 #include "faulthex/experiment/scenario.hpp"
 #include "faulthex/serve/config.hpp"
+#include "faulthex/serve/scenario.hpp"
 #include "faulthex/trace/journal.hpp"
 
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,6 +56,12 @@ enum class Termination : std::uint8_t {
   /// duplicate of an order this run never saw. It was not executed, not
   /// refused, and the broker ended the session.
   unconfirmed_order_origin,
+  /// scenario: timeouts_seconds.scenario elapsed, counted from the confirmed
+  /// Logon, before every script had completed.
+  scenario_timeout,
+  /// scenario: unmatched_orders or on_unexpected is end_run, and an order or
+  /// message the scenario does not expect arrived.
+  ended_by_policy,
 };
 [[nodiscard]] std::string_view to_string(Termination termination) noexcept;
 
@@ -110,6 +118,10 @@ struct ServeOptions {
   /// may tighten them: a journal that runs out of room fails, and a run
   /// whose journal failed never reports PASS or FAIL (journal.complete).
   trace::JournalLimits journal_limits{};
+  /// The scenario profile only: the validated scenario, and its file as
+  /// named on the command line (only the file name is recorded).
+  std::optional<Scenario> scenario{};
+  std::filesystem::path scenario_file{};
 };
 
 struct ServeOutcome {
@@ -135,5 +147,9 @@ using ProgressSink = std::function<void(std::string_view line)>;
 /// Runs one serve session to completion and writes its artifacts. Never
 /// throws: a failure is an outcome with Status::error.
 [[nodiscard]] ServeOutcome serve(const ServeOptions &options, const ProgressSink &progress) noexcept;
+
+/// The scenario profile's run (scenario_run.cpp). serve() calls it for that
+/// profile; the output directory is already claimed.
+[[nodiscard]] ServeOutcome run_scenario(const ServeOptions &options, const ProgressSink &progress);
 
 } // namespace faulthex::serve

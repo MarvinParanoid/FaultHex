@@ -19,6 +19,9 @@ add_executable(faulthex_unit_tests
   test_lifecycle.cpp
   test_refusal.cpp
   test_sequence_policy.cpp
+  test_event_queue.cpp
+  test_book.cpp
+  test_scenario.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)
 

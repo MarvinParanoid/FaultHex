@@ -17,6 +17,7 @@ std::string_view to_string(State state) noexcept {
   case State::holding:             return "holding";
   case State::hold_completed:      return "hold_completed";
   case State::closing:             return "closing";
+  case State::running_scenario:    return "running_scenario";
   case State::done:                return "done";
   }
   return "unknown";
@@ -28,6 +29,17 @@ bool allowed(ProfileKind profile, State from, State to) noexcept {
   }
   if (to == State::done) {
     return true; // a run may end in any state
+  }
+  if (profile == ProfileKind::scenario) {
+    switch (from) {
+    case State::initializing:        return to == State::listening;
+    case State::listening:           return to == State::waiting_logon;
+    case State::waiting_logon:       return to == State::session_established;
+    case State::session_established: return to == State::running_scenario || to == State::closing;
+    case State::running_scenario:    return to == State::waiting_logout || to == State::closing;
+    case State::waiting_logout:      return to == State::closing;
+    default:                         return false;
+    }
   }
   const bool orders = profile == ProfileKind::new_then_fill;
   switch (from) {
@@ -44,6 +56,7 @@ bool allowed(ProfileKind profile, State from, State to) noexcept {
   case State::waiting_logout:      return orders && to == State::closing;
   case State::holding:             return !orders && (to == State::hold_completed || to == State::closing);
   case State::hold_completed:      return !orders && to == State::closing;
+  case State::running_scenario:    return false;
   case State::closing:             return false; // only done follows
   case State::done:                return false;
   }

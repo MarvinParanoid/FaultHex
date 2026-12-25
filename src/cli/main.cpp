@@ -10,6 +10,7 @@
 #include "faulthex/experiment/scenario.hpp"
 #include "faulthex/serve/config.hpp"
 #include "faulthex/serve/runner.hpp"
+#include "faulthex/serve/scenario.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -20,6 +21,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <print>
 #include <span>
 #include <string>
@@ -44,7 +46,9 @@ constexpr std::string_view kUsage =
     "Usage:\n"
     "  faulthex demo <scenario> --out DIR [--client MODE] [--timeout SECONDS]\n"
     "  faulthex serve --config FILE --out DIR\n"
+    "  faulthex serve --config FILE --scenario FILE --out DIR\n"
     "  faulthex serve --help\n"
+    "  faulthex scenario validate FILE [--config FILE]\n"
     "  faulthex --version\n"
     "  faulthex --help\n"
     "\n"
@@ -91,9 +95,10 @@ constexpr std::string_view kServeUsage =
     "\n"
     "Usage:\n"
     "  faulthex serve --config FILE --out DIR\n"
+    "  faulthex serve --config FILE --scenario FILE --out DIR\n"
     "\n"
     "Listens on 127.0.0.1 at the configured port and waits for the configured\n"
-    "initiator to log on. Two profiles:\n"
+    "initiator to log on. Three profiles:\n"
     "  new-then-fill  the first NewOrderSingle the profile accepts is answered\n"
     "                 with an ExecutionReport New and an ExecutionReport Filled\n"
     "                 at the profile's price, and the run waits for the\n"
@@ -101,6 +106,10 @@ constexpr std::string_view kServeUsage =
     "                 answered with an ExecutionReport Rejected, then a Logout.\n"
     "  session-only   the session is held for the planned period, then the\n"
     "                 broker logs out. No order is taken or executed.\n"
+    "  scenario       the broker follows a scenario file (--scenario,\n"
+    "                 faulthex.scenario/1): per-order scripts of acknowledgements,\n"
+    "                 trades, rejects, holds and venue cancels, with delays.\n"
+    "                 Check a file first with 'faulthex scenario validate'.\n"
     "\n"
     "Only synthetic sessions on the local machine are in scope. All FIX traffic\n"
     "is stored in the run directory (QuickFIX store and logs): never use real\n"
@@ -112,6 +121,9 @@ constexpr std::string_view kServeUsage =
     "                 examples/serve/session-only.json in\n"
     "                 the sources, share/doc/faulthex/examples/serve/ when\n"
     "                 installed; reference: docs/serve.md.\n"
+    "  --scenario FILE  the scenario (JSON), for the scenario profile only, and\n"
+    "                 required by it. Checked before anything listens.\n"
+    "                 Reference: docs/scenarios.md.\n"
     "  --out DIR      the run's directory. Required. Refused if it exists and\n"
     "                 is not empty, or is in use by another run.\n"
     "\n"
@@ -121,6 +133,8 @@ constexpr std::string_view kServeUsage =
     "  events.jsonl   every evidence event, in order, with ids\n"
     "  summary.json   the simulator verdict, the session, the order, the\n"
     "                 reports issued, the broker ledger, every check\n"
+    "  scenario.json  scenario profile: the scenario as understood (normalized)\n"
+    "  broker_state.json  scenario profile: every order's final state\n"
     "  quickfix/      the acceptor's own store and logs\n"
     "\n"
     "Verdicts:\n"
@@ -303,6 +317,7 @@ std::string upper(std::string_view text) {
 struct ServeArgs {
   std::filesystem::path config;
   std::filesystem::path out;
+  std::optional<std::filesystem::path> scenario;
 };
 
 std::expected<ServeArgs, Usage> parse_serve(const std::vector<std::string_view> &args) {
@@ -311,7 +326,7 @@ std::expected<ServeArgs, Usage> parse_serve(const std::vector<std::string_view> 
   bool out_given = false;
   for (std::size_t i = 1; i < args.size(); ++i) {
     const auto flag = args[i];
-    if (i + 1 >= args.size() && (flag == "--config" || flag == "--out")) {
+    if (i + 1 >= args.size() && (flag == "--config" || flag == "--out" || flag == "--scenario")) {
       return std::unexpected(Usage{std::format("{} needs a value", flag)});
     }
     if (flag == "--config" && !config_given) {
@@ -320,7 +335,9 @@ std::expected<ServeArgs, Usage> parse_serve(const std::vector<std::string_view> 
     } else if (flag == "--out" && !out_given) {
       parsed.out = std::filesystem::path{args[++i]};
       out_given = true;
-    } else if (flag == "--config" || flag == "--out") {
+    } else if (flag == "--scenario" && !parsed.scenario) {
+      parsed.scenario = std::filesystem::path{args[++i]};
+    } else if (flag == "--config" || flag == "--out" || flag == "--scenario") {
       return std::unexpected(Usage{std::format("{} given twice", flag)});
     } else {
       return std::unexpected(Usage{std::format("unrecognised option '{}'", flag)});
@@ -357,6 +374,115 @@ bool dictionary_present(std::string_view who) {
   return false;
 }
 
+/// Loads and validates a scenario, printing every diagnostic to stderr.
+/// The value on failure is the exit code: 64 for an invalid scenario, 2 for
+/// a file that cannot be read.
+std::expected<faulthex::serve::Scenario, int> load_scenario_file(const std::filesystem::path &path,
+                                                                 const faulthex::serve::ServeConfig *config,
+                                                                 std::string_view who) {
+  faulthex::serve::ScenarioLimits limits;
+  if (config != nullptr && config->profile.kind == faulthex::serve::ProfileKind::scenario) {
+    limits.scenario_timeout_seconds = config->timeouts.scenario.count();
+  }
+  auto loaded = faulthex::serve::load_scenario(path, limits);
+  const auto file = path.string();
+  for (const auto &diagnostic : loaded.result.diagnostics) {
+    std::println(stderr, "{}", faulthex::serve::format_diagnostic(file, diagnostic));
+  }
+  if (loaded.io_error) {
+    std::println(stderr, "{}: the scenario file cannot be read", who);
+    return std::unexpected(faulthex::to_int(ExitCode::error));
+  }
+  if (!loaded.result.ok()) {
+    std::println(stderr, "{}: scenario {}: {} error(s), {} warning(s); nothing was run", who, file,
+                 loaded.result.errors(), loaded.result.warnings());
+    return std::unexpected(faulthex::to_int(ExitCode::usage));
+  }
+  return std::move(*loaded.result.scenario);
+}
+
+constexpr std::string_view kScenarioUsage =
+    "faulthex scenario validate - check a scenario file without running it\n"
+    "\n"
+    "Usage:\n"
+    "  faulthex scenario validate FILE [--config FILE]\n"
+    "\n"
+    "Checks the file against faulthex.scenario/1: its shape, every value, and\n"
+    "the rules between steps (quantities, prices, delays). With --config, also\n"
+    "against that configuration (the scenario profile's timeouts). Every\n"
+    "problem is listed with its JSON path. Nothing listens, nothing is written.\n"
+    "\n"
+    "Exit codes:\n"
+    "  0   the scenario is valid (warnings may be printed)\n"
+    "  2   a file cannot be read\n"
+    "  64  invalid scenario, configuration or command line\n";
+
+int run_scenario_command(const std::vector<std::string_view> &args) {
+  if (args.size() == 2 && (args[1] == "--help" || args[1] == "-h")) {
+    std::print("{}", kScenarioUsage);
+    return faulthex::to_int(ExitCode::pass);
+  }
+  const auto usage = [](std::string_view message) {
+    std::println(stderr, "faulthex scenario: {}", message);
+    std::print(stderr, "{}", kScenarioUsage);
+    return faulthex::to_int(ExitCode::usage);
+  };
+  if (args.size() < 2 || args[1] != "validate") {
+    return usage(args.size() < 2 ? "a subcommand is required: validate"
+                                 : std::format("unknown subcommand '{}'", args[1]));
+  }
+  std::optional<std::filesystem::path> file;
+  std::optional<std::filesystem::path> config_file;
+  for (std::size_t i = 2; i < args.size(); ++i) {
+    const auto arg = args[i];
+    if (arg == "--config") {
+      if (i + 1 >= args.size()) {
+        return usage("--config needs a value");
+      }
+      if (config_file) {
+        return usage("--config given twice");
+      }
+      config_file = std::filesystem::path{args[++i]};
+    } else if (arg.starts_with("-")) {
+      return usage(std::format("unrecognised option '{}'", arg));
+    } else if (!file) {
+      file = std::filesystem::path{arg};
+    } else {
+      return usage("only one scenario file is checked at a time");
+    }
+  }
+  if (!file) {
+    return usage("a scenario FILE is required");
+  }
+  std::optional<faulthex::serve::ServeConfig> config;
+  if (config_file) {
+    auto loaded = faulthex::serve::load_config(*config_file);
+    if (!loaded) {
+      const auto &error = loaded.error();
+      std::println(stderr, "faulthex scenario: configuration {}: {}{}{}", config_file->string(), error.parameter,
+                   error.parameter.empty() ? "" : " ", error.message);
+      return faulthex::to_int(ExitCode::usage);
+    }
+    if (loaded->profile.kind != faulthex::serve::ProfileKind::scenario) {
+      std::println(stderr, "faulthex scenario: configuration {}: its profile is {}, not scenario",
+                   config_file->string(), loaded->profile.name);
+      return faulthex::to_int(ExitCode::usage);
+    }
+    config = std::move(*loaded);
+  }
+  const auto scenario = load_scenario_file(*file, config ? &*config : nullptr, "faulthex scenario");
+  if (!scenario) {
+    return scenario.error();
+  }
+  std::size_t steps = 0;
+  for (const auto &order : scenario->orders) {
+    steps += order.steps.size();
+  }
+  line(std::format("{}: valid ({} script(s), {} step(s), sha256 {})", file->string(), scenario->orders.size(), steps,
+                   scenario->sha256));
+  return faulthex::to_int(ExitCode::pass);
+}
+
 int run_serve(const std::vector<std::string_view> &args) {
   if (args.size() == 2 && (args[1] == "--help" || args[1] == "-h")) {
     std::print("{}", kServeUsage);
@@ -374,6 +500,23 @@ int run_serve(const std::vector<std::string_view> &args) {
     std::println(stderr, "faulthex serve: configuration {}: {}{}{}", parsed->config.string(),
                  error.parameter, error.parameter.empty() ? "" : " ", error.message);
     return faulthex::to_int(ExitCode::usage);
+  }
+  const bool scenario_profile = config->profile.kind == faulthex::serve::ProfileKind::scenario;
+  if (scenario_profile != parsed->scenario.has_value()) {
+    std::println(stderr, "faulthex serve: {}",
+                 scenario_profile ? "the scenario profile needs --scenario FILE"
+                                  : std::format("--scenario is for the scenario profile only; this "
+                                                "configuration's profile is {}",
+                                                config->profile.name));
+    return faulthex::to_int(ExitCode::usage);
+  }
+  std::optional<faulthex::serve::Scenario> scenario;
+  if (scenario_profile) {
+    auto loaded = load_scenario_file(*parsed->scenario, &*config, "faulthex serve");
+    if (!loaded) {
+      return loaded.error();
+    }
+    scenario = std::move(*loaded);
   }
   if (!dictionary_present("faulthex serve")) {
     return faulthex::to_int(ExitCode::error);
@@ -401,7 +544,9 @@ int run_serve(const std::vector<std::string_view> &args) {
   const faulthex::serve::ServeOptions options{.config = *config,
                                               .config_file = parsed->config,
                                               .out = parsed->out,
-                                              .stop_requested = &g_stop_requested};
+                                              .stop_requested = &g_stop_requested,
+                                              .scenario = std::move(scenario),
+                                              .scenario_file = parsed->scenario.value_or(std::filesystem::path{})};
   const auto outcome = faulthex::serve::serve(options, [&](std::string_view text) {
     banner();
     line(text);
@@ -450,6 +595,9 @@ int main(int argc, char **argv) {
 
   if (!args.empty() && args[0] == "serve") {
     return run_serve(args);
+  }
+  if (!args.empty() && args[0] == "scenario") {
+    return run_scenario_command(args);
   }
 
   const auto options = parse(args);

@@ -6,6 +6,7 @@
 #include "faulthex/serve/refusal.hpp"
 
 #include "experiment/checks.hpp"
+#include "run_support.hpp"
 
 #include "faulthex/build_info.hpp"
 #include "faulthex/fixtures/engine.hpp"
@@ -35,243 +36,11 @@ using experiment::CheckKind;
 using experiment::Status;
 using nlohmann::json;
 using namespace std::chrono_literals;
-
-constexpr const char *kListenAddress = "127.0.0.1";
+using namespace detail;
 
 /// How long the broker waits for its own Logout to be answered before it
 /// stops the acceptor anyway. Bounded, so teardown is bounded.
 constexpr auto kLogoutGrace = 10s;
-
-// ---------------------------------------------------------------------------
-// The output directory
-// ---------------------------------------------------------------------------
-
-/// Takes the run's directory for this process alone.
-///
-/// The directory may not exist yet, or may exist empty. Ownership is then
-/// claimed by creating `quickfix/` inside it, which the file system does
-/// atomically: of two processes given the same --out, exactly one creates it
-/// and the other is refused, so no two runs ever share a session store.
-std::expected<void, std::string> claim(const std::filesystem::path &out) {
-  std::error_code ec;
-  if (std::filesystem::exists(out, ec)) {
-    if (!std::filesystem::is_directory(out, ec)) {
-      return std::unexpected(std::format("{} exists and is not a directory", out.string()));
-    }
-    if (!std::filesystem::is_empty(out, ec)) {
-      return std::unexpected(std::format(
-          "{} already exists and is not empty; refusing to overwrite a previous run", out.string()));
-    }
-  }
-  std::filesystem::create_directories(out, ec);
-  if (ec) {
-    return std::unexpected(std::format("cannot create {}: {}", out.string(), ec.message()));
-  }
-  if (!std::filesystem::create_directory(out / "quickfix", ec) || ec) {
-    return std::unexpected(std::format(
-        "{} is being used by another run; refusing to share its session store",
-        out.string()));
-  }
-  for (const char *sub : {"quickfix/store", "quickfix/log"}) {
-    std::filesystem::create_directories(out / sub, ec);
-    if (ec) {
-      return std::unexpected(std::format("cannot create {}: {}", (out / sub).string(), ec.message()));
-    }
-  }
-  return {};
-}
-
-/// An identity for this run's broker-side ids. Time-based, to the
-/// millisecond, so that ids from two runs do not collide in an initiator
-/// that remembers ExecIDs across runs.
-std::string run_tag() {
-  const auto now = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
-  std::string tag = std::format("{:%Y%m%d%H%M%S}", now);
-  std::erase(tag, '.');
-  return tag;
-}
-
-// ---------------------------------------------------------------------------
-// Serialisation
-// ---------------------------------------------------------------------------
-
-/// Every value that came off the wire passes through here on its way into
-/// an artifact or onto the terminal (F-10, P111-F1). The fields whose text had
-/// to be escaped or cut are remembered and reported, so the transformation is
-/// never silent; the model keeps the original bytes and compares those.
-class TextNotes {
-public:
-  std::string put(const std::string &field, std::string_view raw, std::size_t max = kMaxWireText) {
-    auto shown = evidence_text(raw, max);
-    if (shown.escaped) {
-      escaped_.insert(field);
-    }
-    if (shown.truncated) {
-      truncated_.insert(field);
-    }
-    return std::move(shown.text);
-  }
-  [[nodiscard]] bool any() const { return !escaped_.empty() || !truncated_.empty(); }
-  [[nodiscard]] json to_json() const {
-    return json{{"rule", "values from the wire that are not well-formed UTF-8, control characters and "
-                         "the backslash are written as \\xHH; longer than 128 bytes (512 for "
-                         "diagnostic text) is cut and marked. Identities are compared on the "
-                         "original bytes, never on this text"},
-                {"escaped_fields", escaped_},
-                {"truncated_fields", truncated_}};
-  }
-
-private:
-  std::set<std::string> escaped_;
-  std::set<std::string> truncated_;
-};
-
-json to_json(const model::ExecutionReport &r, TextNotes &text) {
-  json out{{"order_id", r.order_id},
-           {"cl_ord_id", text.put("reports.cl_ord_id", r.cl_ord_id)},
-           {"exec_id", r.exec_id},
-           {"exec_type", model::to_string(r.exec_type)},
-           {"ord_status", model::to_string(r.ord_status)},
-           {"side", model::to_string(r.side)},
-           {"symbol", text.put("reports.symbol", r.symbol)},
-           {"order_qty", r.order_qty},
-           {"cum_qty", r.cum_qty},
-           {"leaves_qty", r.leaves_qty},
-           {"avg_px", r.avg_px.to_string()}};
-  out["last_qty"] = r.last_qty ? json(*r.last_qty) : json(nullptr);
-  out["last_px"] = r.last_px ? json(r.last_px->to_string()) : json(nullptr);
-  return out;
-}
-
-/// `prefix` names where the order sits in the artifacts: "order" for the
-/// first one, "later_orders.order" for any after it.
-json to_json(const model::NewOrder &o, TextNotes &text, const std::string &prefix) {
-  json out{{"cl_ord_id", text.put(prefix + ".cl_ord_id", o.cl_ord_id)},
-           {"symbol", text.put(prefix + ".symbol", o.symbol)},
-           {"side", model::to_string(o.side)},
-           {"ord_type", model::to_string(o.ord_type)},
-           {"order_qty", o.order_qty}};
-  out["price"] = o.price ? json(o.price->to_string()) : json(nullptr);
-  out["time_in_force"] = o.time_in_force ? json(text.put(prefix + ".time_in_force", *o.time_in_force)) : json(nullptr);
-  out["exec_inst"] = o.exec_inst ? json(text.put(prefix + ".exec_inst", *o.exec_inst)) : json(nullptr);
-  return out;
-}
-
-json to_json(const fixtures::OrderReadError &e, TextNotes &text, const std::string &prefix) {
-  return json{{"kind", fixtures::to_string(e.kind)},
-              {"tag", e.tag},
-              {"value", text.put(prefix + ".unreadable.value", e.value)},
-              {"detail", text.put(prefix + ".unreadable.detail", e.detail, kMaxDetailText)}};
-}
-
-json to_json(const model::BrokerSnapshot &s, TextNotes &text) {
-  json out{{"order_accepted", s.order_accepted},
-           {"cl_ord_id", text.put("broker_ledger.cl_ord_id", s.cl_ord_id)},
-           {"order_id", s.order_id},
-           {"symbol", text.put("broker_ledger.symbol", s.symbol)},
-           {"order_status", model::to_string(s.order_status)},
-           {"original_qty", s.original_qty},
-           {"executed_qty", s.executed_qty},
-           {"leaves_qty", s.leaves_qty},
-           {"applied_execution_count", s.applied_execution_count},
-           {"unique_exec_ids", s.unique_exec_ids},
-           {"executed_cost", s.executed_cost}};
-  const auto avg = model::average_price(s.executed_cost, s.executed_qty);
-  out["avg_px"] = avg ? json(avg->to_string()) : json(nullptr);
-  return out;
-}
-
-/// The tags whose values the structured artifacts may carry (F-10): the
-/// fields the model represents. Every other field is described by its tag
-/// number alone.
-constexpr std::array<int, 8> kModelledTags{11, 55, 54, 40, 38, 44, 59, 18};
-
-/// What an order consisted of, without the values of anything the model does
-/// not represent (G10): its tags, its repeating groups and how many entries
-/// each had. "453.802" names a group nested in another.
-json structure_json(const fixtures::OrderBody &body) {
-  if (!body.captured) {
-    return json{{"captured", false}};
-  }
-  std::set<int> tags;
-  std::set<int> unmodelled;
-  std::set<std::string> group_paths;
-  std::map<std::string, std::set<std::string>> entries; // group -> distinct entry prefixes
-  for (const auto &field : body.fields) {
-    std::string collapsed;
-    std::string group;
-    std::string entry;
-    std::size_t start = 0;
-    for (;;) {
-      const auto open = field.path.find('[', start);
-      if (open == std::string::npos) {
-        break;
-      }
-      const auto close = field.path.find(']', open);
-      group += (group.empty() ? "" : ".") + field.path.substr(start, open - start);
-      entry = field.path.substr(0, close + 1);
-      entries[group].insert(entry);
-      start = close + 2; // past "]."
-    }
-    const auto leaf = field.path.substr(start);
-    const int tag = std::stoi(leaf);
-    if (group.empty()) {
-      tags.insert(tag);
-      if (std::ranges::find(kModelledTags, tag) == kModelledTags.end()) {
-        unmodelled.insert(tag);
-      }
-    } else {
-      group_paths.insert(group + "." + leaf);
-    }
-  }
-  json groups = json::object();
-  for (const auto &[group, distinct] : entries) {
-    groups[group] = distinct.size();
-  }
-  return json{{"captured", true},
-              {"field_count", body.fields.size()},
-              {"tags", tags},
-              {"unmodelled_tags", unmodelled},
-              {"group_entries", groups},
-              {"group_fields", group_paths},
-              {"values_recorded_for", kModelledTags}};
-}
-
-json to_json(const fixtures::EngineCounters &c) {
-  return json{{"logons", c.logons},
-              {"logouts", c.logouts},
-              {"logouts_received", c.logouts_received},
-              {"logouts_sent", c.logouts_sent},
-              {"app_messages_in", c.app_messages_in},
-              {"app_messages_out", c.app_messages_out},
-              {"app_messages_requested", c.app_messages_requested},
-              {"app_messages_resent", c.app_messages_resent},
-              {"session_rejects_sent", c.session_rejects_sent},
-              {"session_rejects_received", c.session_rejects_received},
-              {"business_rejects_sent", c.business_rejects_sent},
-              {"business_rejects_received", c.business_rejects_received},
-              {"unsupported_messages_in", c.unsupported_messages_in},
-              {"admin_messages_in", c.admin_messages_in},
-              {"heartbeats_in", c.heartbeats_in},
-              {"heartbeats_out", c.heartbeats_out},
-              {"test_requests_in", c.test_requests_in},
-              {"test_requests_out", c.test_requests_out},
-              {"resend_requests_in", c.resend_requests_in},
-              {"resend_requests_out", c.resend_requests_out},
-              {"sequence_resets_in", c.sequence_resets_in},
-              {"sequence_resets_out", c.sequence_resets_out},
-              {"gap_fills_in", c.gap_fills_in},
-              {"gap_fills_out", c.gap_fills_out}};
-}
-
-json to_json(const Check &check) {
-  return json{{"id", check.id},
-              {"kind", experiment::to_string(check.kind)},
-              {"statement", check.statement},
-              {"satisfied", check.satisfied},
-              {"observed", check.observed},
-              {"evidence", check.evidence}};
-}
 
 // ---------------------------------------------------------------------------
 // The run
@@ -489,6 +258,8 @@ private:
   std::string completeness_detail_;
   /// The engine's sequence observations, read once its threads are done.
   fixtures::SequenceObservation sequence_;
+  /// Session-level records (F-M16, F-M17), journalled once the engine stops.
+  SessionEvidence session_evidence_;
   std::string tag_{run_tag()};
   std::string order_id_{std::format("SIM-ORD-{}", tag_)};
   std::string ack_exec_id_{std::format("SIM-EXEC-{}-1", tag_)};
@@ -567,77 +338,10 @@ void Run::record_outside_order(const fixtures::InboundOrder &order) {
   seen_.outside_orders.push_back(std::move(event));
 }
 
-json Run::decision_json(const fixtures::LogonDecision &d) const {
-  const auto optional_number = [](const std::optional<std::uint64_t> &v) { return v ? json(*v) : json(nullptr); };
-  return json{{"policy", fixtures::kSequencePolicyName},
-              {"decided_by", d.by == fixtures::LogonDecision::By::sequence_policy ? "sequence_policy" : "fix_engine"},
-              {"decision", d.accepted ? "accepted" : "rejected"},
-              {"reason", d.reason},
-              {"detail", text_.put("session.sequence.detail", d.detail, kMaxDetailText)},
-              {"msg_seq_num", optional_number(d.msg_seq_num)},
-              {"reset_seq_num_flag", d.reset_seq_num_flag ? json(*d.reset_seq_num_flag) : json(nullptr)},
-              {"next_expected_msg_seq_num", optional_number(d.next_expected_msg_seq_num)},
-              {"expected_incoming", optional_number(d.expected_incoming)},
-              {"next_outgoing", optional_number(d.next_outgoing)}};
-}
+json Run::decision_json(const fixtures::LogonDecision &d) const { return detail::decision_json(d, text_); }
 
 json Run::sequence_json(const fixtures::EngineCounters &c) const {
-  const auto number = [](const std::optional<std::uint64_t> &v) { return v ? json(*v) : json(nullptr); };
-  const bool have_initial = sequence_.initial_expected_incoming && sequence_.initial_next_outgoing;
-  json out{{"policy", fixtures::kSequencePolicyName},
-           {"store", "new_per_run"},
-           {"initial",
-            {{"expected_incoming", number(sequence_.initial_expected_incoming)},
-             {"next_outgoing", number(sequence_.initial_next_outgoing)},
-             {"source", have_initial ? "observed" : "unavailable"}}}};
-  if (sequence_.decisions.empty()) {
-    out["logon"] = json{{"status", "not_observed"},
-                        {"msg_seq_num", nullptr},
-                        {"reset_seq_num_flag", nullptr},
-                        {"next_expected_msg_seq_num", nullptr},
-                        {"source", "unavailable"}};
-    out["decision"] = "none";
-    out["decided_by"] = nullptr;
-    out["reason"] = "no_logon_observed";
-    out["detail"] = "no Logon reached the broker, and the FIX engine refused none on its own";
-  } else {
-    const auto &d = sequence_.decisions.front();
-    const bool by_policy = d.by == fixtures::LogonDecision::By::sequence_policy;
-    out["logon"] = json{{"status", d.accepted ? "accepted" : by_policy ? "rejected_by_policy" : "rejected_by_fix_engine"},
-                        {"msg_seq_num", number(d.msg_seq_num)},
-                        {"reset_seq_num_flag", d.reset_seq_num_flag ? json(*d.reset_seq_num_flag) : json(nullptr)},
-                        {"next_expected_msg_seq_num", number(d.next_expected_msg_seq_num)},
-                        {"source", by_policy ? "observed" : "unavailable"}};
-    out["decision"] = d.accepted ? "accepted" : "rejected";
-    out["decided_by"] = by_policy ? "sequence_policy" : "fix_engine";
-    out["reason"] = d.reason;
-    out["detail"] = text_.put("session.sequence.detail", d.detail, kMaxDetailText);
-    out["at_decision"] = json{{"expected_incoming", number(d.expected_incoming)},
-                              {"next_outgoing", number(d.next_outgoing)},
-                              {"source", by_policy ? "observed" : "unavailable"}};
-  }
-  const bool accepted = !sequence_.decisions.empty() && sequence_.decisions.front().accepted;
-  out["session_accepted"] = accepted && c.logons > 0;
-  out["decision_event_id"] = seen_.logon_decision_id != 0 ? json(seen_.logon_decision_id) : json(nullptr);
-  std::size_t later_accepted = 0;
-  std::size_t later_rejected = 0;
-  for (std::size_t i = 1; i < sequence_.decisions.size(); ++i) {
-    (sequence_.decisions[i].accepted ? later_accepted : later_rejected) += 1;
-  }
-  out["later_logons"] = json{{"accepted", later_accepted}, {"rejected", later_rejected}};
-  out["observed"] = json{{"resend_requests_out", c.resend_requests_out},
-                         {"resend_requests_in", c.resend_requests_in},
-                         {"sequence_resets_out", c.sequence_resets_out},
-                         {"sequence_resets_in", c.sequence_resets_in},
-                         {"gap_fills_out", c.gap_fills_out},
-                         {"gap_fills_in", c.gap_fills_in}};
-  out["meaning"] =
-      "policy and store are configured; initial is the broker's store as observed before it took a "
-      "connection; logon holds the run's first Logon as observed (unavailable when the FIX engine "
-      "refused it before the broker saw it, or when none arrived); decision and reason are derived "
-      "by the policy, or taken from the FIX engine's Logout; observed counts the session's "
-      "retransmission traffic over the whole run";
-  return out;
+  return detail::sequence_json(sequence_, c, seen_.logon_decision_id, text_);
 }
 
 void Run::logon_rejected(const fixtures::LogonDecision &decision) {
@@ -1179,10 +883,21 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
     nothing_rejected();
     return;
   }
+  // F-M15: an order the FIX engine refused before the application saw it
+  // did reach the broker's session; the observation says so, with where and
+  // why, instead of reading as "nothing arrived".
+  std::string not_received = std::format("none; the run ended by {}", to_string(seen_.termination));
+  std::vector<std::uint64_t> received_evidence{seen_.order_id};
+  if (const auto refusals = session_evidence_.engine_refusals(); !seen_.first && !refusals.empty()) {
+    not_received = std::format("none at the application level; {}{} (summary.json: session.session_rejects); the "
+                               "run ended by {}",
+                               refusals.front(),
+                               refusals.size() > 1 ? std::format(", and {} more", refusals.size() - 1) : std::string{},
+                               to_string(seen_.termination));
+    received_evidence = session_evidence_.engine_refusal_events();
+  }
   add(CheckKind::evidence, "serve.order_received", "a NewOrderSingle reached the broker",
-      seen_.first.has_value(),
-      seen_.first ? "received" : std::format("none; the run ended by {}", to_string(seen_.termination)),
-      {seen_.order_id});
+      seen_.first.has_value(), seen_.first ? "received" : not_received, received_evidence);
   if (!seen_.first) {
     return;
   }
@@ -1368,7 +1083,9 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
         {"target_comp_id", options_.config.session.target_comp_id},
         {"logon", logon},
         {"sequence", sequence_json(counters)},
-        {"counters", to_json(counters)}}},
+        {"counters", to_json(counters)},
+        {"session_rejects", session_evidence_.rejects_json(counters)},
+        {"session_messages", session_evidence_.messages_json()}}},
       {"order", order},
       {"later_orders", seen_.later_orders},
       {"orders_outside_run_session", seen_.outside_orders},
@@ -1429,6 +1146,9 @@ std::vector<std::string> Run::warnings(Status status) const {
     out.push_back(std::format("the accepted order was delivered again {} time(s); it was not "
                               "executed again",
                               seen_.repeated_deliveries));
+  }
+  for (const auto &line : session_evidence_.engine_refusals()) {
+    out.push_back(std::format("{}; the application never saw it (summary.json: session.session_rejects)", line));
   }
   return out;
 }
@@ -1502,6 +1222,8 @@ ServeOutcome Run::execute() {
     engine.stop();
     counters = engine.counters();
     sequence_ = engine.sequence();
+    session_evidence_.take(engine.session_messages(),
+                           [this](std::string_view type, const json &context) { return note(type, context); });
     ledger = engine.snapshot();
     for (const auto &id : {ack_exec_id_, fill_exec_id_}) {
       if (const auto report = engine.issued_report(id)) {
@@ -1580,6 +1302,8 @@ std::string_view to_string(Termination termination) noexcept {
   case Termination::hold_completed:             return "hold_completed";
   case Termination::logon_rejected:             return "logon_rejected";
   case Termination::unconfirmed_order_origin:   return "unconfirmed_order_origin";
+  case Termination::scenario_timeout:           return "scenario_timeout";
+  case Termination::ended_by_policy:            return "ended_by_policy";
   }
   return "unknown";
 }
@@ -1624,6 +1348,15 @@ ServeOutcome serve(const ServeOptions &options, const ProgressSink &progress) no
     refused.summary = claimed.error();
     refused.artifacts = options.out;
     return refused;
+  }
+  if (options.config.profile.kind == ProfileKind::scenario) {
+    if (!options.scenario) {
+      ServeOutcome failed;
+      failed.summary = "serve: the scenario profile needs a scenario (--scenario)";
+      failed.artifacts = options.out;
+      return failed;
+    }
+    return run_scenario(options, progress);
   }
   Run run(options, progress);
   return run.execute();

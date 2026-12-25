@@ -9,7 +9,12 @@ add_library(faulthex_serve STATIC
   refusal.cpp
   profile.cpp
   config.cpp
+  run_support.cpp
   runner.cpp
+  scenario.cpp
+  scenario_run.cpp
+  report_check.cpp
+  sha256.cpp
 )
 add_library(faulthex::serve ALIAS faulthex_serve)
 faulthex_add_target_defaults(faulthex_serve)

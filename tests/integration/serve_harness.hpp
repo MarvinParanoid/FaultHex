@@ -11,6 +11,7 @@
 #include "faulthex/fixtures/run_directory.hpp"
 #include "faulthex/serve/config.hpp"
 #include "faulthex/serve/runner.hpp"
+#include "faulthex/serve/scenario.hpp"
 #include "faulthex/trace/journal.hpp"
 
 #include <asio/io_context.hpp>
@@ -56,10 +57,14 @@ struct Timeouts {
   /// Non-zero: a session-only run holding the session this long (seconds);
   /// `order` is then not part of the configuration.
   int hold = 0;
+  /// The scenario profile (M1.1): timeouts_seconds.scenario. Used only when
+  /// the run is given a scenario.
+  int scenario = 20;
 };
 
 /// The example configuration's shape, on a given port, with given timeouts.
-inline std::string config_text(std::uint16_t port, Timeouts t, bool allow_user_defined_fields = true) {
+inline std::string config_text(std::uint16_t port, Timeouts t, bool allow_user_defined_fields = true,
+                               bool scenario_profile = false) {
   json document{
       {"session",
        {{"begin_string", "FIX.4.4"},
@@ -76,6 +81,10 @@ inline std::string config_text(std::uint16_t port, Timeouts t, bool allow_user_d
   if (t.hold > 0) {
     document["profile"] = {{"name", "session-only"}, {"hold_seconds", t.hold}};
     document["timeouts_seconds"] = {{"logon", t.logon}, {"logout", t.logout}};
+  }
+  if (scenario_profile) {
+    document["profile"] = {{"name", "scenario"}};
+    document["timeouts_seconds"] = {{"logon", t.logon}, {"scenario", t.scenario}, {"logout", t.logout}};
   }
   return document.dump(2);
 }
@@ -116,11 +125,25 @@ public:
   /// before the run looks, whatever the scheduler would have done.
   /// `journal_limits`: the run's journal bounds (ServeOptions), for tests
   /// that make the journal fail.
+  /// `scenario_text`: a faulthex.scenario/1 document; the run then uses the
+  /// scenario profile. It must be valid against the timeouts given.
   explicit ServeRun(Timeouts timeouts, std::optional<std::uint16_t> fixed_port = std::nullopt,
-                    std::string hold_at = {}, trace::JournalLimits journal_limits = {})
+                    std::string hold_at = {}, trace::JournalLimits journal_limits = {},
+                    std::optional<std::string> scenario_text = std::nullopt)
       : dir_(std::filesystem::temp_directory_path(), "faulthex-serve-runner",
              fixtures::RunDirectory::OnDestroy::remove),
         hold_at_(std::move(hold_at)), journal_limits_(journal_limits) {
+    if (scenario_text) {
+      auto loaded = serve::parse_scenario(*scenario_text, serve::ScenarioLimits{.scenario_timeout_seconds = timeouts.scenario});
+      std::string diagnostics;
+      for (const auto &d : loaded.diagnostics) {
+        diagnostics += serve::format_diagnostic("scenario", d) + "\n";
+      }
+      INFO(diagnostics);
+      REQUIRE(loaded.ok());
+      scenario_ = std::move(loaded.scenario);
+      scenario_->sha256 = serve::sha256_hex(*scenario_text); // as load_scenario records it for a file
+    }
     // A probed port can be taken again between the probe and the bind; that
     // shows up as a listen failure, and only then is another port tried.
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -132,7 +155,7 @@ public:
         REQUIRE(probed.has_value());
         port = *probed;
       }
-      auto parsed = serve::parse_config(config_text(port, timeouts));
+      auto parsed = serve::parse_config(config_text(port, timeouts, true, scenario_.has_value()));
       REQUIRE(parsed.has_value());
       config_ = *parsed;
       out_ = dir_.root() / std::format("run-{}", attempt);
@@ -218,7 +241,9 @@ private:
                                         .config_file = "serve-test.json",
                                         .out = out_,
                                         .stop_requested = &stop_,
-                                        .journal_limits = journal_limits_};
+                                        .journal_limits = journal_limits_,
+                                        .scenario = scenario_,
+                                        .scenario_file = scenario_ ? "scenario-test.json" : ""};
       auto result = serve::serve(options, [this](std::string_view line) {
         std::unique_lock lock(mutex_);
         lines_.emplace_back(line);
@@ -258,6 +283,7 @@ private:
   fixtures::RunDirectory dir_;
   std::string hold_at_;
   trace::JournalLimits journal_limits_;
+  std::optional<serve::Scenario> scenario_;
   serve::ServeConfig config_;
   std::filesystem::path out_;
   std::atomic<bool> stop_{false};
