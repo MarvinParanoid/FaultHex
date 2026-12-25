@@ -300,4 +300,391 @@ TEST_CASE("scenario: a Session Reject of an incoming order is reported with its 
   CHECK(script(summary, "o1").at("state") == "unbound");
 }
 
+// ---------------------------------------------------------------------------
+// Stage F: several orders, repeats, conflicts and orders of unconfirmed origin
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<std::string> raw_reports(const RawInitiator &raw) {
+  std::vector<std::string> out;
+  for (const auto &message : raw.messages()) {
+    if (RawInitiator::field(message, 35) == "8") {
+      out.push_back(message);
+    }
+  }
+  return out;
+}
+
+std::size_t input_count(const json &summary, std::string_view classification) {
+  const auto &counts = summary.at("client_input").at("counts");
+  const std::string key{classification};
+  return counts.contains(key) ? counts.at(key).get<std::size_t>() : 0U;
+}
+
+const json &state_order(const json &state, std::string_view cl_ord_id) {
+  for (const auto &order : state.at("orders")) {
+    if (order.at("cl_ord_id").get<std::string>() == cl_ord_id) {
+      return order;
+    }
+  }
+  FAIL("no order " << cl_ord_id << " in broker_state.json");
+  static const json none;
+  return none;
+}
+
+} // namespace
+
+// F: two orders, the same quantity, different ClOrdIDs, sides and symbols,
+// with timers that interleave. Each order keeps its own quantities.
+TEST_CASE("scenario: two orders with interleaved timers keep independent states", "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "two-interleaved",
+    "orders": [
+      { "id": "buy", "match": { "side": "buy", "symbol": "SYNX" },
+        "steps": [ { "ack": {} },
+                   { "trade": { "qty": "50", "px": "10.00" }, "after_ms": 700 },
+                   { "trade": { "qty": "rest", "px": "10.10" }, "after_ms": 700 } ] },
+      { "id": "sell", "match": { "side": "sell", "symbol": "SYNY" },
+        "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "20.00" }, "after_ms": 300 } ] }
+    ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(scenario_order("SYN-F2-B", "1", "100")));
+  auto sell = scenario_order("SYN-F2-S", "2", "100");
+  sell.setField(FIX::FIELD::Symbol, "SYNY");
+  REQUIRE(initiator->send(sell));
+  REQUIRE(initiator->wait_app(5, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  const auto ers = reports(*initiator);
+  REQUIRE(ers.size() == 5);
+  // The sell's fill (300 ms) comes before the buy's first trade (700 ms).
+  std::vector<std::string> sequence;
+  for (const auto &er : ers) {
+    sequence.push_back(tag(er, 11) + "/" + tag(er, 150));
+  }
+  CHECK(sequence == std::vector<std::string>{"SYN-F2-B/0", "SYN-F2-S/0", "SYN-F2-S/F", "SYN-F2-B/F", "SYN-F2-B/F"});
+  CHECK(tag(ers[2], 55) == "SYNY");
+  CHECK(tag(ers[2], 54) == "2");
+  CHECK(tag(ers[2], 14) == "100");
+  CHECK(tag(ers[3], 14) == "50");
+  CHECK(tag(ers[3], 151) == "50");
+  CHECK(tag(ers[4], 6) == "10.050000");
+  CHECK(tag(ers[0], 37) != tag(ers[1], 37));
+
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  CHECK(summary.at("scenario").at("scripts_completed") == 2);
+  REQUIRE(summary.at("bindings").size() == 2);
+  CHECK(summary.at("bindings")[0].at("script") == "buy");
+  CHECK(summary.at("bindings")[1].at("script") == "sell");
+  CHECK(input_count(summary, "conformant") == 2);
+  const auto state = read_json(run.out() / "broker_state.json");
+  CHECK(state_order(state, "SYN-F2-B").at("avg_px") == "10.050000");
+  CHECK(state_order(state, "SYN-F2-B").at("trades").size() == 2);
+  CHECK(state_order(state, "SYN-F2-S").at("avg_px") == "20.000000");
+  CHECK(state_order(state, "SYN-F2-S").at("reports").size() == 2);
+}
+
+// SC-1 before binding: the same order again is a repeated delivery and is
+// ignored; a different order under that ClOrdID is refused with
+// OrdRejReason 6 and does not take the free script, which the next order
+// then takes.
+TEST_CASE("scenario: a repeated order is ignored, a conflicting one refused without taking a script",
+          "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "repeat-and-conflict",
+    "orders": [
+      { "id": "first", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 300 } ] },
+      { "id": "second", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "11.00" }, "after_ms": 300 } ] }
+    ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  auto initiator = run.initiator();
+  const auto a = scenario_order("SYN-F3-A", "1", "100");
+  REQUIRE(initiator->send(a));
+  REQUIRE(initiator->send(a)); // the same order again
+  auto conflicting = a;
+  conflicting.setField(FIX::FIELD::OrderQty, "50");
+  REQUIRE(initiator->send(conflicting));
+  REQUIRE(initiator->send(scenario_order("SYN-F3-B", "1", "70")));
+  REQUIRE(initiator->wait_app(5, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  const auto ers = reports(*initiator);
+  REQUIRE(ers.size() == 5);
+  std::size_t refused = 0;
+  for (const auto &er : ers) {
+    if (tag(er, 150) == "8") {
+      ++refused;
+      CHECK(tag(er, 11) == "SYN-F3-A");
+      CHECK(tag(er, 103) == "6");
+      CHECK(tag(er, 38) == "50"); // as received
+    }
+  }
+  CHECK(refused == 1);
+
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  REQUIRE(summary.at("bindings").size() == 2);
+  CHECK(summary.at("bindings")[1].at("script") == "second");
+  CHECK(input_count(summary, "conformant") == 3);
+  CHECK(input_count(summary, "fix_violation") == 1);
+  const auto state = read_json(run.out() / "broker_state.json");
+  CHECK(state.at("orders").size() == 2);
+  CHECK(state_order(state, "SYN-F3-A").at("cum_qty") == 100);
+  CHECK(state_order(state, "SYN-F3-B").at("cum_qty") == 70);
+}
+
+// SC-1, SC-2: the first order repeated after it finished is still a repeat;
+// a PossDup order the run never saw is neither executed nor answered, even
+// while a script is free.
+TEST_CASE("scenario: a repeat after the order finished and a PossDup order take no script",
+          "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "repeat-after-finish",
+    "orders": [
+      { "id": "first", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 100 } ] },
+      { "id": "second", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "11.00" }, "after_ms": 100 } ] }
+    ],
+    "end": { "after_last_step_ms": 300 }
+  })"});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  FIX::Message a = scenario_order("SYN-F4-A", "1", "100");
+  raw.send(a, "D");
+  (void)raw.read_messages(3); // Logon, New, Filled
+  raw.send(a, "D");           // the finished order again
+  FIX::Message dup = scenario_order("SYN-F4-DUP", "1", "100");
+  raw.send(dup, "D",
+           {{FIX::FIELD::PossDupFlag, "Y"},
+            {FIX::FIELD::OrigSendingTime, FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3)}});
+  FIX::Message b = scenario_order("SYN-F4-B", "1", "30");
+  raw.send(b, "D");
+  (void)raw.read_for(std::chrono::seconds(5));
+  const auto &outcome = run.finish();
+
+  std::vector<std::string> sequence;
+  for (const auto &er : raw_reports(raw)) {
+    sequence.push_back(RawInitiator::field(er, 11) + "/" + RawInitiator::field(er, 150));
+  }
+  CHECK(sequence == std::vector<std::string>{"SYN-F4-A/0", "SYN-F4-A/F", "SYN-F4-B/0", "SYN-F4-B/F"});
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  CHECK(summary.at("unexpected").at("count") == 1);
+  CHECK(input_count(summary, "unexpected_in_scenario") == 1);
+  CHECK(input_count(summary, "conformant") == 3);
+  CHECK(summary.at("bindings")[1].at("cl_ord_id") != summary.at("bindings")[0].at("cl_ord_id"));
+}
+
+// Orders no script takes are refused one by one and do not disturb the
+// script that is waiting for its own order.
+TEST_CASE("scenario: extra orders no script takes are refused, the script still runs",
+          "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "extra-orders",
+    "orders": [ { "id": "o1", "match": { "qty": "100" },
+                  "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 300 } ] } ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(scenario_order("SYN-F5-X1", "1", "7")));
+  REQUIRE(initiator->send(scenario_order("SYN-F5-X2", "2", "8")));
+  REQUIRE(initiator->send(scenario_order("SYN-F5-1", "1", "100")));
+  REQUIRE(initiator->send(scenario_order("SYN-F5-X3", "1", "100"))); // o1 is taken by now
+  REQUIRE(initiator->wait_app(5, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  std::size_t refused = 0;
+  for (const auto &er : reports(*initiator)) {
+    if (tag(er, 150) == "8") {
+      ++refused;
+      CHECK(tag(er, 103) == "99");
+      CHECK(tag(er, 11) != "SYN-F5-1");
+    }
+  }
+  CHECK(refused == 3);
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("unmatched_orders").at("count") == 3);
+  CHECK(input_count(summary, "unsupported_by_scenario") == 3);
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+}
+
+// A script that never gets its order: the run is not a success.
+TEST_CASE("scenario: a script that never gets its order ends the run with ERROR, not completed",
+          "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{.logon = 20, .order = 20, .logout = 20, .hold = 0, .scenario = 3}, std::nullopt, {}, {},
+               std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "incomplete",
+    "orders": [
+      { "id": "first", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 100 } ] },
+      { "id": "second", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "11.00" }, "after_ms": 100 } ] }
+    ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(scenario_order("SYN-F6-1", "1", "100")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  CHECK(outcome.simulator == Status::error);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "error");
+  CHECK(summary.at("scenario").at("outcome") == "not_completed");
+  CHECK(summary.at("scenario").at("scripts_required") == 2);
+  CHECK(summary.at("scenario").at("scripts_completed") == 1);
+  CHECK(script(summary, "first").at("state") == "completed");
+  CHECK(script(summary, "second").at("state") == "unbound");
+  for (const auto &step : script(summary, "second").at("steps")) {
+    CHECK(step.at("state") == "not_reached");
+  }
+  const auto *all = find_check(outcome, "scenario.all_scripts_completed");
+  REQUIRE(all != nullptr);
+  CHECK_FALSE(all->satisfied);
+}
+
+// unmatched_orders end_run: the run ends by policy after refusing the order.
+TEST_CASE("scenario: unmatched_orders end_run ends the run by policy", "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "unmatched-ends",
+    "orders": [ { "id": "o1", "match": { "qty": "100" },
+                  "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 300 } ] } ],
+    "unmatched_orders": "end_run",
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(scenario_order("SYN-F7-X", "1", "5")));
+  REQUIRE(initiator->wait_app(1, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  const auto ers = reports(*initiator);
+  REQUIRE(ers.size() == 1);
+  CHECK(tag(ers[0], 103) == "99");
+  CHECK(outcome.termination == Termination::ended_by_policy);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "ended_by_policy");
+  CHECK(summary.at("scenario").at("scripts_completed") == 0);
+  CHECK(outcome.simulator != Status::pass);
+}
+
+// A hold keeps the order working until the observation window ends; an
+// expire after a partial keeps CumQty and AvgPx.
+TEST_CASE("scenario: hold leaves the order working, expire ends the rest", "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "hold-and-expire",
+    "orders": [
+      { "id": "held", "match": { "qty": "100" }, "steps": [ { "ack": {} }, { "hold": {} } ] },
+      { "id": "expired", "match": { "qty": "60" },
+        "steps": [ { "ack": {} }, { "trade": { "qty": "20", "px": "5.00" }, "after_ms": 200 },
+                   { "expire": {}, "after_ms": 200 } ] }
+    ],
+    "end": { "after_last_step_ms": 300 }
+  })"});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(scenario_order("SYN-F8-H", "1", "100")));
+  REQUIRE(initiator->send(scenario_order("SYN-F8-E", "2", "60")));
+  REQUIRE(initiator->wait_app(4, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  const auto ers = reports(*initiator);
+  REQUIRE(ers.size() == 4);
+  const auto &expired = ers.back();
+  CHECK(tag(expired, 11) == "SYN-F8-E");
+  CHECK(tag(expired, 150) == "C");
+  CHECK(tag(expired, 39) == "C");
+  CHECK(tag(expired, 14) == "20");
+  CHECK(tag(expired, 151) == "0");
+  CHECK(tag(expired, 6) == "5.000000");
+  CHECK(tag(expired, 32) == "<absent>");
+
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(script(summary, "held").at("state") == "completed");
+  const auto &held_steps = script(summary, "held").at("steps");
+  REQUIRE(held_steps.size() == 2);
+  CHECK(held_steps[1].at("state") == "executed");
+  CHECK(held_steps[1].at("hand_off").is_null());
+  const auto state = read_json(run.out() / "broker_state.json");
+  CHECK(state_order(state, "SYN-F8-H").at("status") == "New");
+  CHECK(state_order(state, "SYN-F8-H").at("leaves_qty") == 100);
+  CHECK(state_order(state, "SYN-F8-E").at("status") == "Expired");
+  CHECK(state_order(state, "SYN-F8-E").at("cum_qty") == 20);
+}
+
+// The connection drops while a step waits: the run ends with ERROR, the
+// waiting step is not reached, and broker_state.json is still written.
+TEST_CASE("scenario: a disconnect during a delay interrupts the script", "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "disconnect-in-delay",
+    "orders": [ { "id": "o1",
+                  "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 3000 } ] } ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  FIX::Message a = scenario_order("SYN-F9-1", "1", "100");
+  raw.send(a, "D");
+  (void)raw.read_messages(2);
+  raw.drop();
+  const auto &outcome = run.finish();
+
+  CHECK(outcome.simulator == Status::error);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "not_completed");
+  CHECK(script(summary, "o1").at("state") == "interrupted");
+  const auto &steps = script(summary, "o1").at("steps");
+  REQUIRE(steps.size() == 2);
+  CHECK(steps[0].at("state") == "executed");
+  CHECK(steps[1].at("state") == "not_reached");
+  const auto state = read_json(run.out() / "broker_state.json");
+  CHECK(state_order(state, "SYN-F9-1").at("cum_qty") == 0);
+  CHECK(state_order(state, "SYN-F9-1").at("leaves_qty") == 100);
+}
+
+// The initiator logs out during a hold: the hold is not observed to its end.
+TEST_CASE("scenario: a Logout during a hold interrupts it", "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "logout-in-hold",
+    "orders": [ { "id": "o1", "steps": [ { "ack": {} }, { "hold": {} } ] } ],
+    "end": { "after_last_step_ms": 3000 }
+  })"});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  FIX::Message a = scenario_order("SYN-F10-1", "1", "100");
+  raw.send(a, "D");
+  (void)raw.read_messages(2);
+  raw.logout();
+  (void)raw.read_for(std::chrono::seconds(2), false);
+  const auto &outcome = run.finish();
+
+  CHECK(outcome.simulator != Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "not_completed");
+  CHECK(script(summary, "o1").at("state") == "interrupted");
+}
+
 } // namespace faulthex::test
