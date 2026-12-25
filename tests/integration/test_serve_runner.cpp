@@ -550,6 +550,7 @@ TEST_CASE("serve: an unsupported message is rejected and the run is a FAIL",
   REQUIRE(initiator->send(cancel));
   REQUIRE(initiator->wait_app(3, kTimeout)); // the BusinessMessageReject
   CHECK(test::tag_text(initiator->received()[2], FIX::FIELD::MsgType) == "j");
+  CHECK(test::tag_text(initiator->received()[2], FIX::FIELD::BusinessRejectRefID) == "SYN-ORD-0002"); // M1.1 (B02)
   REQUIRE(initiator->logout(kTimeout));
 
   const auto &outcome = run.finish();

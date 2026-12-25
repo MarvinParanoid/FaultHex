@@ -323,6 +323,8 @@ TEST_CASE("serve: a message type the broker does not handle gets a BusinessMessa
   REQUIRE(s.initiator->wait_app(1, kTimeout));
   CHECK(test::tag_text(s.initiator->received().at(0), FIX::FIELD::MsgType) == "j");
   CHECK(test::tag_text(s.initiator->received().at(0), FIX::FIELD::BusinessRejectReason) == "3");
+  // M1.1 (B02): BusinessRejectRefID (379) names the refused message's ClOrdID.
+  CHECK(test::tag_text(s.initiator->received().at(0), FIX::FIELD::BusinessRejectRefID) == "SYN-CXL-0001");
 }
 
 TEST_CASE("serve: Logon with and without ResetSeqNumFlag", "[serve][session][p1.1]") {

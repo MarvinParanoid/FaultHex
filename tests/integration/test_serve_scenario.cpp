@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -128,6 +129,15 @@ TEST_CASE("scenario S03: New, a partial and the rest, with AvgPx at six decimals
     CHECK(steps[i].at("late_by_ms").get<std::int64_t>() >= 0);
     CHECK(steps[i].at("actual_ms").get<std::int64_t>() - steps[i - 1].at("actual_ms").get<std::int64_t>() >= 500);
     CHECK(steps[i].at("hand_off") == "handed_to_session");
+  }
+  // F-M29: each stage of a sent report, and a submission is not a delivery.
+  for (const auto &step : steps) {
+    const auto &stages = step.at("stages");
+    CHECK(stages.at("business_transition") == "committed");
+    CHECK(stages.at("report_constructed") == true);
+    CHECK(stages.at("pre_send") == "passed");
+    CHECK(stages.at("submission") == "handed_to_session");
+    CHECK(stages.at("delivery") == "not_observed");
   }
 
   const auto state = read_json(run.out() / "broker_state.json");
@@ -391,6 +401,92 @@ TEST_CASE("scenario: two orders with interleaved timers keep independent states"
   CHECK(state_order(state, "SYN-F2-S").at("reports").size() == 2);
 }
 
+// F-M30: two orders active at once that differ only in ClOrdID -- the same
+// Symbol, Side and quantity -- with timers that overlap and finish in the
+// reverse order, at different prices, and a repeat of the first in between.
+// Each execution lands on its own order; the quantities, AvgPx and ExecIDs
+// stay apart.
+TEST_CASE("scenario: two identical orders under different ClOrdIDs stay isolated", "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "concurrent-isolation",
+    "orders": [
+      { "id": "slow", "steps": [ { "ack": {} },
+                                 { "trade": { "qty": "30", "px": "10.00" }, "after_ms": 200 },
+                                 { "trade": { "qty": "rest", "px": "10.20" }, "after_ms": 900 } ] },
+      { "id": "fast", "steps": [ { "ack": {} },
+                                 { "trade": { "qty": "50", "px": "11.00" }, "after_ms": 300 },
+                                 { "trade": { "qty": "rest", "px": "11.50" }, "after_ms": 200 } ] }
+    ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  auto initiator = run.initiator();
+  const auto first = scenario_order("SYN-F30-A", "1", "100");
+  REQUIRE(initiator->send(first));
+  REQUIRE(initiator->send(scenario_order("SYN-F30-B", "1", "100")));
+  REQUIRE(initiator->send(first)); // a repeat of the first, both orders active
+  REQUIRE(initiator->wait_app(6, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  const auto ers = reports(*initiator);
+  REQUIRE(ers.size() == 6);
+  std::vector<std::string> sequence;
+  for (const auto &er : ers) {
+    sequence.push_back(tag(er, 11) + "/" + tag(er, 39));
+  }
+  // B, bound second, finishes first.
+  CHECK(sequence == std::vector<std::string>{"SYN-F30-A/0", "SYN-F30-B/0", "SYN-F30-A/1", "SYN-F30-B/1", "SYN-F30-B/2",
+                                             "SYN-F30-A/2"});
+  std::vector<std::string> exec_ids;
+  std::string order_id_a;
+  std::string order_id_b;
+  for (const auto &er : ers) {
+    exec_ids.push_back(tag(er, 17));
+    CHECK(tag(er, 55) == "SYNX");
+    CHECK(tag(er, 54) == "1");
+    CHECK(tag(er, 38) == "100");
+    auto &order_id = tag(er, 11) == "SYN-F30-A" ? order_id_a : order_id_b;
+    if (order_id.empty()) {
+      order_id = tag(er, 37);
+    }
+    CHECK(tag(er, 37) == order_id); // every report of an order carries its own OrderID
+  }
+  CHECK(order_id_a != order_id_b);
+  std::ranges::sort(exec_ids);
+  CHECK(std::ranges::adjacent_find(exec_ids) == exec_ids.end());
+  // The executions, each on its own order.
+  CHECK(tag(ers[2], 32) == "30");
+  CHECK(tag(ers[2], 31) == "10.00");
+  CHECK(tag(ers[2], 151) == "70");
+  CHECK(tag(ers[3], 32) == "50");
+  CHECK(tag(ers[3], 31) == "11.00");
+  CHECK(tag(ers[3], 14) == "50");
+  CHECK(tag(ers[4], 6) == "11.250000");
+  CHECK(tag(ers[5], 14) == "100");
+  CHECK(tag(ers[5], 6) == "10.140000");
+
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  REQUIRE(summary.at("bindings").size() == 2);
+  CHECK(summary.at("bindings")[0].at("script") == "slow");
+  CHECK(summary.at("bindings")[0].at("cl_ord_id") == "SYN-F30-A");
+  CHECK(summary.at("bindings")[1].at("script") == "fast");
+  CHECK(summary.at("bindings")[1].at("cl_ord_id") == "SYN-F30-B");
+  CHECK(input_count(summary, "conformant") == 3); // A, B, and the repeat of A
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &a = state_order(state, "SYN-F30-A");
+  const auto &b = state_order(state, "SYN-F30-B");
+  CHECK(a.at("order_id") == order_id_a);
+  CHECK(b.at("order_id") == order_id_b);
+  CHECK(a.at("avg_px") == "10.140000");
+  CHECK(b.at("avg_px") == "11.250000");
+  CHECK(a.at("executed_notional") == 101'400);
+  CHECK(b.at("executed_notional") == 112'500);
+  CHECK(a.at("trades").size() == 2);
+  CHECK(b.at("trades").size() == 2);
+}
+
 // SC-1 before binding: the same order again is a repeated delivery and is
 // ignored; a different order under that ClOrdID is refused with
 // OrdRejReason 6 and does not take the free script, which the next order
@@ -631,14 +727,17 @@ TEST_CASE("scenario: hold leaves the order working, expire ends the rest", "[ser
   CHECK(state_order(state, "SYN-F8-E").at("cum_qty") == 20);
 }
 
-// The connection drops while a step waits: the run ends with ERROR, the
-// waiting step is not reached, and broker_state.json is still written.
+// F-M31: the connection drops after a partial, while the last step waits.
+// Every artifact tells the same story, and the run can be followed from the
+// artifacts alone: what was bound, what was executed and reported, what was
+// never reached, and why the run ended.
 TEST_CASE("scenario: a disconnect during a delay interrupts the script", "[serve][scenario][m1.1][stage_f]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
     "schema": "faulthex.scenario/1",
     "name": "disconnect-in-delay",
     "orders": [ { "id": "o1",
-                  "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 3000 } ] } ],
+                  "steps": [ { "ack": {} }, { "trade": { "qty": "40", "px": "10.00" }, "after_ms": 100 },
+                             { "trade": { "qty": "rest", "px": "10.00" }, "after_ms": 3000 } ] } ],
     "end": { "after_last_step_ms": 200 }
   })"});
   RawInitiator raw(run.port());
@@ -646,21 +745,159 @@ TEST_CASE("scenario: a disconnect during a delay interrupts the script", "[serve
   (void)raw.read_messages(1);
   FIX::Message a = scenario_order("SYN-F9-1", "1", "100");
   raw.send(a, "D");
-  (void)raw.read_messages(2);
+  (void)raw.read_messages(3); // Logon, New, the partial
   raw.drop();
+  const auto &outcome = run.finish();
+
+  // Verdict and termination.
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "error");
+  CHECK(summary.at("termination").at("reason") == "connection_lost");
+  CHECK(summary.at("termination").at("session_ended_by") == "connection_lost");
+  const auto *all = find_check(outcome, "scenario.all_scripts_completed");
+  REQUIRE(all != nullptr);
+  CHECK_FALSE(all->satisfied);
+
+  // Input and binding.
+  CHECK(input_count(summary, "conformant") == 1);
+  REQUIRE(summary.at("bindings").size() == 1);
+  const auto &binding = summary.at("bindings")[0];
+  CHECK(binding.at("script") == "o1");
+  CHECK(binding.at("cl_ord_id") == "SYN-F9-1");
+
+  // The scenario and its steps.
+  CHECK(summary.at("scenario").at("outcome") == "not_completed");
+  CHECK(summary.at("scenario").at("scripts_completed") == 0);
+  const auto &o1 = script(summary, "o1");
+  CHECK(o1.at("state") == "interrupted");
+  CHECK(o1.at("detail").get<std::string>().find("connection_lost") != std::string::npos);
+  CHECK(o1.at("bound_event_id") == binding.at("event_id"));
+  const auto &steps = o1.at("steps");
+  REQUIRE(steps.size() == 3);
+  CHECK(steps[0].at("state") == "executed");
+  CHECK(steps[1].at("state") == "executed");
+  CHECK(steps[2].at("state") == "not_reached");
+  CHECK_FALSE(steps[2].contains("stages"));
+
+  // The broker's book agrees with what was reported, and no more.
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state_order(state, "SYN-F9-1");
+  CHECK(order.at("cum_qty") == 40);
+  CHECK(order.at("leaves_qty") == 60);
+  CHECK(order.at("status") == "PartiallyFilled");
+  CHECK(order.at("bound_event_id") == binding.at("event_id"));
+  REQUIRE(order.at("reports").size() == 2);
+  REQUIRE(order.at("trades").size() == 1);
+  CHECK(order.at("trades")[0].at("exec_id") == steps[1].at("exec_id"));
+  CHECK(order.at("trades")[0].at("event_id") == steps[1].at("event_id"));
+  for (const auto &report : order.at("reports")) {
+    CHECK(report.at("hand_off") == "handed_to_session");
+  }
+
+  // The journal: each cited event exists with the type the summary implies,
+  // and the session's end comes before the run's.
+  const auto events = read_events(run.out() / "events.jsonl");
+  const auto type_of = [&](const json &id) {
+    for (const auto &event : events) {
+      if (event.at("event_id") == id) {
+        return event.at("type").get<std::string>();
+      }
+    }
+    return std::string{"<missing>"};
+  };
+  CHECK(type_of(binding.at("event_id")) == "order_bound");
+  CHECK(type_of(steps[0].at("event_id")) == "report_sent");
+  CHECK(type_of(steps[1].at("event_id")) == "report_sent");
+  // F-M29: the same stages in summary.json, broker_state.json and the journal.
+  for (std::size_t k = 0; k < 2; ++k) {
+    CHECK(order.at("reports")[k].at("stages") == steps[k].at("stages"));
+    for (const auto &event : events) {
+      if (event.at("event_id") == steps[k].at("event_id")) {
+        CHECK(event.at("context").at("stages") == steps[k].at("stages"));
+      }
+    }
+  }
+  bool closed = false;
+  for (const auto &event : events) {
+    if (event.at("type") == "session_closed") {
+      closed = true;
+      CHECK(event.at("context").at("session_ended_by") == "connection_lost");
+    }
+  }
+  CHECK(closed);
+  CHECK(events.back().at("type") == "serve_complete");
+}
+
+// F-M29, negative outcome: the run is held right after binding, the
+// connection is dropped, and the acknowledgement falls due only once the
+// session is certainly over. The step reaches neither the ledger nor the
+// engine, and the three artifacts say so with the same stages.
+TEST_CASE("scenario: a step due after the session ended is not executed, and every artifact says so",
+          "[serve][scenario][m1.1][stage_f]") {
+  ServeRun run(Timeouts{}, std::nullopt, "Order bound to script 'o1'", {}, std::string{R"({
+    "schema": "faulthex.scenario/1",
+    "name": "step-after-session",
+    "orders": [ { "id": "o1", "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "10.00" } } ] } ],
+    "end": { "after_last_step_ms": 200 }
+  })"});
+  {
+    RawInitiator raw(run.port());
+    raw.logon();
+    (void)raw.read_messages(1);
+    FIX::Message a = scenario_order("SYN-F29-1", "1", "100");
+    raw.send(a, "D");
+    REQUIRE(run.wait_printed("Order bound to script 'o1'"));
+    raw.drop();
+  }
+  // Barrier on the broker's answer, as in P11-B02: a stale Logon is refused
+  // with a Logout only once the dropped session is over.
+  bool refused_stale_logon = false;
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!refused_stale_logon && std::chrono::steady_clock::now() < deadline) {
+    RawInitiator again(run.port());
+    again.logon();
+    refused_stale_logon = again.read_messages(1).find("\x01" "35=5\x01") != std::string::npos;
+  }
+  REQUIRE(refused_stale_logon);
+  run.release();
   const auto &outcome = run.finish();
 
   CHECK(outcome.simulator == Status::error);
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("scenario").at("outcome") == "not_completed");
-  CHECK(script(summary, "o1").at("state") == "interrupted");
-  const auto &steps = script(summary, "o1").at("steps");
+  const auto &o1 = script(summary, "o1");
+  CHECK(o1.at("state") == "interrupted");
+  const auto &steps = o1.at("steps");
   REQUIRE(steps.size() == 2);
-  CHECK(steps[0].at("state") == "executed");
+  CHECK(steps[0].at("state") == "failed");
+  CHECK(steps[0].at("exec_id").is_null());
+  CHECK(steps[0].at("hand_off") == "not_attempted");
+  const auto &stages = steps[0].at("stages");
+  CHECK(stages.at("business_transition") == "not_attempted");
+  CHECK(stages.at("report_constructed") == false);
+  CHECK(stages.at("pre_send").is_null());
+  CHECK(stages.at("submission") == "not_attempted");
+  CHECK(stages.at("delivery") == "not_observed");
   CHECK(steps[1].at("state") == "not_reached");
+
+  bool journaled = false;
+  for (const auto &event : read_events(run.out() / "events.jsonl")) {
+    if (event.at("event_id") == steps[0].at("event_id")) {
+      journaled = true;
+      CHECK(event.at("type") == "step_not_executed");
+      CHECK(event.at("context").at("stages") == stages);
+    }
+  }
+  CHECK(journaled);
+  // No report exists, so broker_state.json lists none; the order stays as
+  // the ledger opened it.
   const auto state = read_json(run.out() / "broker_state.json");
-  CHECK(state_order(state, "SYN-F9-1").at("cum_qty") == 0);
-  CHECK(state_order(state, "SYN-F9-1").at("leaves_qty") == 100);
+  const auto &order = state_order(state, "SYN-F29-1");
+  CHECK(order.at("reports").empty());
+  CHECK(order.at("cum_qty") == 0);
+  CHECK(order.at("status") == "PendingNew");
 }
 
 // The initiator logs out during a hold: the hold is not observed to its end.
