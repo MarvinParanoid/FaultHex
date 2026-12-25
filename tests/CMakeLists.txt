@@ -243,6 +243,13 @@ set_tests_properties(cli.version_reports_version PROPERTIES
   TIMEOUT 30
 )
 
+add_test(NAME docs.version_consistent COMMAND ${CMAKE_COMMAND}
+  -DVERSION=${FAULTHEX_VERSION}
+  -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexVersionConsistency.cmake"
+)
+set_tests_properties(docs.version_consistent PROPERTIES TIMEOUT 30)
+
 add_test(NAME cli.version_reports_pins COMMAND faulthex --version)
 set_tests_properties(cli.version_reports_pins PROPERTIES
   PASS_REGULAR_EXPRESSION "quickfix       2ce8a60667d95a55cdc57a210f165e19cb757126"

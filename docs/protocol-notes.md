@@ -1,8 +1,8 @@
 # Observed FIX 4.4 exchange
 
-The actual message sequence of the M0 experiments, captured from the QuickFIX
-message logs of a real run. Synthetic data throughout: one order, one symbol,
-one counterparty, all on loopback.
+The actual message sequence of the built-in experiments (`faulthex demo`),
+captured from the QuickFIX message logs of a real run. Synthetic data
+throughout: one order, one symbol, one counterparty, all on loopback.
 
 SOH is rendered as `|`. The bytes themselves are never altered; this is a
 view, not a transformation. Timestamps are from one run and will differ.

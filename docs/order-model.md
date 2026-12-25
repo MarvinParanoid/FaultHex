@@ -97,5 +97,5 @@ AvgPx         = executed_cost / executed_qty, rounded half-up to 0.01
 With a single execution, as in `serve`'s `new-then-fill`, `AvgPx` equals
 `LastPx` exactly.
 
-The history of this model, and why `Filled` arrived only in P1.1, is deviation
-C26 in `docs/M0-deviations.md`.
+The history of this model, and why `Filled` arrived only in 0.2.0-alpha.1,
+is deviation C26 in `docs/M0-deviations.md`.

@@ -802,7 +802,11 @@ The checks:
 A failed invariant is a FAIL; missing evidence is an ERROR. Checks for steps
 the run never reached are left out rather than reported either way.
 
-## Changes from the previous version
+## Changes during development
+
+`serve` is new in 0.2.0-alpha.1. This section is for readers of development
+builds of this branch before the release; it lists the behaviours that changed
+on the way.
 
 The configuration format, the exit codes, the `new-then-fill` profile and
 every existing `summary.json` key keep their meaning. New keys are additive.

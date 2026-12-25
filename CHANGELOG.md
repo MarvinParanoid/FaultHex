@@ -1,0 +1,115 @@
+# Changelog
+
+All notable changes to FaultHex. Versions follow `MAJOR.MINOR.PATCH` with an
+optional prerelease suffix; while the major version is 0, any release may
+change interfaces.
+
+## [0.2.0-alpha.1] - Unreleased
+
+Prerelease. Not yet published; the date is set when it is.
+
+### Added
+
+- **`faulthex serve`: a simulated broker for your own FIX 4.4 initiator.** A
+  QuickFIX acceptor on `127.0.0.1`, configured by a strict JSON file
+  (CompIDs, port, accepted sides and order types, maximum quantity, fill price,
+  timeouts). It judges the simulated broker with the same PASS / FAIL / ERROR
+  and exit codes as `demo`, and reports the external application's business
+  outcome as `not_evaluated`. Reference: `docs/serve.md`.
+- **`new-then-fill` profile:** one NewOrderSingle (Buy, Market or Limit, whole
+  quantity up to `max_qty`) answered with an ExecutionReport *New* and an
+  ExecutionReport *Filled* at the configured price.
+- **`session-only` profile:** establishes the session, holds it for a planned
+  period and closes it, without any order.
+- **Refused orders are answered:** an order outside the profile receives an
+  ExecutionReport *Rejected* (or a BusinessMessageReject when it cannot be
+  correlated) under one documented refusal code, before the broker logs out.
+- **Order identity by content:** a later order is a repeat of the first only
+  when its content agrees, not merely its `ClOrdID`; a repeat never causes a
+  second execution.
+- **FIX session sequence policy:** every `serve` run starts a fresh FIX
+  session with sequence numbers at 1. A Logon that does not agree is refused
+  with a Logout giving the reason, before any resend could be requested. An
+  agreed reset (`ResetSeqNumFlag=Y` with MsgSeqNum 1) is accepted.
+- **Order origin:** only the run's own first order can be executed; a first
+  order flagged `PossDupFlag` or `PossResend`, or one from a later session, is
+  never executed.
+- **Structured evidence for `serve`:** an explicit lifecycle of state
+  transitions, sequence decisions with the numbers behind them, the order as
+  received, every report issued, and `evidence.completeness` in
+  `summary.json`.
+- **Stronger `demo` verdicts:** quantity invariants, order identity and status
+  agreement between ledgers, recovery proven as an ordered chain of events,
+  and a check that the injected fault was the only disruption.
+- **`faulthex --version`** reports the QuickFIX patch stack identity next to
+  every dependency pin.
+- **Distribution kits** for Linux x86_64 (`.tar.gz`) and Windows x64 (`.zip`),
+  built by `cmake/FaultHexPackage.cmake` from a Release build, with
+  `BUILD-INFO.txt`, `SHA256SUMS` and the licence texts of every component in
+  the binary (`THIRD_PARTY_NOTICES.md`).
+- `docs/quickstart.md`, `docs/architecture.md`, `docs/building.md`,
+  `docs/order-model.md`.
+
+### Changed
+
+- **The binary reports its real version.** v0.1.0-alpha.1 printed `0.0.1`;
+  the version is now defined once in the build and checked by tests.
+- **The FIX 4.4 dictionary is found only beside the executable**, at
+  `share/faulthex/FIX44.xml` under the directory above `bin/`. The binary no
+  longer carries, or falls back to, a path of the machine that built it, and
+  never reads a `FIX44.xml` from the working directory. A kit can be moved as
+  a whole; without its dictionary, `demo` and `serve` stop with exit code 2
+  and name the missing file.
+- **QuickFIX is built with a patch stack** of six patches on v1.16.0,
+  verified by SHA-256 and shipped in the kit: listeners bind `127.0.0.1` only,
+  acceptor shutdown no longer races its own thread, and failed starts release
+  their sockets.
+- README rewritten for first-time users.
+
+### Fixed
+
+- The demo client's ledger no longer acts on a report it has not accepted,
+  refuses a fill it has no order status for, and applies one report per
+  `ExecID`.
+- Demo transport checks count a frame written after the scenario ended,
+  attribute an ending only to a frame whose identity is unique, and account
+  for a replay that completes late.
+
+### Platform support
+
+- **Windows x64**, built with MSVC (Visual Studio 2022 17.14+), with the C
+  runtime linked statically. Ctrl+C, Ctrl+Break and closing the console end a
+  `serve` run in order. CI builds and tests Windows natively, including an
+  AddressSanitizer build.
+- Linux x86_64 with GCC ≥ 14 or Clang ≥ 19, as before.
+
+### Compatibility
+
+- `demo` commands, scenarios, verdicts and exit codes are unchanged.
+- Dependency pins are unchanged: QuickFIX/C++ v1.16.0 (now patched), Asio
+  1.39.0, nlohmann/json 3.12.0, Catch2 v3.16.1 (tests only).
+- An installed tree must keep `share/faulthex/FIX44.xml` next to `bin/`; the
+  build-tree fallback is gone.
+
+### Known limitations
+
+- Alpha: interfaces, configuration and artifact formats may change.
+- FIX 4.4 only. `serve`: one order per run, Buy only, Market and Limit, one
+  complete fill at a fixed price, no cancel or replace.
+- `serve` does not evaluate the external application's business state, and
+  nothing is remembered between runs.
+- Loopback only, no TLS, no authentication, no security review.
+- Data races inside QuickFIX reported by ThreadSanitizer remain.
+- The Linux kit is built on one distribution and needs a glibc and libstdc++
+  at least as new as that build machine's.
+
+## [0.1.0-alpha.1] - 2026-12-21
+
+First tagged prerelease (tag only, no GitHub Release): a loopback TCP relay between two QuickFIX engines,
+a one-shot fault, independent broker and client ledgers, three experiments
+(`baseline`, `recovery`, `duplicate`, with a `buggy` client as negative
+control), and PASS / FAIL / ERROR verdicts backed by a journal. Linux x86_64
+only. See `docs/release-notes-v0.1.0-alpha.1.md`.
+
+[0.2.0-alpha.1]: https://github.com/MarvinParanoid/FaultHex/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/MarvinParanoid/FaultHex/tree/v0.1.0-alpha.1
