@@ -227,9 +227,11 @@ presets, the test gates and how to build a distribution kit are in
 
 - **Alpha.** Interfaces, configuration and artifact formats may change.
 - **FIX 4.4 only.** No other FIX version, no FIXT/FIX 5.0.
-- **`serve`:** one session, one order per run; Buy only; Market and Limit;
-  whole quantities; one complete fill at a fixed price; no cancel or replace.
-  A `session-only` profile without orders.
+- **`serve`:** one session per run. The `new-then-fill` profile takes one
+  order (Buy, Market or Limit) and fills it completely at a fixed price; the
+  `session-only` profile takes none. The `scenario` profile follows a script
+  (many orders, Buy and Sell, partial fills, rejects, venue cancels, delays)
+  but never cancels or replaces on request.
 - **`serve` does not evaluate your application's business state.** Its
   verdict covers the simulated broker only.
 - **No idempotency across runs.** Each run starts a fresh FIX session and
@@ -255,6 +257,8 @@ presets, the test gates and how to build a distribution kit are in
 - [docs/quickstart.md](docs/quickstart.md): first runs from a kit, Linux and
   Windows
 - [docs/serve.md](docs/serve.md): `faulthex serve` reference
+- [docs/scenarios.md](docs/scenarios.md): the `scenario` profile: scripted
+  broker behaviour
 - [docs/architecture.md](docs/architecture.md): how the experiments work, and
   the evidence model
 - [docs/order-model.md](docs/order-model.md): order states, quantity

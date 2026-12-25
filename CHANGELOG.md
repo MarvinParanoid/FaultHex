@@ -4,6 +4,40 @@ All notable changes to FaultHex. Versions follow `MAJOR.MINOR.PATCH` with an
 optional prerelease suffix; while the major version is 0, any release may
 change interfaces.
 
+## [Unreleased]
+
+Not part of 0.2.0-alpha.1.
+
+### Added
+
+- **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
+  JSON file (`faulthex.scenario/1`) describes, per expected order, what the
+  broker does: acknowledge, execute in parts at given prices, reject, hold,
+  cancel the rest, expire, with delays. Buy and Sell, Market and Limit, many
+  orders in one session. The broker computes CumQty, LeavesQty and AvgPx (six
+  decimals, half up, from the exact notional) and checks every report before
+  sending it. `faulthex serve --config FILE --scenario FILE --out DIR`.
+  Reference: `docs/scenarios.md`; examples in `examples/scenarios/`.
+- **`faulthex scenario validate FILE [--config FILE]`** checks a scenario
+  without running it; every problem is reported with its JSON path.
+- **`broker_state.json`**: the simulated broker's book at the end of a
+  scenario run.
+- **Session Rejects are reported** in every serve run: `summary.json`
+  `session.session_rejects` lists each session-level Reject the broker's FIX
+  engine sent or received, with its reason, tag and message, and an order
+  the engine refused is named as such instead of looking like an order that
+  never came. Additive; exit codes are unchanged.
+
+### Changed
+
+- **FIX 4.4 conformance of refusals:** an ExecutionReport *Rejected* carries
+  OrderQty (38) as the order gave it (or omits it for an order sized by
+  CashOrderQty); an order with neither is answered with a
+  BusinessMessageReject (380=5). A BusinessMessageReject about an order
+  carries BusinessRejectRefID (379) = its ClOrdID.
+- Reports carry the order's own Side. The `new-then-fill` profile still
+  accepts Buy only and refuses a Sell as before (`unsupported_side`).
+
 ## [0.2.0-alpha.1] - Unreleased
 
 Prerelease. Not yet published; the date is set when it is.

@@ -6,10 +6,12 @@ order, answers it with an `ExecutionReport` *New* and an `ExecutionReport`
 *Filled*, and waits for your Logout. It writes what it did, with evidence, to
 a run directory.
 
-Two profiles are available. `new-then-fill`, described first, takes one
+Two profiles are described here. `new-then-fill`, described first, takes one
 order and fills it. `session-only` executes nothing: it establishes the
 session, holds it for a planned period and closes it; see
-[The session-only profile](#the-session-only-profile).
+[The session-only profile](#the-session-only-profile). A third, `scenario`,
+follows a script you write (many orders, partial fills, rejects, cancels,
+delays); it has its own reference, [scenarios.md](scenarios.md).
 
 It is the counterpart of `faulthex demo`. A demo runs both sides itself — the
 client engine, the relay with its fault, the broker — and can therefore judge
@@ -249,18 +251,22 @@ A refused order is answered, then the session is ended. The broker sends one
 terminal answer and only then its Logout:
 
 - an `ExecutionReport` *Rejected* (`150=8`, `39=8`, `OrderID NONE`, `LeavesQty`,
-  `CumQty` and `AvgPx` zero) carrying your `ClOrdID`, `Symbol` and `Side`,
-  `OrdRejReason` (`103`) and the code as `Text` (`58`), when the order has a
-  `ClOrdID`, a `Symbol` and a valid `Side`. `OrdRejReason` is `11`
+  `CumQty` and `AvgPx` zero) carrying your `ClOrdID`, `Symbol`, `Side` and
+  `OrderQty` (`38`, as you sent it), `OrdRejReason` (`103`) and the code as
+  `Text` (`58`), when the order has a `ClOrdID`, a `Symbol`, a valid `Side`
+  and a valid `OrderQty`, or a `CashOrderQty` (`152`) instead, in which case
+  the report has no `38`. `OrdRejReason` is `11`
   (unsupported order characteristic) for `unsupported_*`, `3` (exceeds limit)
   for `quantity_above_max`, `13` (incorrect quantity) for
   `quantity_not_positive` and `unsupported_quantity`, and `99` (other)
   otherwise;
 - otherwise a `BusinessMessageReject` (`372=D`, `45` the order's MsgSeqNum,
-  `380=5` for `missing_required_field`, `0` otherwise, and the code as `58`),
-  since an `ExecutionReport` cannot be correlated without those fields.
+  `380=5` for `missing_required_field` or a missing or invalid `OrderQty`,
+  `0` otherwise, `379` your `ClOrdID` if the order had one, and the code as
+  `58`), since a valid `ExecutionReport` cannot be built without those
+  fields.
 
-Nothing is executed and nothing is echoed beyond the identifying fields. The
+Nothing is executed and nothing is echoed beyond the fields named above. The
 answer is recorded as `refusal_sent` (or `refusal_not_sent` when the session
 was not logged on throughout the hand-off) and in `summary.json` → `refusal`.
 The evidence check `serve.refusal_sent` requires it to have been handed to a
@@ -316,6 +322,19 @@ not the run's (see
 | NewOrderSingle (`D`) | as above |
 | BusinessMessageReject (`j`) | counted; the run is a FAIL |
 | any other application message (cancel, replace, …) | answered with BusinessMessageReject `380=3` (unsupported message type) and counted; the run is a FAIL |
+
+Some messages never reach the broker: QuickFIX checks every incoming message
+against the FIX 4.4 dictionary first, and answers one it refuses with a
+session-level Reject (`35=3`) of its own, for example an `AcctIDSource`
+(`660`) outside its enumeration (`373=5`). Every Reject the broker's engine
+sends or receives is listed in `summary.json` → `session.session_rejects`
+(and as a `session_message` event): its `RefSeqNum`, `RefMsgType`,
+`RefTagID` and `SessionRejectReason`, with the reason's FIX name. `Text`
+(`58`) is never copied. When the refused message was your order, the run's
+warnings and the `serve.order_received` check say so, rather than leaving a
+missing order unexplained. A Reject is evidence that QuickFIX handed it to
+the session, not that it was delivered. A message refused before Logon, or
+one that cannot be parsed at all, leaves no such record.
 
 Cancel, replace, partial fills and multi-order workflows are not part of
 `new-then-fill`.
