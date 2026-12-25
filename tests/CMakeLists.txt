@@ -226,6 +226,21 @@ add_test(NAME cli.serve.kit.relocated COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(cli.serve.kit.relocated PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE FIXTURES_REQUIRED faulthex_kit)
 
+# The distribution kit, made as a user makes it (docs/building.md), from a
+# Release build only: install, content and path checks, archive, checksums,
+# then the extracted kit's --version and baseline demo. Revision and time
+# are fixed here so that the test needs no git checkout.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  add_test(NAME kit.package COMMAND ${CMAKE_COMMAND}
+    -DBUILD_DIR=${PROJECT_BINARY_DIR}
+    "-DOUTPUT_DIR=${FAULTHEX_CLI_RUNS}/kit package"
+    -DSOURCE_REVISION=ctest
+    -DSOURCE_DATE_EPOCH=0
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexPackage.cmake"
+  )
+  set_tests_properties(kit.package PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+endif()
+
 # No build-tree or source-tree path to the dictionary inside the binary.
 add_test(NAME cli.binary_has_no_build_tree_dictionary COMMAND ${CMAKE_COMMAND}
   -DBINARY=$<TARGET_FILE:faulthex>

@@ -32,6 +32,11 @@ set(FAULTHEX_ASIO_SHA256     "4360b3334e8aace1f07b0bec09704ccd44f854a09caaebcadc
 set(FAULTHEX_CATCH2_SHA256   "c66daf9f31712f673ebdffb074c90b5d7e61ea50adc6a1d2db95e798af027940")
 set(FAULTHEX_JSON_SHA256     "67f4cdd9ca930c9c1e130af4a437c7fc98fab77a2846fc2d2a14b4943831f8ef")
 
+# The upstream release each pin is, for BUILD-INFO.txt of a distribution kit.
+set(FAULTHEX_QUICKFIX_VERSION "1.16.0")
+set(FAULTHEX_ASIO_VERSION     "1.39.0")
+set(FAULTHEX_JSON_VERSION     "3.12.0")
+
 mark_as_advanced(FAULTHEX_QUICKFIX_COMMIT FAULTHEX_ASIO_COMMIT FAULTHEX_CATCH2_COMMIT FAULTHEX_JSON_COMMIT)
 
 # ---------------------------------------------------------------------------

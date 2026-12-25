@@ -30,6 +30,12 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
+      "name": "gcc-release",
+      "inherits": "gcc",
+      "displayName": "GCC / Release (distribution kit)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
       "name": "clang",
       "inherits": "base",
       "displayName": "Clang / RelWithDebInfo",
@@ -72,6 +78,12 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
+      "name": "msvc-release",
+      "inherits": "msvc",
+      "displayName": "MSVC / Release (distribution kit)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
       "name": "msvc-asan",
       "inherits": "msvc",
       "displayName": "MSVC / AddressSanitizer",
@@ -87,10 +99,12 @@
   "buildPresets": [
     { "name": "gcc", "configurePreset": "gcc" },
     { "name": "gcc-debug", "configurePreset": "gcc-debug" },
+    { "name": "gcc-release", "configurePreset": "gcc-release" },
     { "name": "clang", "configurePreset": "clang" },
     { "name": "clang-asan-ubsan", "configurePreset": "clang-asan-ubsan" },
     { "name": "msvc", "configurePreset": "msvc" },
     { "name": "msvc-debug", "configurePreset": "msvc-debug" },
+    { "name": "msvc-release", "configurePreset": "msvc-release" },
     { "name": "msvc-asan", "configurePreset": "msvc-asan" }
   ],
   "testPresets": [
@@ -102,6 +116,7 @@
     },
     { "name": "gcc", "inherits": "test-base", "configurePreset": "gcc" },
     { "name": "gcc-debug", "inherits": "test-base", "configurePreset": "gcc-debug" },
+    { "name": "gcc-release", "inherits": "test-base", "configurePreset": "gcc-release" },
     { "name": "clang", "inherits": "test-base", "configurePreset": "clang" },
     {
       "name": "clang-asan-ubsan",
@@ -115,6 +130,7 @@
     },
     { "name": "msvc", "inherits": "test-base", "configurePreset": "msvc" },
     { "name": "msvc-debug", "inherits": "test-base", "configurePreset": "msvc-debug" },
+    { "name": "msvc-release", "inherits": "test-base", "configurePreset": "msvc-release" },
     {
       "name": "msvc-asan",
       "inherits": "test-base",

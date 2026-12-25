@@ -152,6 +152,19 @@ install(FILES docs/quickstart.md docs/serve.md docs/order-model.md DESTINATION "
 install(FILES examples/serve/new-then-fill.json examples/serve/session-only.json
   DESTINATION "${CMAKE_INSTALL_DOCDIR}/examples/serve" COMPONENT faulthex)
 
+# BUILD-INFO.txt of a distribution kit (cmake/FaultHexPackage.cmake): what
+# this configuration knows. The packaging step fills in the source revision
+# and the archive timestamp. No path, host or user name goes into it.
+string(TOLOWER "${CMAKE_SYSTEM_NAME}" FAULTHEX_TARGET_OS)
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" FAULTHEX_TARGET_ARCH)
+if(FAULTHEX_TARGET_ARCH MATCHES "^(x86_64|amd64|x64)$")
+  set(FAULTHEX_TARGET_ARCH x86_64)
+endif()
+file(SHA256 "${FAULTHEX_FIX44_XML}" FAULTHEX_FIX44_SHA256)
+set(FAULTHEX_PACKAGE_SOURCE_REVISION "@FAULTHEX_PACKAGE_SOURCE_REVISION@")
+set(FAULTHEX_PACKAGE_SOURCE_DATE_EPOCH "@FAULTHEX_PACKAGE_SOURCE_DATE_EPOCH@")
+configure_file(cmake/BUILD-INFO.txt.in "${PROJECT_BINARY_DIR}/BUILD-INFO.txt.in" @ONLY NEWLINE_STYLE LF)
+
 if(FAULTHEX_BUILD_TESTING)
   enable_testing()
   add_subdirectory(tests)
