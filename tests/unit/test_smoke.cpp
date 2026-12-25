@@ -90,6 +90,9 @@ TEST_CASE("the dictionary is found beside the running executable", "[smoke][buil
   CHECK(path.filename() == "FIX44.xml");
   CHECK(path.parent_path().filename() == "faulthex");
   CHECK(path.parent_path().parent_path().filename() == "share");
+  auto preferred = path;
+  preferred.make_preferred();
+  CHECK(path.native() == preferred.native()); // one kind of separator, the platform's
   CHECK(faulthex::fix44_dictionary_available());
   CHECK(faulthex::build_info_text().find(path.string()) != std::string::npos);
   CHECK(faulthex::build_info_text().find("(missing)") == std::string::npos);

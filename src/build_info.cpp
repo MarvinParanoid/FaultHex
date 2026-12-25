@@ -93,7 +93,10 @@ std::filesystem::path fix44_dictionary_path() {
   if (executable.empty()) {
     return {};
   }
-  return executable.parent_path().parent_path() / std::filesystem::path{kBuildInfo.fix44_dictionary};
+  // make_preferred: on Windows the relative part is written with '/', and the
+  // path the user sees should have one kind of separator.
+  auto path = executable.parent_path().parent_path() / std::filesystem::path{kBuildInfo.fix44_dictionary};
+  return path.make_preferred();
 }
 
 bool fix44_dictionary_available() {
