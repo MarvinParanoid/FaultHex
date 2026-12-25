@@ -46,7 +46,7 @@ std::vector<FIX::Message> reports(const SyntheticInitiator &initiator) {
 
 const json &script(const json &summary, std::string_view id) {
   for (const auto &s : summary.at("scripts")) {
-    if (s.at("id") == id) {
+    if (s.at("id").get<std::string>() == id) {
       return s;
     }
   }
