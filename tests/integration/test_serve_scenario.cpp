@@ -354,7 +354,7 @@ TEST_CASE("scenario: two orders with interleaved timers keep independent states"
     "orders": [
       { "id": "buy", "match": { "side": "buy", "symbol": "SYNX" },
         "steps": [ { "ack": {} },
-                   { "trade": { "qty": "50", "px": "10.00" }, "after_ms": 700 },
+                   { "trade": { "qty": "50", "px": "10.00" }, "after_ms": 1000 },
                    { "trade": { "qty": "rest", "px": "10.10" }, "after_ms": 700 } ] },
       { "id": "sell", "match": { "side": "sell", "symbol": "SYNY" },
         "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "20.00" }, "after_ms": 300 } ] }
@@ -372,7 +372,7 @@ TEST_CASE("scenario: two orders with interleaved timers keep independent states"
 
   const auto ers = reports(*initiator);
   REQUIRE(ers.size() == 5);
-  // The sell's fill (300 ms) comes before the buy's first trade (700 ms).
+  // The sell's fill (300 ms) comes before the buy's first trade (1000 ms).
   std::vector<std::string> sequence;
   for (const auto &er : ers) {
     sequence.push_back(tag(er, 11) + "/" + tag(er, 150));
@@ -405,18 +405,19 @@ TEST_CASE("scenario: two orders with interleaved timers keep independent states"
 // Symbol, Side and quantity -- with timers that overlap and finish in the
 // reverse order, at different prices, and a repeat of the first in between.
 // Each execution lands on its own order; the quantities, AvgPx and ExecIDs
-// stay apart.
+// stay apart. The delays leave at least 300 ms between any two reports whose
+// order is asserted, however late the second order arrives within that.
 TEST_CASE("scenario: two identical orders under different ClOrdIDs stay isolated", "[serve][scenario][m1.1][stage_f]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{R"({
     "schema": "faulthex.scenario/1",
     "name": "concurrent-isolation",
     "orders": [
       { "id": "slow", "steps": [ { "ack": {} },
-                                 { "trade": { "qty": "30", "px": "10.00" }, "after_ms": 200 },
-                                 { "trade": { "qty": "rest", "px": "10.20" }, "after_ms": 900 } ] },
+                                 { "trade": { "qty": "30", "px": "10.00" }, "after_ms": 600 },
+                                 { "trade": { "qty": "rest", "px": "10.20" }, "after_ms": 1400 } ] },
       { "id": "fast", "steps": [ { "ack": {} },
-                                 { "trade": { "qty": "50", "px": "11.00" }, "after_ms": 300 },
-                                 { "trade": { "qty": "rest", "px": "11.50" }, "after_ms": 200 } ] }
+                                 { "trade": { "qty": "50", "px": "11.00" }, "after_ms": 900 },
+                                 { "trade": { "qty": "rest", "px": "11.50" }, "after_ms": 300 } ] }
     ],
     "end": { "after_last_step_ms": 200 }
   })"});
