@@ -64,7 +64,13 @@ Prerelease. Not yet published; the date is set when it is.
   verified by SHA-256 and shipped in the kit: listeners bind `127.0.0.1` only,
   acceptor shutdown no longer races its own thread, and failed starts release
   their sockets.
+  The acceptor shutdown change is QuickFIX pull request #740 by Nikolay
+  Bolgurtsev (credited in `THIRD_PARTY_NOTICES.md`).
 - README rewritten for first-time users.
+- `NOTICE` describes where the bundled `FIX44.xml` comes from (QuickFIX,
+  generated from the FIX Repository of FIX Protocol Limited) instead of
+  attributing its terms to QuickFIX's `spec/COPYRIGHT.xml`;
+  `THIRD_PARTY_NOTICES.md` gives the details.
 
 ### Fixed
 

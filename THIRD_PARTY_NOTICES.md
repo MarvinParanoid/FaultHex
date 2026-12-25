@@ -36,7 +36,33 @@ in the FaultHex build, so none of that code is in the executable.
 
 | File | Source | Terms |
 |---|---|---|
-| `share/faulthex/FIX44.xml` | QuickFIX `spec/FIX44.xml` at the pinned commit, unchanged | QuickFIX's `spec/COPYRIGHT.xml` places the specification files under the QuickFIX Software License. The file describes the FIX 4.4 protocol, whose specification is published by FIX Protocol Ltd. |
+| `share/faulthex/FIX44.xml` | QuickFIX `spec/FIX44.xml` at the pinned commit, byte for byte (SHA-256 `a82655b54363aa9c6d1b2f21f294f1198c0d7125d7b44c26d93d3179f3358425`) | Distributed as part of the QuickFIX source tree, whose licence is the QuickFIX Software License (`quickfix-LICENSE`). See below. |
+
+The file has no notice of its own. Its message and field definitions come from
+the FIX Repository of FIX Protocol Limited: QuickFIX generates its dictionaries
+from that machine-readable repository with `spec/generate_spec.rb`, and its
+history records regenerations from the FIX Repository and FIX Orchestra data.
+FIX Protocol Limited publishes the current FIX Repository and Orchestra formats
+under the Apache License, Version 2.0 (the same text as FaultHex's
+[LICENSE](LICENSE)). Which edition and terms QuickFIX's own generation used is
+not recorded in its tree. QuickFIX's `spec/COPYRIGHT.xml` is the header
+template its code generators copy into generated source files; it is not a
+notice for this file. FaultHex does not modify the file.
+
+## QuickFIX patches
+
+FaultHex builds QuickFIX with six patches (`cmake/patches/quickfix`; a kit
+carries them in `share/doc/faulthex/quickfix-patches/`). They are changes to
+QuickFIX source files, applied before QuickFIX is compiled.
+
+Patch 0001 carries a change proposed to QuickFIX by Nikolay Bolgurtsev (GitHub
+`nkbolg`): pull request
+[quickfix/quickfix#740](https://github.com/quickfix/quickfix/pull/740), commit
+`446181e7b3e40af0169a1bb36a33db9866792f13`. Its diff and the file it produces
+are identical to that commit. The `From:` line of the patch file names the
+placeholder identity used to export the stack, not the author. Details are in
+`cmake/patches/quickfix/README.md`. This credit does not imply that the author
+or the QuickFIX project endorses FaultHex.
 
 ## Build and test only
 

@@ -19,8 +19,11 @@ QuickFIX/C++ -- https://github.com/quickfix/quickfix
   Clause 3 requires the acknowledgment reproduced at the top of this file.
   FaultHex builds it with the patches in cmake/patches/quickfix applied;
   binary packages carry them in quickfix-patches/ beside this file.
-  Includes the FIX 4.4 data dictionary (spec/FIX44.xml), distributed under
-  the same license terms (see spec/COPYRIGHT.xml in the upstream tree).
+  Patch 0001 is the change of QuickFIX pull request #740 by Nikolay
+  Bolgurtsev (https://github.com/quickfix/quickfix/pull/740).
+  Binary packages also carry QuickFIX's FIX 4.4 data dictionary
+  (spec/FIX44.xml), unchanged. QuickFIX generates it from the FIX Repository
+  of FIX Protocol Limited; see THIRD_PARTY_NOTICES.md.
   The QuickFIX tree bundles code that is compiled into its library, and so
   into the faulthex executable:
     pugixml 1.14 -- Copyright (c) 2006-2024 Arseny Kapoulkine; MIT License.

@@ -21,7 +21,7 @@ Applied in the order of `series`. The SHA-256 of each one is listed in `SHA256SU
 
 | # | Defect | Change |
 |---|---|---|
-| 0001 | QF-01a, QF-07 | `Acceptor::stop` calls `onStop()` after joining the acceptor thread (upstream PR #740, unmodified) |
+| 0001 | QF-01a, QF-07 | `Acceptor::stop` calls `onStop()` after joining the acceptor thread. The code change of upstream pull request #740 by Nikolay Bolgurtsev; see [Origin of the patches](#origin-of-the-patches) |
 | 0002 | QF-03 | Session setting `SocketAcceptAddress`: the IPv4 literal an acceptor listens on. An invalid, empty or unsupported value, or two values for one port, is a `ConfigError` raised before any socket is created. Without the setting, the acceptor listens on `INADDR_ANY` as before |
 | 0003 | QF-04, QF-06 | `socket_createAcceptor` closes its socket when `bind` or `listen` fails and keeps the error code. On Windows, `SocketReuseAddress=N` sets `SO_EXCLUSIVEADDRUSE` |
 | 0004 | QF-04, QF-07 | Both acceptors release every listener created before a failed `onInitialize`, exceptions included, so a second `start()` works |
@@ -30,6 +30,26 @@ Applied in the order of `series`. The SHA-256 of each one is listed in `SHA256SU
 
 The stack does not touch QF-02 (type confusion, see `tests/data/ubsan-ignorelist.txt`)
 or the data races QF-01b to QF-01d. These defects stay open.
+
+## Origin of the patches
+
+**0001** carries a change proposed to QuickFIX by Nikolay Bolgurtsev (GitHub
+`nkbolg`) in pull request
+[quickfix/quickfix#740](https://github.com/quickfix/quickfix/pull/740),
+"Fix race in Acceptor::stop() by calling onStop() after thread_join()",
+commit `446181e7b3e40af0169a1bb36a33db9866792f13` of 2026-06-08. Applied to the
+pinned revision, 0001 produces exactly the `src/C++/Acceptor.cpp` of that
+commit: the diff hunks and the resulting file are identical. The patch file's
+`From:`, `Date:` and `Subject:` lines are not the original commit's. They were
+written when the stack was exported, and the name `preflight` in them is the
+placeholder identity of that export, not an author. The pull request was open
+and not merged when the stack was made, so no QuickFIX release contains the
+change yet. It was submitted to the QuickFIX repository, whose licence is the
+QuickFIX Software License, Version 1.0; FaultHex distributes it on those terms,
+like the rest of QuickFIX. Crediting the author does not imply that the author
+or the QuickFIX project endorses FaultHex.
+
+The headers of 0002 to 0006 carry the same placeholder identity.
 
 ## Identity
 
