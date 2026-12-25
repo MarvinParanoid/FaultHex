@@ -287,6 +287,21 @@ jobs:
           cmake --build --preset ${{ matrix.preset }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # A failed build's first diagnostics as an annotation, as the Linux jobs
+      # do, so that a red Windows run is diagnosable from outside. It runs only
+      # after a failure, builds again what failed, and changes nothing about
+      # the result.
+      - name: Build diagnostics
+        if: failure()
+        run: |
+          $log = (cmake --build --preset ${{ matrix.preset }} 2>&1 | Out-String) -split "`n"
+          $lines = $log | Where-Object { $_ -match 'error C[0-9]+|error LNK[0-9]+|warning C[0-9]+|fatal error|FAILED:' } | Select-Object -First 25
+          if (-not $lines) { $lines = $log | Select-Object -Last 25 }
+          $msg = ($lines -join "`n").Replace("$env:GITHUB_WORKSPACE\", '').Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+          if ($msg.Length -gt 3000) { $msg = $msg.Substring(0, 3000) }
+          Write-Output "::error title=build failed on ${{ matrix.name }}::$msg"
+          exit 1
+
       - name: Test (CTest)
         run: |
           ctest --preset ${{ matrix.preset }} --output-on-failure
