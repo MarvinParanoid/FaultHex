@@ -1,8 +1,19 @@
 cmake_minimum_required(VERSION 3.25)
 
+# The product version, and the only place it is written. MAJOR.MINOR.PATCH,
+# then an optional prerelease identifier after '-' (empty for a final
+# release). project() takes the numeric part; `faulthex --version`, the run
+# manifests, the archive name and BUILD-INFO.txt all show the full string.
+set(FAULTHEX_VERSION "0.2.0-alpha.1")
+if(NOT FAULTHEX_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-([0-9A-Za-z.]+))?$")
+  message(FATAL_ERROR "FAULTHEX_VERSION '${FAULTHEX_VERSION}' is not MAJOR.MINOR.PATCH[-PRERELEASE]")
+endif()
+set(FAULTHEX_VERSION_NUMBER "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+set(FAULTHEX_VERSION_PRERELEASE "${CMAKE_MATCH_5}")
+
 project(faulthex
-  VERSION 0.0.1
-  DESCRIPTION "Protocol-aware chaos engineering laboratory for FIX integrations (M0 technical spike)"
+  VERSION ${FAULTHEX_VERSION_NUMBER}
+  DESCRIPTION "A local laboratory for reproducible testing of FIX 4.4 integrations"
   LANGUAGES CXX
 )
 
@@ -146,4 +157,4 @@ if(FAULTHEX_BUILD_TESTING)
   add_subdirectory(tests)
 endif()
 
-message(STATUS "FaultHex ${PROJECT_VERSION} | ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} | ${CMAKE_BUILD_TYPE} | werror=${FAULTHEX_WERROR} | timeout_scale=${FAULTHEX_TIMEOUT_SCALE}")
+message(STATUS "FaultHex ${FAULTHEX_VERSION} | ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} | ${CMAKE_BUILD_TYPE} | werror=${FAULTHEX_WERROR} | timeout_scale=${FAULTHEX_TIMEOUT_SCALE}")

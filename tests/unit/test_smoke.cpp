@@ -21,6 +21,7 @@
 #include <quickfix/fix44/ExecutionReport.h>
 
 #include <filesystem>
+#include <regex>
 #include <string>
 
 namespace {
@@ -57,12 +58,19 @@ FIX44::ExecutionReport make_execution_report() {
 TEST_CASE("build provenance is embedded", "[smoke][build]") {
   const faulthex::BuildInfo &info = faulthex::build_info();
 
-  CHECK(info.faulthex_version == "0.0.1");
+  // The product version comes from one place, FAULTHEX_VERSION in the top
+  // CMakeLists.txt; the build passes the same value here to compare with.
+  CHECK(info.faulthex_version == FAULTHEX_EXPECTED_VERSION);
   CHECK(info.quickfix_commit == "2ce8a60667d95a55cdc57a210f165e19cb757126");
   CHECK(info.asio_commit == "190a8d8daf1cc62909b4e0c72ff491ba264ca98e");
   CHECK(info.json_commit == "55f93686c01528224f448c19128836e7df245f72");
   CHECK_FALSE(info.compiler.empty());
-  CHECK(faulthex::build_info_text().find("faulthex 0.0.1") == 0);
+  CHECK(faulthex::build_info_text().find(std::string{"faulthex "} + FAULTHEX_EXPECTED_VERSION + "\n") == 0);
+}
+
+TEST_CASE("the product version is MAJOR.MINOR.PATCH with an optional prerelease", "[smoke][build][version]") {
+  const std::string version{faulthex::build_info().faulthex_version};
+  CHECK(std::regex_match(version, std::regex{R"(^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.]+)?$)"}));
 }
 
 TEST_CASE("the build provenance carries no path of the machine that built it", "[smoke][build][dictionary]") {

@@ -236,6 +236,13 @@ add_test(NAME cli.binary_has_no_build_tree_dictionary COMMAND ${CMAKE_COMMAND}
 set_tests_properties(cli.binary_has_no_build_tree_dictionary PROPERTIES TIMEOUT 60)
 
 # Output content, separate from the exit code.
+string(REPLACE "." "\\." _faulthex_version_regex "${FAULTHEX_VERSION}")
+add_test(NAME cli.version_reports_version COMMAND faulthex --version)
+set_tests_properties(cli.version_reports_version PROPERTIES
+  PASS_REGULAR_EXPRESSION "^faulthex ${_faulthex_version_regex}\n"
+  TIMEOUT 30
+)
+
 add_test(NAME cli.version_reports_pins COMMAND faulthex --version)
 set_tests_properties(cli.version_reports_pins PROPERTIES
   PASS_REGULAR_EXPRESSION "quickfix       2ce8a60667d95a55cdc57a210f165e19cb757126"
