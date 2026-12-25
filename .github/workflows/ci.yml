@@ -183,6 +183,18 @@ jobs:
           ./build/${{ matrix.preset }}/src/faulthex demo baseline
           test $? -eq 64 || { echo "a missing --out should exit 64"; exit 1; }
 
+      # What a binary built on this image asks of the system that runs it:
+      # the shared libraries and the newest symbol versions. Informational, not
+      # a gate; an annotation, so it is readable from outside (see Build).
+      - name: Runtime requirements of the binary
+        if: matrix.name == 'gcc'
+        run: |
+          bin=./build/${{ matrix.preset }}/src/faulthex
+          needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+          newest() { objdump -T "$bin" | grep -oE "$1_[0-9.]+" | sort -Vu | tail -n 1; }
+          paths=$(readelf -d "$bin" | grep -cE '\((RPATH|RUNPATH)\)' || true)
+          echo "::notice title=runtime requirements, ${{ matrix.cxx }} on ubuntu-24.04::NEEDED ${needed}| newest $(newest GLIBC) $(newest GLIBCXX) $(newest CXXABI) $(newest GCC) | RPATH/RUNPATH entries: ${paths}"
+
       - name: Upload artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
