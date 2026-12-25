@@ -189,7 +189,7 @@ What a verdict does **not** say:
 
 | Platform | Build | Kit |
 |---|---|---|
-| Linux x86_64 | GCC ≥ 14 or Clang ≥ 19 (with libstdc++ from GCC ≥ 14), tested in CI on Ubuntu 24.04 | `faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz`: needs a glibc and libstdc++ at least as new as the build machine's (see BUILD-INFO.txt) |
+| Linux x86_64 | GCC ≥ 14 or Clang ≥ 19 (with libstdc++ from GCC ≥ 14), tested in CI on Ubuntu 24.04 | `faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz`: links the system's glibc and libstdc++ dynamically, so it needs versions at least as new as those it was built against; the release notes state them |
 | Windows x64 | Visual Studio 2022 17.14+ (MSVC 19.44), tested in CI on Windows Server 2025 | `faulthex-0.2.0-alpha.1-windows-x86_64.zip`: static C runtime, no redistributable needed |
 
 FIX 4.4 only, with the QuickFIX FIX 4.4 dictionary and validation always on.
