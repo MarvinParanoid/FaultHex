@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -308,6 +310,95 @@ TEST_CASE("scenario: a Session Reject of an incoming order is reported with its 
   }
   CHECK(explained);
   CHECK(script(summary, "o1").at("state") == "unbound");
+}
+
+// F-M15/F-M16, SR-03, SR-05, SR-06, SR-08, SR-12, SR-14, SR-15, SR-16: two
+// orders the session engine rejects, a Reject from the initiator with a
+// private marker in Text(58), then the same order with a valid AcctIDSource.
+// The rejected orders take no script, change no book and get no report; the
+// valid one runs the scenario to PASS; every Reject is recorded, by
+// direction, in summary.json and events.jsonl, and Text(58) in neither.
+TEST_CASE("scenario: Session Rejects and then a valid order in the same run",
+          "[serve][scenario][m1.1][session_reject]") {
+  ServeRun run(Timeouts{.logon = 20, .order = 20, .logout = 20, .hold = 0, .scenario = 5}, std::nullopt, {}, {},
+               std::string{kS03});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  for (const char *value : {"12", "13"}) { // outside the FIX 4.4 enumeration of AcctIDSource (660)
+    FIX::Message bad = scenario_order(std::string{"SYN-SR-BAD-"} + value, "1", "100");
+    bad.setField(660, value);
+    raw.send(bad, "D");
+  }
+  (void)raw.read_messages(3); // Logon and the two Rejects
+  FIX::Message reject;
+  reject.setField(FIX::FIELD::RefSeqNum, "2");
+  reject.setField(FIX::FIELD::SessionRejectReason, "99");
+  reject.setField(FIX::FIELD::Text, "SYN-PRIVATE-MARKER-0042");
+  raw.send(reject, "3");
+  FIX::Message good = scenario_order("SYN-SR-GOOD", "1", "100");
+  good.setField(660, "1"); // a valid AcctIDSource
+  raw.send(good, "D");
+  (void)raw.read_for(std::chrono::seconds(4));
+  const auto &outcome = run.finish();
+
+  // SR-06: the earlier Rejects do not degrade the valid order's scenario.
+  CHECK(outcome.simulator == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  CHECK(script(summary, "o1").at("state") == "completed");
+  REQUIRE(summary.at("bindings").size() == 1);
+  CHECK(summary.at("bindings")[0].at("cl_ord_id") == "SYN-SR-GOOD");
+
+  // SR-05, SR-08: both outbound Rejects and the inbound one, by direction.
+  const auto &rejects = summary.at("session").at("session_rejects");
+  CHECK(rejects.at("outbound") == 2);
+  CHECK(rejects.at("inbound") == 1);
+  std::size_t out_660 = 0;
+  std::size_t in_99 = 0;
+  for (const auto &e : rejects.at("events")) {
+    if (e.at("direction") == "outbound" && e.value("ref_tag_id", 0) == 660 && e.value("session_reject_reason", 0) == 5) {
+      ++out_660;
+    }
+    if (e.at("direction") == "inbound" && e.value("session_reject_reason", 0) == 99 && e.value("ref_seq_num", 0) == 2) {
+      ++in_99;
+      CHECK(e.at("text_present") == true);
+    }
+  }
+  CHECK(out_660 == 2);
+  CHECK(in_99 == 1);
+
+  // SR-14: events.jsonl records the same Rejects.
+  const auto events = read_events(run.out() / "events.jsonl");
+  const auto journal_rejects = std::count_if(events.begin(), events.end(), [](const json &e) {
+    return e.at("type") == "session_reject";
+  });
+  CHECK(journal_rejects == 3);
+
+  // SR-12: Text(58) and the rejected orders' identifiers are stored nowhere.
+  for (const char *file : {"summary.json", "events.jsonl", "broker_state.json"}) {
+    std::ifstream in(run.out() / file);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    CAPTURE(file);
+    CHECK(text.find("SYN-PRIVATE-MARKER") == std::string::npos);
+    CHECK(text.find("SYN-SR-BAD") == std::string::npos);
+  }
+
+  // SR-15: the book holds the valid order only.
+  const auto state = read_json(run.out() / "broker_state.json");
+  REQUIRE(state.at("orders").size() == 1);
+  CHECK(state.at("orders")[0].at("cl_ord_id") == "SYN-SR-GOOD");
+  CHECK(state.at("orders")[0].at("status") == "Filled");
+
+  // SR-16: no report for a rejected order; three for the valid one.
+  std::size_t good_reports = 0;
+  for (const auto &message : raw.messages()) {
+    if (RawInitiator::field(message, 35) == "8") {
+      CHECK(RawInitiator::field(message, 11) == "SYN-SR-GOOD");
+      ++good_reports;
+    }
+  }
+  CHECK(good_reports == 3);
 }
 
 // ---------------------------------------------------------------------------
