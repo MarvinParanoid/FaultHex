@@ -3,3 +3,12 @@
 # A blank context line in a unified diff is a single space, so trailing
 # whitespace there is content, not an error.
 cmake/patches/** -text -whitespace
+
+# Files that go into a distribution kit have LF line endings on every
+# platform, so that a kit's text does not depend on core.autocrlf.
+/README.md text eol=lf
+/LICENSE text eol=lf
+/NOTICE text eol=lf
+/THIRD_PARTY_NOTICES.md text eol=lf
+/docs/*.md text eol=lf
+/examples/** text eol=lf

@@ -6,8 +6,9 @@ build_type: @CMAKE_BUILD_TYPE@
 target_os: @FAULTHEX_TARGET_OS@
 target_arch: @FAULTHEX_TARGET_ARCH@
 compiler: @CMAKE_CXX_COMPILER_ID@
-compiler_version: @CMAKE_CXX_COMPILER_VERSION@
+compiler_version: @CMAKE_CXX_COMPILER_VERSION@@FAULTHEX_BUILD_INFO_TOOLCHAIN@
 cpp_standard: C++@CMAKE_CXX_STANDARD@
+cmake_version: @CMAKE_VERSION@
 cmake_generator: @CMAKE_GENERATOR@
 werror: @FAULTHEX_WERROR@
 quickfix_version: @FAULTHEX_QUICKFIX_VERSION@

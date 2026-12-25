@@ -18,7 +18,7 @@ QuickFIX/C++ -- https://github.com/quickfix/quickfix
   QuickFIX Software License, Version 1.0 (BSD-style).
   Clause 3 requires the acknowledgment reproduced at the top of this file.
   FaultHex builds it with the patches in cmake/patches/quickfix applied;
-  binary packages carry them in quickfix-patches/ beside this file.
+  binary packages carry them in share/doc/faulthex/quickfix-patches/.
   Patch 0001 is the change of QuickFIX pull request #740 by Nikolay
   Bolgurtsev (https://github.com/quickfix/quickfix/pull/740).
   Binary packages also carry QuickFIX's FIX 4.4 data dictionary
@@ -44,7 +44,7 @@ nlohmann/json -- https://github.com/nlohmann/json
   MIT License.
 
 THIRD_PARTY_NOTICES.md lists every component with its licence. Binary
-packages carry the licence texts in licenses/ beside this file.
+packages carry the licence texts in share/doc/faulthex/licenses/.
 
 FIX Protocol is a trademark of FIX Protocol Ltd. FaultHex is an independent
 project and is not affiliated with, endorsed by, or sponsored by FIX Protocol

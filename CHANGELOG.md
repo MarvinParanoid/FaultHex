@@ -78,9 +78,11 @@ Prerelease. Not yet published; the date is set when it is.
 - **`faulthex --version`** reports the QuickFIX patch stack identity next to
   every dependency pin.
 - **Distribution kits** for Linux x86_64 (`.tar.gz`) and Windows x64 (`.zip`),
-  built by `cmake/FaultHexPackage.cmake` from a Release build, with
-  `BUILD-INFO.txt`, `SHA256SUMS` and the licence texts of every component in
-  the binary (`THIRD_PARTY_NOTICES.md`).
+  built by `cmake/FaultHexPackage.cmake` from a Release build, with a README
+  of their own, the licence texts of every component in the binary
+  (`THIRD_PARTY_NOTICES.md`), and a `BUILD-INFO.txt` that names the source
+  revision and the toolchain. One `SHA256SUMS` covers the archives of both
+  platforms. `docs/building.md` says what is reproducible about them.
 - `docs/quickstart.md`, `docs/architecture.md`, `docs/building.md`,
   `docs/order-model.md`.
 
@@ -118,8 +120,9 @@ Prerelease. Not yet published; the date is set when it is.
 ### Platform support
 
 - **Windows x64**, built with MSVC (Visual Studio 2022 17.14+), with the C
-  runtime linked statically. Ctrl+C, Ctrl+Break and closing the console end a
-  `serve` run in order. CI builds and tests Windows natively, including an
+  runtime linked statically. Ctrl+C and Ctrl+Break end a `serve` run in
+  order; closing the console window gives it only the few seconds Windows
+  allows. CI builds and tests Windows natively, including an
   AddressSanitizer build.
 - Linux x86_64 with GCC ≥ 14 or Clang ≥ 19, as before.
 

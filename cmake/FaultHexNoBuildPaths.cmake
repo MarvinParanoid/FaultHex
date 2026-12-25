@@ -13,7 +13,9 @@ foreach(var BINARY BUILD_DIR SOURCE_DIR)
   endif()
 endforeach()
 
-file(STRINGS "${BINARY}" mentions REGEX "FIX44\\.xml")
+# Not "FIX44.xml": at -O3 GCC may move the last bytes of a string literal into
+# an instruction, which leaves "<path>/FIX44." in the file.
+file(STRINGS "${BINARY}" mentions REGEX "FIX44")
 list(LENGTH mentions count)
 foreach(tree BUILD_DIR SOURCE_DIR)
   file(TO_CMAKE_PATH "${${tree}}" forward)
@@ -27,4 +29,4 @@ foreach(tree BUILD_DIR SOURCE_DIR)
     endforeach()
   endforeach()
 endforeach()
-message(STATUS "${count} FIX44.xml mention(s), none under the build or source tree")
+message(STATUS "${count} FIX44 mention(s), none under the build or source tree")

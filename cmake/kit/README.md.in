@@ -1,0 +1,64 @@
+# FaultHex @FAULTHEX_VERSION@
+
+**A local laboratory for reproducible testing of FIX 4.4 integrations.**
+FaultHex breaks a FIX session on purpose, in a precisely specified way, and
+then checks whether the application on the other side got the right answer.
+It can also act as a simulated broker for a FIX initiator you run yourself.
+
+> **Alpha.** For experiments on your own machine with synthetic data. Not
+> production software: no stability guarantee, no supported upgrade path, no
+> security review.
+
+This is the README of the installed program. Keep `bin/` and `share/`
+together: `faulthex` finds its FIX 4.4 dictionary relative to its own
+location.
+
+## First run
+
+Linux:
+
+```bash
+bin/faulthex --version
+bin/faulthex demo baseline --out runs/baseline
+bin/faulthex demo duplicate --client buggy --out runs/buggy
+```
+
+Windows (PowerShell):
+
+```powershell
+.\bin\faulthex.exe --version
+.\bin\faulthex.exe demo baseline --out runs\baseline
+.\bin\faulthex.exe demo duplicate --client buggy --out runs\buggy
+```
+
+The baseline ends with PASS (exit code 0). The second demo ends with FAIL
+(exit code 1), and that is the expected result: the client in it has a
+deliberate defect, and FaultHex finds it.
+
+`faulthex serve` is the simulated broker alone. It needs a FIX 4.4 initiator
+that you run yourself, and waits for it; the kit does not contain one.
+
+## Documentation
+
+- [Quickstart](@FAULTHEX_KIT_DOC@quickstart.md): first runs on Linux and Windows, and your own
+  initiator
+- [`faulthex serve` reference](@FAULTHEX_KIT_DOC@serve.md)
+- [Order model](@FAULTHEX_KIT_DOC@order-model.md): order states, quantity invariants, `AvgPx`
+- [Example configurations](@FAULTHEX_KIT_DOC@examples/serve/)
+
+The architecture, build instructions, changelog and design decisions are in
+the source repository, <https://github.com/MarvinParanoid/FaultHex>. In a
+downloaded kit, `BUILD-INFO.txt` at the top names the source revision and the
+toolchain the kit was built with.
+
+## License
+
+FaultHex's own code is licensed under the Apache License 2.0; see
+[LICENSE](LICENSE). The program also contains third-party code under its own
+licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),
+[NOTICE](NOTICE), which includes the acknowledgment the QuickFIX Software
+License requires, and the [licence texts](@FAULTHEX_KIT_DOC@licenses/).
+
+FIX Protocol is a trademark of FIX Protocol Ltd. FaultHex is an independent
+project and is not affiliated with, endorsed by, or sponsored by FIX Protocol
+Ltd or quickfixengine.org.

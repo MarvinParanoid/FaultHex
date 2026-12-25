@@ -241,6 +241,24 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set_tests_properties(kit.package PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 endif()
 
+# The checks behind the kits, in every configuration: each one accepts a good
+# input and refuses every damaged one.
+foreach(check release_checksums kit_docs build_info)
+  add_test(NAME kit.check.${check} COMMAND ${CMAKE_COMMAND}
+    "-DWORK=${FAULTHEX_CLI_RUNS}/kit check ${check}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/${check}.cmake"
+  )
+  set_tests_properties(kit.check.${check} PROPERTIES TIMEOUT 120)
+endforeach()
+# What this configuration would write into a kit's BUILD-INFO.txt.
+add_test(NAME kit.build_info COMMAND ${CMAKE_COMMAND}
+  "-DTEMPLATE=${PROJECT_BINARY_DIR}/BUILD-INFO.txt.in"
+  -DDICTIONARY=${FAULTHEX_FIX44_XML}
+  "-DWORK=${FAULTHEX_CLI_RUNS}/kit build info"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/configured_build_info.cmake"
+)
+set_tests_properties(kit.build_info PROPERTIES TIMEOUT 30)
+
 # No build-tree or source-tree path to the dictionary inside the binary.
 add_test(NAME cli.binary_has_no_build_tree_dictionary COMMAND ${CMAKE_COMMAND}
   -DBINARY=$<TARGET_FILE:faulthex>

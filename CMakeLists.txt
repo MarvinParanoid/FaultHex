@@ -143,7 +143,15 @@ add_subdirectory(src)
 include(GNUInstallDirs)
 install(TARGETS faulthex RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT faulthex)
 install(FILES "${FAULTHEX_FIX44_XML}" DESTINATION "${CMAKE_INSTALL_DATADIR}/faulthex" COMPONENT faulthex)
-install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT faulthex)
+# The README of an installed tree or a kit is not the repository's: that one
+# links to pages which are only in the repository. One template serves both
+# places it is installed to, beside the documentation and at the top of a kit.
+set(FAULTHEX_KIT_DOC "")
+configure_file(cmake/kit/README.md.in "${PROJECT_BINARY_DIR}/kit/README.md" @ONLY NEWLINE_STYLE LF)
+set(FAULTHEX_KIT_DOC "share/doc/faulthex/")
+configure_file(cmake/kit/README.md.in "${PROJECT_BINARY_DIR}/kit/top/README.md" @ONLY NEWLINE_STYLE LF)
+unset(FAULTHEX_KIT_DOC)
+install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md "${PROJECT_BINARY_DIR}/kit/README.md" DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT faulthex)
 include(FaultHexLicenses)
 install(DIRECTORY cmake/patches/quickfix/
   DESTINATION "${CMAKE_INSTALL_DOCDIR}/quickfix-patches" COMPONENT faulthex)
@@ -161,6 +169,7 @@ install(FILES "examples/scenarios/${FAULTHEX_SCENARIO_CONFIG_EXAMPLE}" ${_faulth
 # BUILD-INFO.txt of a distribution kit (cmake/FaultHexPackage.cmake): what
 # this configuration knows. The packaging step fills in the source revision
 # and the archive timestamp. No path, host or user name goes into it.
+include(FaultHexToolchainInfo)
 string(TOLOWER "${CMAKE_SYSTEM_NAME}" FAULTHEX_TARGET_OS)
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" FAULTHEX_TARGET_ARCH)
 if(FAULTHEX_TARGET_ARCH MATCHES "^(x86_64|amd64|x64)$")

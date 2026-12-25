@@ -207,7 +207,7 @@ Every run ends with exactly one termination reason:
 | `logon_rejected` | the run's first Logon did not agree with the new session state; refused before it was answered. See [FIX session sequence numbers](#fix-session-sequence-numbers) |
 | `unconfirmed_order_origin` | the run's first order carried `PossDupFlag=Y` or `PossResend=Y`; not executed, not refused; the broker logged out |
 | `internal_error` | the simulator itself could not continue (port in use, a send refused, …) |
-| `interrupted` | Ctrl+C or SIGTERM (on Windows also Ctrl+Break and closing the console window); artifacts are still written |
+| `interrupted` | Ctrl+C or SIGTERM (on Windows also Ctrl+Break); artifacts are still written. Closing the console window on Windows also ends the run, but [may not leave it time](#limits-of-this-version) to write them |
 
 `summary.json` → `termination.session_ended_by` says separately how the FIX
 session itself ended: `initiator_logout`, `broker_logout_answered`,
@@ -607,7 +607,7 @@ Outcomes:
 | no Logon in time | `logon_timeout` | ERROR |
 | the Logon does not agree with the new session state | `logon_rejected` | ERROR: the session is never established and the hold never starts |
 | an order (or any application message) arrives | `hold_completed` if held | FAIL: it is answered with BusinessMessageReject `380=3` and nothing is executed |
-| Ctrl+C or SIGTERM | `interrupted` | ERROR; the broker logs out first |
+| Ctrl+C or SIGTERM | `interrupted` | ERROR; the broker first logs out, if a session is established |
 
 `summary.json` → `hold` has `planned_seconds`, `held_ms` and `completed`;
 `mandatory_reports` is empty. A PASS carries a warning: it shows that a FIX
