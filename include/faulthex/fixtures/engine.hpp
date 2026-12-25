@@ -432,7 +432,6 @@ private:
   std::function<void(Inbound)> sink_;
   std::vector<InboundRequest> requests_;
   SessionMessageLog session_log_;
-  std::uint64_t session_ordinal_{};
   std::chrono::steady_clock::time_point created_{std::chrono::steady_clock::now()};
   /// TestReqIDs awaiting a Heartbeat, by the side that sent the TestRequest.
   /// Compared in memory, never written anywhere; at most a few each.
