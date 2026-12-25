@@ -294,11 +294,17 @@ jobs:
       - name: Build diagnostics
         if: failure()
         run: |
+          # Only compiler and linker lines are kept, at most 25 lines and
+          # 3000 characters, cut before escaping so that no escape is split.
+          # Nothing from the environment is printed. The step always fails:
+          # it never turns a failed job green.
           $log = (cmake --build --preset ${{ matrix.preset }} '--' '-k' '0' 2>&1 | Out-String) -split "`n"
           $lines = $log | Where-Object { $_ -match 'error C[0-9]+|error LNK[0-9]+|warning C[0-9]+|fatal error|FAILED:' } | Select-Object -First 25
-          if (-not $lines) { $lines = $log | Select-Object -Last 25 }
-          $msg = ($lines -join "`n").Replace("$env:GITHUB_WORKSPACE\", '').Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
-          if ($msg.Length -gt 3000) { $msg = $msg.Substring(0, 3000) }
+          if (-not $lines) { $lines = $log | Where-Object { $_.Trim() } | Select-Object -Last 25 }
+          $text = ($lines -join "`n").Replace("$env:GITHUB_WORKSPACE\", '').Replace("`r", '')
+          if (-not $text.Trim()) { $text = 'no build output; see the Build step above' }
+          if ($text.Length -gt 3000) { $text = $text.Substring(0, 3000) }
+          $msg = $text.Replace('%', '%25').Replace("`n", '%0A')
           Write-Output "::error title=build failed on ${{ matrix.name }}::$msg"
           exit 1
 
