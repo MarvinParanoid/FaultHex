@@ -10,11 +10,13 @@
 #   cmake -DFAULTHEX=<faulthex> -DDRIVER=<faulthex_serve_driver>
 #         -DDICTIONARY=<FIX44.xml>
 #         -DSCENARIO=<market|limit|second|refused|session-only|sequence-mismatch|
-#                    session-only-mismatch|resend-first>
+#                    session-only-mismatch|resend-first|scenario-partial-fill>
 #         -DRUN_ROOT=<dir> -P FaultHexServeE2E.cmake
 #
 # Optional: -DOUT_MODE=relative runs serve from a working directory of its
 # own (with a space in its name) and gives --config and --out relative to it.
+# scenario-partial-fill needs -DSCENARIO_FILE=<new-partial-filled.json>: serve
+# then runs the scenario profile with `--scenario` (M1.1).
 #
 # serve's expected exit code and verdict follow from the scenario: refused is
 # FAIL (exit 1); sequence-mismatch, session-only-mismatch and resend-first
@@ -51,6 +53,14 @@ elseif(SCENARIO STREQUAL "sequence-mismatch" OR SCENARIO STREQUAL "resend-first"
   set(expected_codes "2;0")
   set(expected_status "error")
 endif()
+set(scenario_args)
+if(SCENARIO STREQUAL "scenario-partial-fill")
+  if(NOT DEFINED SCENARIO_FILE)
+    message(FATAL_ERROR "SCENARIO_FILE is required for scenario-partial-fill")
+  endif()
+  set(config_args --profile scenario)
+  set(scenario_args --scenario "${SCENARIO_FILE}")
+endif()
 
 execute_process(COMMAND "${DRIVER}" config "${config}" ${config_args} RESULT_VARIABLE config_rc)
 if(NOT config_rc STREQUAL "0")
@@ -70,7 +80,7 @@ elseif(DEFINED OUT_MODE AND NOT OUT_MODE STREQUAL "absolute")
 endif()
 
 execute_process(
-  COMMAND "${FAULTHEX}" serve --config "${serve_config}" --out "${serve_out}"
+  COMMAND "${FAULTHEX}" serve --config "${serve_config}" ${scenario_args} --out "${serve_out}"
   COMMAND "${DRIVER}" drive --scenario "${SCENARIO}" --run "${run}" --work "${work}"
           --dictionary "${DICTIONARY}"
   RESULTS_VARIABLE exit_codes

@@ -6,6 +6,9 @@ only the standard library. It drives a faulthex binary -- a build's or an
 installed kit's -- against the separate-process synthetic initiator
 (faulthex_serve_driver, built with the tests and never installed), through
 cmake/FaultHexServeE2E.cmake, exactly as the CLI end-to-end tests do.
+Series of kind `catch2` instead run one case of the integration test binary
+(--integration) per process: serve on a thread of that process, with the
+same synthetic initiator and the deterministic barriers of the test.
 
 Every run is classified against its series' expected outcome. There are no
 retries: each attempt is recorded, whatever it gave. Usage:
@@ -13,7 +16,7 @@ retries: each attempt is recorded, whatever it gave. Usage:
   run_stability.py --faulthex PATH --driver PATH --dictionary PATH
                    --build-kind release|asan --out DIR
                    [--sanitizer none|asan-ubsan|msvc-asan] [--series NAME ...]
-                   [--matrix FILE] [--timeout SECONDS]
+                   [--matrix FILE] [--timeout SECONDS] [--integration PATH]
 
 Exit 0 when every run was as expected, 1 otherwise, 64 on a usage error.
 """
@@ -37,6 +40,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 E2E_SCRIPT = REPO / "cmake" / "FaultHexServeE2E.cmake"
 EXAMPLE = REPO / "examples" / "serve" / "new-then-fill.json"
+SCENARIO_EXAMPLES = REPO / "examples" / "scenarios"
 SANITIZER_TEXT = re.compile(r"AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:")
 
 
@@ -130,7 +134,10 @@ class Runner:
         if series["kind"] == "e2e":
             cmd = ["cmake", f"-DFAULTHEX={self.args.faulthex}", f"-DDRIVER={self.args.driver}",
                    f"-DDICTIONARY={self.args.dictionary}", f"-DSCENARIO={series['scenario']}",
-                   f"-DOUT_MODE={series.get('out_mode', 'absolute')}", f"-DRUN_ROOT={run_root}", "-P", str(E2E_SCRIPT)]
+                   f"-DOUT_MODE={series.get('out_mode', 'absolute')}", f"-DRUN_ROOT={run_root}"]
+            if "scenario_file" in series:
+                cmd.append(f"-DSCENARIO_FILE={SCENARIO_EXAMPLES / series['scenario_file']}")
+            cmd += ["-P", str(E2E_SCRIPT)]
             script_rc, codes, text, seconds, timed_out = self.execute(cmd)
             summary = read_json(run_root / "serve run" / "summary.json")
             config = read_json(run_root / "serve config.json")
@@ -139,6 +146,14 @@ class Runner:
                 problems.append("the driver did not report DRIVER PASS")
             if script_rc not in (0, None):
                 problems.append(f"the E2E script failed ({script_rc})")
+        elif series["kind"] == "catch2":  # one integration case, in a process of its own
+            run_root.mkdir(parents=True, exist_ok=True)
+            cmd = [str(self.args.integration), series["test"]]
+            _, codes, text, seconds, timed_out = self.execute(cmd)
+            summary, port = None, None
+            found = re.search(r"All tests passed \(\d+ assertions? in (\d+) test cases?\)", text)
+            if not found or int(found.group(1)) != series["test_cases"]:
+                problems.append(f"expected 'All tests passed' for {series['test_cases']} test case(s)")
         else:  # start-stop: listen, nobody logs on, end; the same port every time
             run_root.mkdir(parents=True, exist_ok=True)
             cmd = [str(self.args.faulthex), "serve", "--config", str(self.start_stop_config), "--out",
@@ -151,12 +166,13 @@ class Runner:
             (run_root / "console.txt").write_text(text, encoding="utf-8")
         if codes != expect["exit"]:
             problems.append(f"exit codes {codes}, expected {expect['exit']}")
-        if summary.get("status") != expect["status"]:
-            problems.append(f"summary status {summary.get('status')!r}")
-        if summary.get("termination", {}).get("reason") != expect["termination"]:
-            problems.append(f"termination {summary.get('termination', {}).get('reason')!r}")
-        if summary.get("external_business", {}).get("status") != "not_evaluated":
-            problems.append("external_business is not not_evaluated")
+        if summary is not None:  # a catch2 case asserts its own artifacts
+            if summary.get("status") != expect["status"]:
+                problems.append(f"summary status {summary.get('status')!r}")
+            if summary.get("termination", {}).get("reason") != expect["termination"]:
+                problems.append(f"termination {summary.get('termination', {}).get('reason')!r}")
+            if summary.get("external_business", {}).get("status") != "not_evaluated":
+                problems.append("external_business is not not_evaluated")
         listener_left = port is not None and not port_is_free(int(port))
         if listener_left:
             problems.append(f"127.0.0.1:{port} still has a listener after the run")
@@ -165,7 +181,7 @@ class Runner:
             problems.append("sanitizer diagnostic")
         crashed = codes is not None and any(c < 0 for c in codes)
         kind = "TIMEOUT" if timed_out else "CRASH" if crashed else "expected" if not problems else "UNEXPECTED"
-        if kind != "expected" or series["kind"] == "e2e":
+        if kind != "expected" or series["kind"] != "start-stop":
             run_root.mkdir(parents=True, exist_ok=True)
             (run_root / "console.txt").write_text(text, encoding="utf-8")
         return {"series": series["name"], "index": index, "exit": codes, "seconds": round(seconds, 3), "kind": kind,
@@ -189,6 +205,8 @@ def main() -> int:
     parser.add_argument("--series", nargs="*", default=None)
     parser.add_argument("--matrix", type=Path, default=HERE / "serve_matrix.json")
     parser.add_argument("--timeout", type=float, default=400.0)
+    parser.add_argument("--integration", type=Path, default=None,
+                        help="faulthex_integration_tests, for series of kind catch2")
     try:
         args = parser.parse_args()
     except SystemExit as e:
@@ -210,6 +228,11 @@ def main() -> int:
     if args.series and len(plan) != len(set(args.series)):
         print(f"run_stability: unknown series in {args.series}", file=sys.stderr)
         return 64
+    if any(s["kind"] == "catch2" for s in plan):
+        if args.integration is None or not args.integration.is_file():
+            print("run_stability: series of kind catch2 need --integration FILE", file=sys.stderr)
+            return 64
+        args.integration = args.integration.resolve()
     env = dict(os.environ)
     env.update(sanitizer_env(args.sanitizer))
 

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "The serve stability matrix, the same on Linux and Windows. Synthetic sessions on 127.0.0.1 only. runs.release / runs.asan: how many runs of each series a Release or a sanitizer build gets. Series with group 'sequence' are the FIX session sequence series; select them with --series.",
+  "description": "The serve stability matrix, the same on Linux and Windows. Synthetic sessions on 127.0.0.1 only. runs.release / runs.asan: how many runs of each series a Release or a sanitizer build gets. Series with group 'sequence' are the FIX session sequence series; select them with --series. Series with group 'scenario' cover the M1.1 scenario profile; kind 'catch2' runs integration cases and needs --integration.",
   "series": [
     {
       "name": "serve-market",
@@ -150,6 +150,98 @@
       "runs": {
         "release": 30,
         "asan": 10
+      }
+    },
+    {
+      "name": "scenario-partial-delay",
+      "group": "scenario",
+      "kind": "e2e",
+      "what": "the example new-partial-filled.json (ack, 40 @ 100.00 after 500 ms, the rest @ 101.00 after 500 ms), separate-process driver",
+      "scenario": "scenario-partial-fill",
+      "scenario_file": "new-partial-filled.json",
+      "expect": {
+        "exit": [0, 0],
+        "status": "pass",
+        "termination": "broker_initiated_logout"
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      }
+    },
+    {
+      "name": "scenario-multi-order",
+      "group": "scenario",
+      "kind": "catch2",
+      "what": "two concurrent orders: interleaved timers; identical orders under different ClOrdIDs",
+      "test": "*two orders with interleaved timers*,*two identical orders under different ClOrdIDs*",
+      "test_cases": 2,
+      "expect": {
+        "exit": [0]
+      },
+      "runs": {
+        "release": 30,
+        "asan": 10
+      }
+    },
+    {
+      "name": "scenario-hold-interrupt",
+      "group": "scenario",
+      "kind": "catch2",
+      "what": "hold interrupted by the initiator's Logout; hold, then expire",
+      "test": "*a Logout during a hold interrupts it*,*hold leaves the order working*",
+      "test_cases": 2,
+      "expect": {
+        "exit": [0]
+      },
+      "runs": {
+        "release": 10,
+        "asan": 3
+      }
+    },
+    {
+      "name": "scenario-unmatched",
+      "group": "scenario",
+      "kind": "catch2",
+      "what": "unmatched_orders end_run; extra orders refused while the script runs",
+      "test": "*unmatched_orders end_run*,*extra orders no script takes*",
+      "test_cases": 2,
+      "expect": {
+        "exit": [0]
+      },
+      "runs": {
+        "release": 10,
+        "asan": 3
+      }
+    },
+    {
+      "name": "scenario-venue-cancel",
+      "group": "scenario",
+      "kind": "catch2",
+      "what": "S17: venue cancel after a partial; a cancel request gets 35=9",
+      "test": "*venue cancel after a partial*",
+      "test_cases": 1,
+      "expect": {
+        "exit": [0]
+      },
+      "runs": {
+        "release": 10,
+        "asan": 3
+      }
+    },
+    {
+      "name": "scenario-disconnect-during-delay",
+      "group": "scenario",
+      "kind": "catch2",
+      "what": "a disconnect during a delay; a step due after the session ended (deterministic barrier)",
+      "test": "*a disconnect during a delay interrupts the script*,*a step due after the session ended is not executed*",
+      "test_cases": 2,
+      "expect": {
+        "exit": [0]
+      },
+      "runs": {
+        "release": 10,
+        "asan": 3
       }
     }
   ]

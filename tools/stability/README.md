@@ -33,11 +33,31 @@ sequence policy:
 | `serve-resend-first` | the run's first order carries PossResend=Y; not executed, not refused | exit 2, `error`, `unconfirmed_order_origin` |
 | `session-only-mismatch` | the session-only profile, Logon with MsgSeqNum 5; refused, no hold | exit 2, `error`, `logon_rejected` |
 
+The `scenario` group covers the M1.1 scenario profile (`--scenario`):
+
+| Series | What | Expected |
+|---|---|---|
+| `scenario-partial-delay` | the example `new-partial-filled.json`: ack, 40 @ 100.00 after 500 ms, the rest @ 101.00 after 500 ms; checked end to end by the separate-process driver | exit 0, `pass`, `broker_initiated_logout` |
+| `scenario-multi-order` | two concurrent orders: interleaved timers; identical orders under different ClOrdIDs | both cases pass |
+| `scenario-hold-interrupt` | a hold interrupted by the initiator's Logout; a hold, then an expire | both cases pass |
+| `scenario-unmatched` | `unmatched_orders: end_run`; extra orders refused while a script runs | both cases pass |
+| `scenario-venue-cancel` | a venue cancel after a partial; a cancel request answered with 35=9 | the case passes |
+| `scenario-disconnect-during-delay` | a disconnect during a delay; a step due after the session ended | both cases pass |
+
+All but `scenario-partial-delay` are of kind `catch2`. Each run starts the
+integration test binary (`--integration`, `faulthex_integration_tests`) once
+for the series' cases. serve then runs on a thread of that process, driven by
+the same synthetic initiator. The tests' barriers make the order of events
+deterministic, so these series look for crashes, hangs, leaks and sanitizer
+findings, not for timing luck. A run counts as expected when the process
+exits 0 and Catch2 reports every case passed. The cases assert their own
+artifacts.
+
 `runs.release` and `runs.asan` set how many runs each series gets in an
 optimised build (`--build-kind release`: Release or RelWithDebInfo; record
 which in the report, `environment.json` has it under `faulthex_version`) and
 in a sanitizer build (`--build-kind asan`). The `base` group has 200 and 70
-runs; the `sequence` group 120 and 40.
+runs; the `sequence` group 120 and 40; the `scenario` group 100 and 32.
 `--series` selects a subset, for example a short control series.
 
 A run counts as expected only if all of these hold:
@@ -63,8 +83,12 @@ python3 tools/stability/run_stability.py \
   --build-kind release|asan \
   [--sanitizer none|asan-ubsan|msvc-asan] \
   [--series serve-market session-only ...] \
+  [--integration <build>/tests/integration/faulthex_integration_tests] \
   --out <a new directory outside the source tree>
 ```
+
+- `--integration` is needed only for series of kind `catch2` (the
+  `scenario` group except `scenario-partial-delay`).
 
 - `--sanitizer` sets the same `ASAN_OPTIONS`, `UBSAN_OPTIONS` and
   `LSAN_OPTIONS` as the CMake test presets.
