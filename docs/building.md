@@ -18,9 +18,22 @@ Configuration compiles a short program using `std::expected`, `std::format`
 and `std::print` before it builds anything, so an unusable pairing stops there
 with a diagnosis rather than failing later inside a header.
 
-**Windows x64:** Visual Studio 2022 17.14 or newer (MSVC 19.44) with the C++
-x64 tools, its CMake and Ninja, and Git for Windows. Run the commands from a
-Developer Command Prompt for x64, or after `vcvars64.bat`.
+**Windows x64:** Visual Studio 2022 17.14 or newer (MSVC 19.44 or newer) with
+the C++ x64 tools, its CMake and Ninja, and Git for Windows. Run the commands
+from a Developer Command Prompt for x64, or after `vcvars64.bat`.
+
+These are the oldest versions the project supports. They are not the versions
+of any particular build:
+
+- **Checked by hand** for 0.2.0-alpha.1 on Windows: Visual Studio Community
+  2022 17.14.22, MSVC 19.44.35222.0, Windows SDK 10.0.26100.0.
+- **CI** runs on GitHub's `ubuntu-24.04` and `windows-2025` images. GitHub
+  updates them under the same name, so the name does not tell the toolchain.
+  Every Windows job reports the one it used in its *Toolchain* step.
+- **A distribution kit** names its own toolchain in
+  [`BUILD-INFO.txt`](#build-infotxt).
+
+Making a distribution kit needs CMake ≥ 3.28.
 
 Network access is needed at **configure time only**, to fetch the pinned
 dependencies. Nothing is downloaded while tests run. Git is needed at
@@ -157,7 +170,7 @@ build declares (headers, a static library). The installed layout:
 bin/faulthex                       faulthex.exe on Windows
 share/faulthex/FIX44.xml           the FIX 4.4 dictionary the binary loads
 share/doc/faulthex/                README, LICENSE, NOTICE, THIRD_PARTY_NOTICES.md,
-                                   serve.md, order-model.md,
+                                   quickstart.md, serve.md, order-model.md,
                                    examples/serve/*.json, licenses/, quickfix-patches/
 ```
 
@@ -186,22 +199,94 @@ ctest --preset msvc-release
 cmake -D BUILD_DIR=build/msvc-release -P cmake/FaultHexPackage.cmake
 ```
 
-`cmake/FaultHexPackage.cmake` installs into a fresh staging directory, checks
-that the kit holds exactly the expected files and that no file names a
-directory of the build machine, archives it, writes `<archive>.sha256` and
-`SHA256SUMS`, then extracts the archive into a fresh directory and runs
-`faulthex --version` and `faulthex demo baseline` from there. The archive goes
-to `<build>/dist` unless `-D OUTPUT_DIR=<dir>` is given. The header of the
-script lists the other options.
+`cmake/FaultHexPackage.cmake` installs into a fresh staging directory and
+checks the result: exactly the expected files, no file that names a directory
+of the build machine, LF line endings, no broken local link in the
+documentation, a complete `BUILD-INFO.txt` that agrees with the executable.
+It archives the kit and writes its checksums, then extracts the archive into a
+fresh directory and runs `faulthex --version` and `faulthex demo baseline`
+from there. The archive goes to `<build>/dist` unless `-D OUTPUT_DIR=<dir>` is
+given. The header of the script lists the other options.
 
-Archive entries are sorted, carry the commit time of the source revision (or
-`SOURCE_DATE_EPOCH`) and no owner names. The tar.gz form needs GNU tar and
-gzip. This makes the packaging step repeatable for the same binary; whether
-two builds produce the same binary has not been established.
+A file added to the kit has to be installed with `COMPONENT faulthex` and
+listed in the script. The kit's `README.md` is made from
+`cmake/kit/README.md.in`, because the repository's README links to pages that
+are not in the kit.
 
-`BUILD-INFO.txt` records the product version, source revision, build type,
-target, compiler, C++ standard, dependency pins and patch stack, and the
-dictionary's SHA-256. It holds no paths, host or user names.
+A kit can be made from a source export without `.git`: pass
+`-D SOURCE_DATE_EPOCH=<seconds>`. Its `source_revision` is then `unknown`
+unless `-D SOURCE_REVISION=<text>` says otherwise.
+
+### Checksums
+
+There are two kinds, both in the format of GNU `sha256sum` with LF line
+endings on every platform:
+
+- **Of one kit.** The packaging script writes `<archive>.sha256`, and a
+  `SHA256SUMS` with the same line, for the archive it has just made.
+- **Of a release.** One `SHA256SUMS` lists the Linux and the Windows archive.
+  The `checksums` job of `.github/workflows/kits.yml` makes it from the two
+  kits of the same run. By hand, with both archives and their `.sha256` files
+  in one directory and nothing else there:
+
+  ```bash
+  cmake -D INPUT_DIR=<dir> -D OUTPUT_DIR=<new dir> -P cmake/FaultHexReleaseChecksums.cmake
+  ```
+
+  It hashes each archive again, compares it with its `.sha256`, and stops on
+  a missing, extra or different file. To check a finished set before it is
+  published:
+
+  ```bash
+  cmake -D VERIFY_DIR=<dir> -P cmake/FaultHexReleaseChecksums.cmake
+  (cd <dir> && sha256sum --check --strict SHA256SUMS)
+  ```
+
+  Do not add `--ignore-missing` here: it would hide a missing archive. It is
+  for a user who downloaded only one.
+
+A matching sum shows that a file is the one the sum was made from. It is not a
+signature; the kits are not signed.
+
+### BUILD-INFO.txt
+
+One `key: value` per line. It records the product version, source revision,
+build type, target, compiler, C++ standard, CMake version and generator,
+dependency pins, patch stack, and the dictionary's SHA-256. A Windows kit also
+has:
+
+| Key | Example | From |
+|---|---|---|
+| `msvc_toolset_version` | `14.44.35207` | the path of the compiler in use |
+| `visual_studio` | `2022 Community 17.14.22` | the same path, and the developer prompt if it belongs to the same installation |
+| `windows_sdk_version` | `10.0.26100.0` | the developer prompt |
+| `crt_linkage` | `static (/MT)` | the build's own setting |
+
+The toolchain fields are taken when the build directory is first configured,
+which is when CMake fixes the compiler, not when the kit is made. Packaging
+stops if the executable names another compiler. The first three keys above and
+`source_revision` are `unknown` when the value cannot be established; that
+includes a build directory which was configured again under a different Visual
+Studio or SDK. A change of the SDK environment between configuring and
+building, without a new configure, is not detected.
+
+The file holds no paths, host or user names, and no time of packaging:
+`source_date_epoch` is the commit time, or the value passed in.
+
+### Reproducibility
+
+What is guaranteed, and what has only been observed for 0.2.0-alpha.1:
+
+| | Linux `tar.gz` | Windows ZIP |
+|---|---|---|
+| Same list of files | guaranteed; the script checks it | guaranteed; the script checks it |
+| Packaging one build twice gives the same file contents | guaranteed | guaranteed |
+| Packaging one build twice gives the same archive, byte for byte | observed, with the same `tar` and `gzip` | **no**: the ZIP entries' metadata differ |
+| Building twice gives the same executable | observed on one machine with one toolchain; not guaranteed | **no**: the linker writes a time stamp, and there are other differences |
+| The same result on another machine | not tested | not tested |
+
+So the checksum of an archive identifies that archive. It cannot be confirmed
+by building the kit again.
 
 ## Repository layout
 

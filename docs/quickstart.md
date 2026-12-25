@@ -2,7 +2,7 @@
 
 This page starts from a downloaded FaultHex kit. No source code, no QuickFIX
 installation and no compiler are needed. To build from source instead, see
-[building.md](building.md).
+`docs/building.md` in the [source repository](https://github.com/MarvinParanoid/FaultHex).
 
 FaultHex 0.2.0-alpha.1 is an **alpha**. Run it only on your own machine, with
 synthetic data.
@@ -10,6 +10,16 @@ synthetic data.
 - [Part 1: the built-in demonstration](#part-1-the-built-in-demonstration)
 - [Part 2: your own FIX initiator](#part-2-your-own-fix-initiator)
 - [Windows (PowerShell)](#windows-powershell)
+
+Two commands do the work, and they answer different questions:
+
+| Command | Who is the FIX client | What the verdict is about |
+|---|---|---|
+| `faulthex demo` | FaultHex's own, built in | the built-in client, healthy or deliberately defective. It shows that the kit works and what a finding looks like; it says nothing about your software |
+| `faulthex serve` | **yours**: a FIX 4.4 initiator that you start | the simulated broker's side of a session with your initiator |
+
+`serve` does not start a client, and the kit does not contain one. If you have
+no FIX initiator at hand, Part 1 is the way to check the kit.
 
 ## The kit
 
@@ -33,7 +43,17 @@ A demo runs both sides itself: a client FIX engine with its own ledger, a
 relay that can inject one fault, and a simulated broker. It then judges the
 client.
 
-### 1. Extract and check the version
+### 1. Verify, extract and check the version
+
+In the directory with the downloaded archive and `SHA256SUMS`:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+`SHA256SUMS` lists every archive of the release; `--ignore-missing` skips the
+ones you did not download. `faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz: OK`
+means the download is intact. It is not a signature.
 
 ```bash
 tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
@@ -211,7 +231,10 @@ Listening: 127.0.0.1:19876
 Waiting for FIX Logon
 ```
 
-It now waits for your initiator, for up to `timeouts_seconds.logon` seconds.
+It now waits for your initiator, for up to `timeouts_seconds.logon` seconds,
+and does nothing until one logs on. Without a Logon in that time the run ends
+as an ERROR (`logon_timeout`). To stop it earlier, press Ctrl+C: the run ends
+as an ERROR (`interrupted`), exit code 2, with its artifacts written.
 
 ### 4. Connect your initiator
 
@@ -311,30 +334,76 @@ your initiator's session handling alone.
 
 ## Windows (PowerShell)
 
-The same steps, for `faulthex-0.2.0-alpha.1-windows-x86_64.zip`. The kit
-needs no Visual C++ Redistributable.
+The same steps, for `faulthex-0.2.0-alpha.1-windows-x86_64.zip`. Windows
+PowerShell 5.1 or PowerShell 7 is enough: the kit needs no Visual C++
+Redistributable and no other tool. The commands use full paths in variables,
+so they work from any directory, also one with spaces in its name. Keep one
+PowerShell window open for all of them.
+
+### 1. Verify, extract and check the version
+
+In the directory with the downloaded ZIP and `SHA256SUMS`:
 
 ```powershell
-Expand-Archive faulthex-0.2.0-alpha.1-windows-x86_64.zip -DestinationPath .
-$Kit = Join-Path $PWD 'faulthex-0.2.0-alpha.1'
-& "$Kit\bin\faulthex.exe" --version
-
-New-Item -ItemType Directory faulthex-runs | Out-Null
-Set-Location faulthex-runs
-
-& "$Kit\bin\faulthex.exe" demo baseline --out runs\baseline
-"exit=$LASTEXITCODE"
-& "$Kit\bin\faulthex.exe" demo duplicate --client buggy --out runs\buggy
-"exit=$LASTEXITCODE"
-Get-ChildItem runs\buggy
-
-Copy-Item "$Kit\share\doc\faulthex\examples\serve\new-then-fill.json" my-broker.json
-& "$Kit\bin\faulthex.exe" serve --config my-broker.json --out runs\serve-001
+$Zip = 'faulthex-0.2.0-alpha.1-windows-x86_64.zip'
+$Expected = (Select-String -LiteralPath SHA256SUMS -SimpleMatch "  $Zip").Line.Split(' ')[0]
+(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -eq $Expected
 ```
 
-Expected: `exit=0` for the baseline and `exit=1` for the buggy client, with
-the same output as on Linux. To stop a waiting `serve` early, press Ctrl+C:
-the broker logs out, writes its artifacts, and the run ends as an ERROR
-(`interrupted`). Ctrl+Break works the same way. Closing the console window
-gives the run only the few seconds Windows allows to end in order and write
-its artifacts; prefer Ctrl+C.
+`True` means the download is intact. On `False`, do not use the file.
+
+```powershell
+Expand-Archive -LiteralPath $Zip -DestinationPath .
+$Kit = (Resolve-Path 'faulthex-0.2.0-alpha.1').Path
+$FaultHex = Join-Path $Kit 'bin\faulthex.exe'
+$Runs = Join-Path $PWD.Path 'faulthex-runs'
+New-Item -ItemType Directory -Force $Runs | Out-Null
+& $FaultHex --version
+```
+
+The `&` runs the program whose path is in the variable.
+
+### 2. Run the demonstration
+
+```powershell
+& $FaultHex demo baseline --out (Join-Path $Runs 'baseline')
+"exit=$LASTEXITCODE"
+& $FaultHex demo duplicate --client buggy --out (Join-Path $Runs 'buggy')
+"exit=$LASTEXITCODE"
+Get-ChildItem (Join-Path $Runs 'buggy')
+```
+
+Expected: PASS and `exit=0` for the baseline, FAIL and `exit=1` for the buggy
+client, with the same output as on Linux. The FAIL is
+[the expected result](#4-why-this-fail-is-the-expected-result).
+
+`$LASTEXITCODE` is the exit code of the last program PowerShell ran, so read
+it before you run another one. The codes are in [Verdicts](#6-verdicts). A
+script that should pass the code on has to end with `exit $LASTEXITCODE`.
+
+### 3. Run the simulated broker
+
+```powershell
+$Config = Join-Path $Runs 'my-broker.json'
+Copy-Item (Join-Path $Kit 'share\doc\faulthex\examples\serve\new-then-fill.json') $Config
+& $FaultHex serve --config $Config --out (Join-Path $Runs 'serve-001')
+```
+
+It prints `Waiting for FIX Logon` and waits for **your** FIX 4.4 initiator,
+as [Part 2](#part-2-your-own-fix-initiator) describes. Without one there is
+nothing more to see here; the demonstration above already shows that the kit
+works.
+
+### 4. Stop a waiting broker
+
+Press **Ctrl+C** (or Ctrl+Break) in its window. The run ends as an ERROR,
+`Termination: interrupted`, writes its artifacts and exits with code 2. If an
+initiator is logged on, the broker sends it a Logout first; before a Logon
+there is no session and so no Logout.
+
+- Ctrl+C also reaches PowerShell, which stops a script, or the rest of a line
+  with several commands. The exit code a wrapper script or a CI step reports
+  can then be its own. `summary.json` in the run's directory has the verdict.
+- **Closing the console window is not the same.** Windows gives the program a
+  few seconds and then ends it: the artifacts may be incomplete, a Logout may
+  not be sent, and the exit code may not be 2.

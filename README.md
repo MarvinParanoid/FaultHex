@@ -190,7 +190,10 @@ What a verdict does **not** say:
 | Platform | Build | Kit |
 |---|---|---|
 | Linux x86_64 | GCC ≥ 14 or Clang ≥ 19 (with libstdc++ from GCC ≥ 14), tested in CI on Ubuntu 24.04 | `faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz`: links the system's glibc and libstdc++ dynamically, so it needs versions at least as new as those it was built against; the release notes state them |
-| Windows x64 | Visual Studio 2022 17.14+ (MSVC 19.44), tested in CI on Windows Server 2025 | `faulthex-0.2.0-alpha.1-windows-x86_64.zip`: static C runtime, no redistributable needed |
+| Windows x64 | Visual Studio 2022 17.14+ (MSVC 19.44 or newer), tested in CI on GitHub's `windows-2025` image, whose toolset changes over time | `faulthex-0.2.0-alpha.1-windows-x86_64.zip`: static C runtime, no redistributable needed |
+
+`BUILD-INFO.txt` in a kit names the compiler and toolset that kit was built
+with.
 
 FIX 4.4 only, with the QuickFIX FIX 4.4 dictionary and validation always on.
 Loopback only.
@@ -199,15 +202,22 @@ Loopback only.
 
 **From a kit:** extract the archive and run `bin/faulthex` from it. The kit
 can be moved as a whole; `faulthex` finds its dictionary relative to its own
-location. Verify the download first:
+location. Verify the download first. A release has one `SHA256SUMS` for all
+its archives; `--ignore-missing` skips the ones you did not download:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ```powershell
-Get-FileHash faulthex-0.2.0-alpha.1-windows-x86_64.zip -Algorithm SHA256
+$Zip = 'faulthex-0.2.0-alpha.1-windows-x86_64.zip'
+$Expected = (Select-String -LiteralPath SHA256SUMS -SimpleMatch "  $Zip").Line.Split(' ')[0]
+(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -eq $Expected
 ```
+
+The first prints the archive's name and `OK`, the second `True`. A matching
+sum means the archive is the one the sum was published for. It is not a
+signature: it does not prove who published it.
 
 **From source:**
 
@@ -245,8 +255,9 @@ presets, the test gates and how to build a distribution kit are in
   including QuickFIX's raw message logs.
 - **QuickFIX races internally.** The data races ThreadSanitizer reports inside
   QuickFIX are not fixed; a teardown crash it caused is patched.
-- **Windows:** closing the console window gives a `serve` run only a few
-  seconds to write its artifacts; prefer Ctrl+C. Four journal tests that need
+- **Windows:** end a waiting `serve` with Ctrl+C or Ctrl+Break. Closing the
+  console window leaves it only the few seconds Windows allows, so its
+  artifacts and exit code are not guaranteed. Four journal tests that need
   a POSIX FIFO are skipped on Windows.
 - **Linux kit:** built on one distribution; not a universal Linux binary.
 
