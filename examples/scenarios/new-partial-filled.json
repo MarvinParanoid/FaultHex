@@ -1,0 +1,14 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "new-partial-filled",
+  "description": "New, then 40 @ 100.00, then the rest @ 101.00 half a second later.",
+  "orders": [
+    { "id": "o1",
+      "match": { "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 500 },
+        { "trade": { "qty": "rest", "px": "101.00" }, "after_ms": 500 }
+      ] }
+  ]
+}

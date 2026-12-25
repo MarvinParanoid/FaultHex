@@ -1,0 +1,14 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-venue-cancel",
+  "description": "Buy 100 Limit, ack, 40 @ 10.00, then an unsolicited cancel of the rest. The Canceled report has no LastQty, as FIX 4.4 allows; the client must not book a second execution.",
+  "orders": [
+    { "id": "t08u",
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "10.00" }, "after_ms": 400 },
+        { "cancel": { "text": "venue cancel of remaining quantity" }, "after_ms": 400 }
+      ] }
+  ]
+}

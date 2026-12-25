@@ -1,0 +1,197 @@
+# Scenarios: a declarative broker for `faulthex serve`
+
+The `scenario` profile of `faulthex serve` makes the simulated broker follow
+a script you write: which orders it expects, and what it does with each one,
+step by step: acknowledge, execute in parts, reject, hold, cancel, expire,
+with delays between steps. The broker works out every FIX field itself:
+order and execution ids, CumQty, LeavesQty, AvgPx and the statuses. A
+scenario never writes FIX fields.
+
+Everything about the session (the loopback acceptor, CompIDs, sequence
+numbers, Logon checks, artifacts) is as described in [serve.md](serve.md).
+Only synthetic sessions on the local machine are in scope.
+
+## Running one
+
+A scenario run takes two files: a configuration whose profile is
+`scenario`, and the scenario itself.
+
+```sh
+faulthex scenario validate new-partial-filled.json --config serve-scenario.json
+faulthex serve --config serve-scenario.json --scenario new-partial-filled.json --out run1
+```
+
+The examples are in `examples/scenarios/` in the sources and in
+`share/doc/faulthex/examples/scenarios/` in a kit. `serve-scenario.json` is
+a configuration for them; change `listen_port`, `sender_comp_id` and
+`target_comp_id` to what your initiator uses.
+
+The configuration of the scenario profile names the profile only, and has
+three timeouts:
+
+```json
+"profile": { "name": "scenario" },
+"timeouts_seconds": { "logon": 600, "scenario": 600, "logout": 60 }
+```
+
+| Timeout    | Counts from                     | Ends when                                  |
+|------------|---------------------------------|--------------------------------------------|
+| `logon`    | the start                       | the initiator's Logon is accepted          |
+| `scenario` | the accepted Logon              | every script has finished its last step    |
+| `logout`   | the broker's Logout             | the initiator answers it                   |
+
+`faulthex scenario validate` checks a file without listening or writing
+anything. With `--config` it also checks the timeouts. Every problem is
+reported with its JSON path, for example
+`$.orders[0].steps[2].trade.qty: error: trades add up to 120, above the
+matched order qty 100`. Exit codes: 0 valid (warnings may be printed), 2 a
+file cannot be read, 64 invalid. `faulthex serve --scenario` runs the same
+validation before it listens.
+
+## The file
+
+```json
+{
+  "schema": "faulthex.scenario/1",
+  "name": "new-partial-filled",
+  "description": "New, then 40 @ 100.00, then the rest @ 101.00.",
+  "orders": [
+    { "id": "o1",
+      "match": { "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 500 },
+        { "trade": { "qty": "rest", "px": "101.00" }, "after_ms": 500 }
+      ] }
+  ],
+  "unmatched_orders": "reject",
+  "on_unexpected": "reject",
+  "end": { "after_last_step_ms": 1000, "logout": "broker" }
+}
+```
+
+Unknown keys are refused, and so are duplicate keys. Quantities and prices
+are decimal strings (`"100"`, `"100.50"`), never JSON numbers, so nothing is
+rounded on the way in.
+
+| Key                | Required | Meaning                                                              |
+|--------------------|----------|----------------------------------------------------------------------|
+| `schema`           | yes      | `"faulthex.scenario/1"`                                              |
+| `name`             | yes      | 1–64 characters: letters, digits, `-`, `_`, `.`                      |
+| `description`      | no       | text for people, printable ASCII, up to 1024 characters              |
+| `orders`           | yes      | 1–64 scripts, one per order the broker expects                       |
+| `unmatched_orders` | no       | `reject` (default) or `end_run`: an order no free script takes      |
+| `on_unexpected`    | no       | `reject` (default) or `end_run`: an application message the scenario does not handle |
+| `end`              | no       | `after_last_step_ms` (default 1000) and `logout`: `broker` (default) or `await_initiator` |
+
+### Scripts
+
+Each script has an `id` (up to 32 characters), an optional `match`, and
+1–32 `steps`.
+
+A received NewOrderSingle is bound to the **first** script, in file order,
+that has no order yet and whose `match` it satisfies. `match` takes any of
+`side` (`buy`, `sell`), `ord_type` (`market`, `limit`), `symbol`, `qty`,
+`limit_px` and `tif` (`day`, `gtc`, `ioc`, `fok`; an order without
+TimeInForce is `day`). A missing criterion matches any value. When an
+earlier script would take every order a later one takes, validation warns:
+put narrower scripts first.
+
+An order no free script takes is answered with an ExecutionReport Rejected
+(OrdRejReason 99, Text `no_matching_script`). With
+`"unmatched_orders": "end_run"` the broker then also ends the run.
+
+### Steps
+
+Each step is one action, with an optional `after_ms` (0–600000) and an
+optional `label`. `after_ms` counts from the moment the previous step
+completed; the first step counts from the order's arrival.
+
+| Step                                    | Report sent                                   |
+|-----------------------------------------|-----------------------------------------------|
+| `{ "ack": {} }`                         | ExecType New, OrdStatus New                   |
+| `{ "trade": { "qty": Q, "px": P } }`    | ExecType Trade, Partially Filled or Filled    |
+| `{ "reject": { "reason": R, "text": T } }` | ExecType Rejected; only as the first step  |
+| `{ "cancel": { "text": T } }`           | ExecType Canceled: an unsolicited cancel of the rest |
+| `{ "expire": {} }`                      | ExecType Expired                              |
+| `{ "hold": {} }`                        | none: the order stays working until the run ends |
+
+- `qty` is a quantity or `"rest"` (what is left of the order). `px` is a
+  price or `"limit"` (the order's limit price, for limit orders only).
+- `reason` is one of `broker_option` (0), `unknown_symbol` (1),
+  `exchange_closed` (2), `order_exceeds_limit` (3), `too_late_to_enter` (4),
+  `duplicate_order` (6), `unsupported_order_characteristic` (11),
+  `incorrect_quantity` (13), `other` (99, the default). The number is the
+  OrdRejReason (103) sent.
+- `text` (up to 128 characters) goes into Text (58).
+
+The rules of a script, checked before anything runs:
+
+- an order is acknowledged once, by the first step, before any trade; a
+  reject replaces the acknowledgement;
+- trades never add up to more than the matched `qty`;
+- nothing follows a reject, cancel or expire;
+- a script ends the order: with a fill of the rest, or with hold, cancel or
+  expire;
+- the delays fit in the configured `scenario` timeout.
+
+## What the broker computes
+
+- **CumQty, LeavesQty** from the trades. A cancel or an expire sets
+  LeavesQty to 0 and keeps CumQty and AvgPx; its report carries no LastQty.
+- **AvgPx** at six decimals, rounded half up, from the exact executed
+  notional, in integers only: 40 @ 100.00 and 60 @ 101.00 give
+  `100.600000`. Quantities up to 10^12.
+- **OrderQty, Side, Symbol, ClOrdID** as the order gave them, on every
+  report. Price (44) is echoed for a limit order.
+
+Every report is checked before it is sent (identities, quantities, status
+and ExecType agree, AvgPx present, LastQty and LastPx on trades only). A
+report that fails the check is not sent, and the run ends with ERROR.
+
+## Other messages
+
+- A cancel request (F) or a cancel/replace request (G) is answered with an
+  OrderCancelReject (35=9): CxlRejResponseTo 1 or 2, CxlRejReason 1 for an
+  unknown order, 0 for one that is already done. Orders are never canceled
+  or replaced on request in this version.
+- Any other application message is answered with a BusinessMessageReject,
+  and handled as `on_unexpected` says.
+- A repeated ClOrdID for an order the broker already holds is ignored when
+  it is the same order, and rejected (OrdRejReason 6) when it differs.
+- PossDup and PossResend orders are recorded and not acted on.
+
+## Verdicts and artifacts
+
+A scenario run reports, as every serve run does:
+
+- **Simulator result**: PASS when every script completed and every report
+  was handed to the session; ERROR when the run could not finish (timeout,
+  lost connection, a report not sent); FAIL when the broker's own book
+  broke an invariant.
+- **External business verdict**: always NOT EVALUATED. serve sees what it
+  sent, not what your application did with it.
+
+An explicit `reject` in a script is the scenario's outcome, not a FAIL.
+
+Besides the artifacts of [serve.md](serve.md), the run directory holds:
+
+| File                | Contents                                                      |
+|---------------------|---------------------------------------------------------------|
+| `scenario.json`     | the scenario as understood, defaults made explicit            |
+| `broker_state.json` | every order the broker held at the end: quantities, AvgPx, executed notional, status, ExecIDs |
+
+`summary.json` adds `broker_scenario` (completed or not), `scripts` (each
+step with its planned and actual time and how late it was),
+`unmatched_orders`, `unexpected`, and under `session` the
+`session_rejects`: every session-level Reject the broker's FIX engine sent
+or received, with its reason, the tag and the message it refers to. When the
+engine refuses an incoming order before the broker sees it, the run says so
+instead of reporting a missing order.
+
+## Limits of this version
+
+- No assertions on the initiator's behaviour: a scenario drives the broker,
+  it does not judge the client.
+- No cancel or replace on request, no trade corrections, no market data.
+- One initiator, one session, loopback only.

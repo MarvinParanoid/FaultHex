@@ -1,0 +1,10 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "two-sequential-orders",
+  "description": "The first order is filled, the second is partially filled and held. States are independent.",
+  "orders": [
+    { "id": "first",  "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } } ] },
+    { "id": "second", "steps": [ { "ack": {} }, { "trade": { "qty": "10", "px": "99.50" }, "after_ms": 200 }, { "hold": {} } ] }
+  ],
+  "end": { "after_last_step_ms": 5000 }
+}

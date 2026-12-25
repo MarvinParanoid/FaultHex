@@ -187,6 +187,13 @@ file(GLOB patches RELATIVE "${SOURCE_DIR}/cmake/patches/quickfix" "${SOURCE_DIR}
 foreach(patch IN LISTS patches)
   list(APPEND expected "share/doc/faulthex/quickfix-patches/${patch}")
 endforeach()
+# The scenario profile's reference and examples (M1.1, F-M24), from one list.
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexScenarioExamples.cmake")
+list(APPEND expected "share/doc/faulthex/${FAULTHEX_SCENARIO_DOC}"
+  "share/doc/faulthex/examples/scenarios/${FAULTHEX_SCENARIO_CONFIG_EXAMPLE}")
+foreach(example IN LISTS FAULTHEX_SCENARIO_EXAMPLES)
+  list(APPEND expected "share/doc/faulthex/examples/scenarios/${example}")
+endforeach()
 list(SORT expected)
 
 file(GLOB_RECURSE staged LIST_DIRECTORIES false RELATIVE "${kit}" "${kit}/*")

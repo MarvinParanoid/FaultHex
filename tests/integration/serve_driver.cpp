@@ -2,8 +2,10 @@
 // process. Test-only: never installed, never started by serve.
 //
 //   faulthex_serve_driver config FILE [--logout-timeout S] [--session-only HOLD]
+//                                     [--profile scenario]
 //       Writes a serve configuration for a free loopback port: new-then-fill,
-//       or session-only holding the session HOLD seconds.
+//       session-only holding the session HOLD seconds, or the scenario
+//       profile (M1.1; the scenario file is given to serve separately).
 //
 //   faulthex_serve_driver drive --scenario NAME --run DIR --work DIR --dictionary FILE
 //       Reads the output of `faulthex serve` on stdin (a pipe). When serve
@@ -21,7 +23,10 @@
 //       sequence-mismatch (a persistent initiator logs on with MsgSeqNum 5:
 //       refused, ERROR); session-only-mismatch (the same against the
 //       session-only profile); resend-first (the run's first order carries
-//       PossResend=Y: not executed, not refused, ERROR).
+//       PossResend=Y: not executed, not refused, ERROR);
+//       scenario-partial-fill (M1.1: against the example scenario
+//       new-partial-filled.json, a Market Buy 100 answered with New, 40 @
+//       100.00 and 60 @ 101.00, AvgPx 100.600000; PASS).
 //
 // It reads stdin to the end whatever happens, so serve never writes into a
 // closed pipe. The CLI's own exit code is checked by the caller.
@@ -117,9 +122,12 @@ int write_config(std::span<char *> args) {
   }
   int logout_timeout = 30;
   int hold = 0;
+  bool scenario_profile = false;
   for (std::size_t i = 1; i + 1 < args.size(); i += 2) {
     const std::string_view flag{args[i]};
-    if (flag == "--logout-timeout") {
+    if (flag == "--profile" && std::string_view{args[i + 1]} == "scenario") {
+      scenario_profile = true;
+    } else if (flag == "--logout-timeout") {
       logout_timeout = std::stoi(args[i + 1]);
     } else if (flag == "--session-only") {
       hold = std::stoi(args[i + 1]);
@@ -149,6 +157,10 @@ int write_config(std::span<char *> args) {
   if (hold > 0) {
     document["profile"] = {{"name", "session-only"}, {"hold_seconds", hold}};
     document["timeouts_seconds"] = {{"logon", 60}, {"logout", logout_timeout}};
+  }
+  if (scenario_profile) {
+    document["profile"] = {{"name", "scenario"}};
+    document["timeouts_seconds"] = {{"logon", 60}, {"scenario", 60}, {"logout", logout_timeout}};
   }
   std::ofstream(std::filesystem::path{args[0]}) << document.dump(2) << '\n';
   return 0;
@@ -480,6 +492,82 @@ int drive_resend_first(const DriveArgs &args) {
   return checks.report();
 }
 
+/// scenario-partial-fill (M1.1): the example new-partial-filled.json. The
+/// initiator reads the three reports itself and checks every quantity and
+/// the six-decimal AvgPx; the broker logs out when the scenario is done.
+int drive_scenario_partial_fill(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::vector<FIX::Message> received;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start();
+    checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
+    auto order = faulthex::test::synthetic_order("SYN-ORD-0301", "SYNX", "100");
+    order.removeField(FIX::FIELD::TimeInForce);
+    order.removeField(FIX::FIELD::ExecInst);
+    checks.expect(initiator.send(order), "the order was sent");
+    checks.expect(initiator.wait_app(3, kWait), "three reports arrived");
+    while (next_line(transcript)) { // serve logs out when the scenario is done
+    }
+    received = initiator.received();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(received.size(), std::size_t{3}, "reports received");
+  if (received.size() == 3) {
+    struct Want {
+      const char *exec_type, *status, *last_qty, *last_px, *cum, *leaves, *avg;
+    };
+    const Want want[] = {{"0", "0", "<absent>", "<absent>", "0", "100", "0.000000"},
+                         {"F", "1", "40", "100.00", "40", "60", "100.000000"},
+                         {"F", "2", "60", "101.00", "100", "0", "100.600000"}};
+    for (std::size_t i = 0; i < 3; ++i) {
+      const auto &m = received[i];
+      const auto &w = want[i];
+      const auto at = [&](int tag) { return tag_text(m, tag); };
+      checks.equal(at(35), std::string{"8"}, std::format("report {} 35", i));
+      checks.equal(at(150), std::string{w.exec_type}, std::format("report {} 150", i));
+      checks.equal(at(39), std::string{w.status}, std::format("report {} 39", i));
+      checks.equal(at(32), std::string{w.last_qty}, std::format("report {} 32", i));
+      checks.equal(at(31), std::string{w.last_px}, std::format("report {} 31", i));
+      checks.equal(at(14), std::string{w.cum}, std::format("report {} 14", i));
+      checks.equal(at(151), std::string{w.leaves}, std::format("report {} 151", i));
+      checks.equal(at(6), std::string{w.avg}, std::format("report {} 6", i));
+      checks.equal(at(11), std::string{"SYN-ORD-0301"}, std::format("report {} 11", i));
+      checks.equal(at(38), std::string{"100"}, std::format("report {} 38", i));
+    }
+  }
+  for (const char *line : {"Mode: serve", "Profile: scenario", "Simulator result: PASS",
+                           "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    checks.equal(summary.at("status").get<std::string>(), std::string{"pass"}, "summary status");
+    checks.equal(summary.at("profile").get<std::string>(), std::string{"scenario"}, "profile");
+    checks.equal(summary.at("broker_scenario").at("outcome").get<std::string>(), std::string{"completed"},
+                 "broker scenario");
+    checks.equal(summary.at("external_business").at("status").get<std::string>(), std::string{"not_evaluated"},
+                 "external_business");
+  }
+  try {
+    std::ifstream in(args.run / "broker_state.json");
+    const auto state = json::parse(in);
+    checks.equal(state.at("orders").size(), std::size_t{1}, "broker_state orders");
+    checks.equal(state.at("orders").at(0).at("avg_px").get<std::string>(), std::string{"100.600000"},
+                 "broker_state avg_px");
+    checks.equal(state.at("orders").at(0).at("status").get<std::string>(), std::string{"Filled"},
+                 "broker_state status");
+  } catch (const std::exception &e) {
+    checks.expect(false, std::format("broker_state.json readable: {}", e.what()));
+  }
+  return checks.report();
+}
+
 int drive(std::span<char *> raw) {
   const auto args = parse_drive(raw);
   if (!args) {
@@ -500,6 +588,9 @@ int drive(std::span<char *> raw) {
   }
   if (args->scenario == "resend-first") {
     return drive_resend_first(*args);
+  }
+  if (args->scenario == "scenario-partial-fill") {
+    return drive_scenario_partial_fill(*args);
   }
   const auto s = scenario(args->scenario);
   if (!s) {

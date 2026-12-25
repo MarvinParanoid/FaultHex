@@ -21,6 +21,20 @@ if(NOT rc STREQUAL "0")
   message(FATAL_ERROR "install failed (${rc}):\n${out}\n${err}")
 endif()
 
+# The scenario profile's reference and every listed example (M1.1, F-M24),
+# byte for byte the sources'.
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexScenarioExamples.cmake")
+foreach(example ${FAULTHEX_SCENARIO_CONFIG_EXAMPLE} ${FAULTHEX_SCENARIO_EXAMPLES})
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${SOURCE_DIR}/examples/scenarios/${example}"
+                          "${PREFIX}/${DOCDIR}/examples/scenarios/${example}" RESULT_VARIABLE same)
+  if(NOT same STREQUAL "0")
+    message(FATAL_ERROR "the kit has no examples/scenarios/${example}, or it differs from the source")
+  endif()
+endforeach()
+if(NOT EXISTS "${PREFIX}/${DOCDIR}/${FAULTHEX_SCENARIO_DOC}")
+  message(FATAL_ERROR "the kit has no ${DOCDIR}/${FAULTHEX_SCENARIO_DOC}")
+endif()
+
 foreach(path "${BINDIR}/faulthex${EXE_SUFFIX}" "${DATADIR}/faulthex/FIX44.xml" "${DOCDIR}/serve.md"
              "${DOCDIR}/examples/serve/new-then-fill.json" "${DOCDIR}/examples/serve/session-only.json")
   if(NOT EXISTS "${PREFIX}/${path}")

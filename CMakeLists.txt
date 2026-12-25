@@ -151,6 +151,12 @@ install(DIRECTORY cmake/patches/quickfix/
 install(FILES docs/quickstart.md docs/serve.md docs/order-model.md DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT faulthex)
 install(FILES examples/serve/new-then-fill.json examples/serve/session-only.json
   DESTINATION "${CMAKE_INSTALL_DOCDIR}/examples/serve" COMPONENT faulthex)
+# The scenario profile (M1.1): its reference and examples, from one list.
+include(FaultHexScenarioExamples)
+install(FILES "docs/${FAULTHEX_SCENARIO_DOC}" DESTINATION "${CMAKE_INSTALL_DOCDIR}" COMPONENT faulthex)
+list(TRANSFORM FAULTHEX_SCENARIO_EXAMPLES PREPEND "examples/scenarios/" OUTPUT_VARIABLE _faulthex_scenario_files)
+install(FILES "examples/scenarios/${FAULTHEX_SCENARIO_CONFIG_EXAMPLE}" ${_faulthex_scenario_files}
+  DESTINATION "${CMAKE_INSTALL_DOCDIR}/examples/scenarios" COMPONENT faulthex)
 
 # BUILD-INFO.txt of a distribution kit (cmake/FaultHexPackage.cmake): what
 # this configuration knows. The packaging step fills in the source revision

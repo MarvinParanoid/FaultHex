@@ -1,0 +1,10 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "market-buy-fill",
+  "description": "Market Buy, acknowledged and filled in full at 100.00.",
+  "orders": [
+    { "id": "buy",
+      "match": { "side": "buy", "ord_type": "market" },
+      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } } ] }
+  ]
+}

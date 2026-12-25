@@ -1,0 +1,18 @@
+{
+  "session": {
+    "begin_string": "FIX.4.4",
+    "sender_comp_id": "SIM_BROKER",
+    "target_comp_id": "SIM_INITIATOR",
+    "listen_port": 19877,
+    "allow_user_defined_fields": true,
+    "check_latency": true
+  },
+  "profile": {
+    "name": "scenario"
+  },
+  "timeouts_seconds": {
+    "logon": 600,
+    "scenario": 600,
+    "logout": 60
+  }
+}

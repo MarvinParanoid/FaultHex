@@ -276,3 +276,6 @@ set_tests_properties(cli.version_reports_patch_stack PROPERTIES
   PASS_REGULAR_EXPRESSION "quickfix patch ${FAULTHEX_QUICKFIX_PATCH_RANGE} \\(${FAULTHEX_QUICKFIX_PATCH_COUNT} patches, stack ${FAULTHEX_QUICKFIX_PATCH_STACK_SHA256}\\)"
   TIMEOUT 30
 )
+
+# F-M24 (M1.1): the scenario examples, checked from the archive.
+include("${CMAKE_CURRENT_SOURCE_DIR}/KitScenarios.cmake")
