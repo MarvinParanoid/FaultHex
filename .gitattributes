@@ -12,3 +12,7 @@ cmake/patches/** -text -whitespace
 /THIRD_PARTY_NOTICES.md text eol=lf
 /docs/*.md text eol=lf
 /examples/** text eol=lf
+
+# A scenario's SHA-256 is taken over the file's bytes: test scenarios have LF
+# line endings everywhere, so that the same file has the same hash on Windows.
+/tests/data/scenarios/** text eol=lf
