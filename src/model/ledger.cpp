@@ -1,5 +1,6 @@
 #include "faulthex/model/ledger.hpp"
 
+#include <algorithm>
 #include <format>
 #include <limits>
 #include <string>
@@ -50,7 +51,8 @@ bool same_execution(const ExecutionReport &a, const ExecutionReport &b) noexcept
       && a.exec_type == b.exec_type && a.ord_status == b.ord_status && a.order_qty == b.order_qty
       && a.last_qty == b.last_qty && a.last_px == b.last_px && a.cum_qty == b.cum_qty
       && a.leaves_qty == b.leaves_qty && a.avg_px == b.avg_px && a.symbol == b.symbol
-      && a.side == b.side;
+      && a.side == b.side && a.avg_px6 == b.avg_px6 && a.price == b.price
+      && a.ord_rej_reason == b.ord_rej_reason && a.text == b.text;
 }
 
 } // namespace
@@ -121,8 +123,13 @@ BrokerLedger::BrokerLedger(OrderIdentity identity, OrderAdmission admission)
     : identity_(std::move(identity)),
       admission_(std::move(admission)) {}
 
+BrokerLedger::BrokerLedger(Book) : book_mode_(true) {}
+
 std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder &order) {
   const std::lock_guard lock(mutex_);
+  if (book_mode_) {
+    return fail(LedgerErrorKind::unsupported_order, "a book ledger opens orders with open()");
+  }
   if (state_.order_accepted) {
     return fail(
         LedgerErrorKind::duplicate_order,
@@ -160,6 +167,10 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
       .symbol = order.symbol,
       .side = order.side,
       .poss_dup = false,
+      .avg_px6 = std::nullopt,
+      .price = std::nullopt,
+      .ord_rej_reason = std::nullopt,
+      .text = {},
   };
   // `issued_` is the register of execution identities this broker has spent,
   // and it is the only one: the report goes on the books before the books
@@ -186,6 +197,9 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::accept(const NewOrder 
 std::expected<ExecutionReport, LedgerError>
 BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px) {
   const std::lock_guard lock(mutex_);
+  if (book_mode_) {
+    return fail(LedgerErrorKind::unsupported_order, "a book ledger executes with execute()");
+  }
   if (!state_.order_accepted) {
     return fail(LedgerErrorKind::unknown_order, "no order has been accepted");
   }
@@ -245,6 +259,10 @@ BrokerLedger::record_trade(std::string exec_id, Quantity last_qty, Price last_px
       .symbol = state_.symbol,
       .side = order_.side,
       .poss_dup = false,
+      .avg_px6 = std::nullopt,
+      .price = std::nullopt,
+      .ord_rej_reason = std::nullopt,
+      .text = {},
   };
 
   // Spending the identity is the commit point. It cannot fail here -- the
@@ -283,6 +301,247 @@ BrokerLedger::reissue(const std::string &exec_id) const {
 BrokerSnapshot BrokerLedger::snapshot() const {
   const std::lock_guard lock(mutex_);
   return state_; // owned copy, by design
+}
+
+// ---------------------------------------------------------------------------
+// BrokerLedger: the book (scenario profile, M1.1)
+// ---------------------------------------------------------------------------
+//
+// Every action has the same shape, and the shape is the contract:
+//
+//   1. find the order;
+//   2. identity: the ExecID must be unspent (an identity question is
+//      answered before a state question, as on the single-order path);
+//   3. state: the action must be allowed from the order's status;
+//   4. arithmetic on a copy, every step checked;
+//   5. commit: spend the identity, then replace the order's state whole.
+//
+// Nothing is written before step 5, so a refused action leaves the book
+// exactly as it was.
+
+namespace {
+
+ExecutionReport report_of(const BookOrder &order, std::string exec_id, ExecType type) {
+  return ExecutionReport{
+      .order_id = order.order_id,
+      .cl_ord_id = order.cl_ord_id,
+      .exec_id = std::move(exec_id),
+      .exec_type = type,
+      .ord_status = order.status,
+      .order_qty = order.order_qty,
+      .last_qty = std::nullopt,
+      .last_px = std::nullopt,
+      .cum_qty = order.cum_qty,
+      .leaves_qty = order.leaves_qty,
+      .avg_px = Price{},
+      .symbol = order.symbol,
+      .side = order.side,
+      .poss_dup = false,
+      .avg_px6 = order.avg_px6,
+      .price = order.price,
+      .ord_rej_reason = std::nullopt,
+      .text = {},
+  };
+}
+
+std::unexpected<LedgerError> not_from(const BookOrder &order, std::string_view action) {
+  if (is_terminal(order.status)) {
+    return fail(LedgerErrorKind::order_closed,
+                std::format("{} is {}; nothing can {} it", order.order_id, to_string(order.status), action));
+  }
+  return fail(LedgerErrorKind::invalid_transition,
+              std::format("{} is {}; it cannot {} from there", order.order_id, to_string(order.status), action));
+}
+
+} // namespace
+
+std::expected<BookOrder *, LedgerError> BrokerLedger::book_order(const std::string &order_id) {
+  if (!book_mode_) {
+    return fail(LedgerErrorKind::unsupported_order, "not a book ledger");
+  }
+  const auto found = std::ranges::find_if(book_, [&](const BookOrder &o) { return o.order_id == order_id; });
+  if (found == book_.end()) {
+    return fail(LedgerErrorKind::unknown_order, std::format("no order {}", order_id));
+  }
+  return &*found;
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::commit(BookOrder &order, BookOrder next,
+                                                                 ExecutionReport report) {
+  if (!issued_.emplace(report.exec_id, report).second) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", report.exec_id));
+  }
+  next.exec_ids.push_back(report.exec_id);
+  order = std::move(next);
+  return report;
+}
+
+std::expected<void, LedgerError> BrokerLedger::open(const NewOrder &order, std::string order_id) {
+  const std::lock_guard lock(mutex_);
+  if (!book_mode_) {
+    return fail(LedgerErrorKind::unsupported_order, "not a book ledger");
+  }
+  if (order.cl_ord_id.empty() || order.symbol.empty() || order_id.empty()) {
+    return fail(LedgerErrorKind::unsupported_order, "ClOrdID, Symbol and OrderID must not be empty");
+  }
+  if (order.order_qty <= 0 || order.order_qty > kMaxAverageQty) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("order quantity {} is outside 1..{}", order.order_qty, kMaxAverageQty));
+  }
+  for (const auto &held : book_) {
+    if (held.cl_ord_id == order.cl_ord_id) {
+      return fail(LedgerErrorKind::duplicate_order, std::format("already holding {}", order.cl_ord_id));
+    }
+    if (held.order_id == order_id) {
+      return fail(LedgerErrorKind::duplicate_order, std::format("OrderID {} is in use", order_id));
+    }
+  }
+  book_.push_back(BookOrder{
+      .order_id = std::move(order_id),
+      .cl_ord_id = order.cl_ord_id,
+      .symbol = order.symbol,
+      .side = order.side,
+      .ord_type = order.ord_type,
+      .price = order.price,
+      .order_qty = order.order_qty,
+      .cum_qty = 0,
+      .leaves_qty = order.order_qty,
+      .executed_cost = 0,
+      .avg_px6 = PriceE6{},
+      .status = OrdStatus::PendingNew,
+      .executions = 0,
+      .exec_ids = {},
+  });
+  return {};
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::acknowledge(const std::string &order_id,
+                                                                     std::string exec_id) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  if (current.status != OrdStatus::PendingNew) {
+    return not_from(current, "acknowledge");
+  }
+  BookOrder next = current;
+  next.status = OrdStatus::New;
+  auto report = report_of(next, std::move(exec_id), ExecType::New);
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::execute(const std::string &order_id, std::string exec_id,
+                                                                 Quantity last_qty, Price last_px) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  if (current.status != OrdStatus::New && current.status != OrdStatus::PartiallyFilled) {
+    return not_from(current, "execute");
+  }
+  if (last_qty <= 0 || last_px.scaled() <= 0) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("{} @ {} is not a positive execution", last_qty, last_px.to_string()));
+  }
+  const auto executed = checked_add(current.cum_qty, last_qty);
+  if (!executed) {
+    return std::unexpected(executed.error());
+  }
+  if (*executed > current.order_qty) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("executing {} would exceed the ordered {}", *executed, current.order_qty));
+  }
+  const auto cost = add_cost(current.executed_cost, last_qty, last_px);
+  if (!cost) {
+    return std::unexpected(cost.error());
+  }
+  const auto avg = average_price_6(*cost, *executed);
+  if (!avg) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("no six-decimal average price for {} over {}", *cost, *executed));
+  }
+  BookOrder next = current;
+  next.cum_qty = *executed;
+  next.leaves_qty = current.order_qty - *executed;
+  next.executed_cost = *cost;
+  next.avg_px6 = *avg;
+  next.status = next.leaves_qty == 0 ? OrdStatus::Filled : OrdStatus::PartiallyFilled;
+  next.executions += 1;
+  auto report = report_of(next, std::move(exec_id), ExecType::Trade);
+  report.last_qty = last_qty;
+  report.last_px = last_px;
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::reject(const std::string &order_id, std::string exec_id,
+                                                                int ord_rej_reason, std::string text) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  if (current.status != OrdStatus::PendingNew) {
+    return not_from(current, "reject");
+  }
+  BookOrder next = current;
+  next.status = OrdStatus::Rejected;
+  next.leaves_qty = 0; // nothing executed, nothing left working
+  auto report = report_of(next, std::move(exec_id), ExecType::Rejected);
+  report.ord_rej_reason = ord_rej_reason;
+  report.text = std::move(text);
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::close_open(const std::string &order_id, std::string exec_id,
+                                                                    ExecType type, std::string text) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  const bool canceling = type == ExecType::Canceled;
+  if (current.status != OrdStatus::New && current.status != OrdStatus::PartiallyFilled) {
+    return not_from(current, canceling ? "cancel" : "expire");
+  }
+  BookOrder next = current;
+  next.status = canceling ? OrdStatus::Canceled : OrdStatus::Expired;
+  next.leaves_qty = 0; // what was executed stays executed, at the same AvgPx
+  auto report = report_of(next, std::move(exec_id), type);
+  report.text = std::move(text);
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::cancel(const std::string &order_id, std::string exec_id,
+                                                                std::string text) {
+  return close_open(order_id, std::move(exec_id), ExecType::Canceled, std::move(text));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::expire(const std::string &order_id,
+                                                                std::string exec_id) {
+  return close_open(order_id, std::move(exec_id), ExecType::Expired, {});
+}
+
+BookSnapshot BrokerLedger::book() const {
+  const std::lock_guard lock(mutex_);
+  return BookSnapshot{.orders = book_};
 }
 
 // ---------------------------------------------------------------------------

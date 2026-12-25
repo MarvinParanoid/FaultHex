@@ -70,8 +70,40 @@ using Notional = std::int64_t;
 /// intermediate type, so it means the same thing on every compiler.
 [[nodiscard]] std::optional<Price> average_price(Notional cost, std::int64_t qty) noexcept;
 
+/// An average price at six decimal places, as the scenario profile reports
+/// AvgPx (decision D-02). Legacy profiles keep two decimals; nothing else in
+/// the model uses this type.
+class PriceE6 {
+public:
+  static constexpr std::int64_t kScale = 1'000'000;
+  constexpr PriceE6() = default;
+  static constexpr PriceE6 from_micros(std::int64_t micros) noexcept {
+    PriceE6 p;
+    p.micros_ = micros;
+    return p;
+  }
+  [[nodiscard]] constexpr std::int64_t micros() const noexcept { return micros_; }
+  /// Always six fractional digits: "100.600000".
+  [[nodiscard]] std::string to_string() const;
+  friend constexpr bool operator==(PriceE6, PriceE6) noexcept = default;
+
+private:
+  std::int64_t micros_{};
+};
+
+/// The largest cumulative quantity the six-decimal average is defined for.
+inline constexpr std::int64_t kMaxAverageQty = 1'000'000'000'000LL; ///< 10^12
+
+/// The exact average of `qty` units costing `cost`, rounded half-up to six
+/// decimals: q0 * 10^4 + round_half_up(r0 * 10^4 / qty), where q0 and r0 are
+/// the quotient and remainder of cost / qty (cost is in hundredths). Every
+/// step is checked int64 arithmetic; nothing if qty is not in 1..10^12, cost
+/// is negative, or the result does not fit.
+[[nodiscard]] std::optional<PriceE6> average_price_6(Notional cost, std::int64_t qty) noexcept;
+
 enum class Side : std::uint8_t {
-  Buy, ///< FIX 54=1
+  Buy,  ///< FIX 54=1
+  Sell, ///< FIX 54=2 (M1.1; the legacy profiles still refuse it)
 };
 
 /// The order types the fixture accepts (FIX 40).
@@ -80,23 +112,36 @@ enum class OrdType : std::uint8_t {
   Limit,  ///< 40=2: carries a limit price (44)
 };
 
-/// The subset of ExecType(150) the M0 fixture produces.
+/// The subset of ExecType(150) the fixture produces. Rejected, Canceled and
+/// Expired come from the scenario profile only (M1.1).
 enum class ExecType : std::uint8_t {
-  New,   ///< 150=0
-  Trade, ///< 150=F
+  New,      ///< 150=0
+  Trade,    ///< 150=F
+  Rejected, ///< 150=8
+  Canceled, ///< 150=4
+  Expired,  ///< 150=C
 };
 
 /// The subset of OrdStatus(39) the fixture produces.
 ///
-/// Filled is terminal for executions: once the whole quantity is executed no
-/// new execution is accepted (order_closed). Trade corrections and trade
-/// cancellations are not modelled.
+/// Filled, Rejected, Canceled and Expired are terminal: nothing more is
+/// executed (order_closed). Trade corrections and trade cancellations are
+/// not modelled.
 enum class OrdStatus : std::uint8_t {
-  PendingNew, ///< local only: the client has sent the order, nothing came back
+  PendingNew, ///< local only: received (broker) or sent (client), nothing reported yet
   New,        ///< 39=0
   PartiallyFilled, ///< 39=1
   Filled,     ///< 39=2
+  Rejected,   ///< 39=8 (scenario profile)
+  Canceled,   ///< 39=4 (scenario profile)
+  Expired,    ///< 39=C (scenario profile)
 };
+
+/// Whether no further execution can happen on an order in this status.
+[[nodiscard]] constexpr bool is_terminal(OrdStatus status) noexcept {
+  return status == OrdStatus::Filled || status == OrdStatus::Rejected || status == OrdStatus::Canceled
+      || status == OrdStatus::Expired;
+}
 
 [[nodiscard]] std::string_view to_string(Side side) noexcept;
 [[nodiscard]] std::string_view to_string(OrdType type) noexcept;
@@ -144,6 +189,11 @@ struct ExecutionReport {
   std::string symbol;               ///< 55
   Side side{Side::Buy};             ///< 54
   bool poss_dup{};                  ///< 43
+  // Scenario profile only (M1.1); absent on every legacy report.
+  std::optional<PriceE6> avg_px6{}; ///< 6 at six decimals; replaces avg_px on the wire when set
+  std::optional<Price> price{};     ///< 44, echoed from the order
+  std::optional<int> ord_rej_reason{}; ///< 103 on a Rejected report
+  std::string text{};               ///< 58, from the scenario; empty means absent
 
   friend bool operator==(const ExecutionReport &, const ExecutionReport &) = default;
 };
@@ -157,6 +207,7 @@ enum class LedgerErrorKind : std::uint8_t {
   conflicting_execution,  ///< same ExecID, different business content
   quantity_out_of_bounds, ///< negative, overflowing, or more than was ordered
   no_execution,           ///< asked about an execution that was never recorded
+  invalid_transition,     ///< an action the order's current status does not allow (M1.1)
 };
 
 struct LedgerError {

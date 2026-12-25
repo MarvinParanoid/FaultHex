@@ -84,6 +84,35 @@ std::optional<Price> average_price(Notional cost, std::int64_t qty) noexcept {
   return Price::from_scaled(quotient + (round_up ? 1 : 0));
 }
 
+std::optional<PriceE6> average_price_6(Notional cost, std::int64_t qty) noexcept {
+  if (qty <= 0 || qty > kMaxAverageQty || cost < 0) {
+    return std::nullopt;
+  }
+  // cost is in hundredths, the result in millionths: the factor is 10^4.
+  constexpr std::int64_t factor = PriceE6::kScale / Price::kScale;
+  constexpr std::int64_t max = std::numeric_limits<std::int64_t>::max();
+  const Notional quotient = cost / qty;
+  const Notional remainder = cost % qty;
+  if (quotient > max / factor) {
+    return std::nullopt;
+  }
+  const std::int64_t whole = quotient * factor;
+  // remainder < qty <= 10^12, so remainder * 10^4 < 10^16: no overflow.
+  const std::int64_t scaled = remainder * factor;
+  const std::int64_t fraction = scaled / qty;
+  const std::int64_t rest = scaled % qty;
+  // Half-up on the exact remainder, as in average_price.
+  const std::int64_t rounded = fraction + (rest != 0 && rest >= qty - rest ? 1 : 0);
+  if (whole > max - rounded) {
+    return std::nullopt;
+  }
+  return PriceE6::from_micros(whole + rounded);
+}
+
+std::string PriceE6::to_string() const {
+  return std::format("{}.{:06}", micros_ / kScale, micros_ % kScale);
+}
+
 std::string Price::to_string() const {
   return std::format("{}.{:02}", scaled_ / kScale, scaled_ % kScale);
 }
@@ -91,6 +120,7 @@ std::string Price::to_string() const {
 std::string_view to_string(Side side) noexcept {
   switch (side) {
   case Side::Buy: return "Buy";
+  case Side::Sell: return "Sell";
   }
   return "unknown";
 }
@@ -107,6 +137,9 @@ std::string_view to_string(ExecType type) noexcept {
   switch (type) {
   case ExecType::New:   return "New";
   case ExecType::Trade: return "Trade";
+  case ExecType::Rejected: return "Rejected";
+  case ExecType::Canceled: return "Canceled";
+  case ExecType::Expired: return "Expired";
   }
   return "unknown";
 }
@@ -117,6 +150,9 @@ std::string_view to_string(OrdStatus status) noexcept {
   case OrdStatus::New:             return "New";
   case OrdStatus::PartiallyFilled: return "PartiallyFilled";
   case OrdStatus::Filled:          return "Filled";
+  case OrdStatus::Rejected:        return "Rejected";
+  case OrdStatus::Canceled:        return "Canceled";
+  case OrdStatus::Expired:         return "Expired";
   }
   return "unknown";
 }
@@ -131,6 +167,7 @@ std::string_view to_string(LedgerErrorKind kind) noexcept {
   case LedgerErrorKind::conflicting_execution:  return "conflicting_execution";
   case LedgerErrorKind::quantity_out_of_bounds: return "quantity_out_of_bounds";
   case LedgerErrorKind::no_execution:           return "no_execution";
+  case LedgerErrorKind::invalid_transition:     return "invalid_transition";
   }
   return "unknown";
 }

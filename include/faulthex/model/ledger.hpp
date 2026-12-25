@@ -34,6 +34,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,37 @@ struct BrokerSnapshot {
   /// Compared whole, so that "the refusal changed nothing" is one
   /// assertion rather than a list that a new field can quietly fall out of.
   friend bool operator==(const BrokerSnapshot &, const BrokerSnapshot &) = default;
+};
+
+/// One order of the scenario profile's book (M1.1). Owned copy.
+struct BookOrder {
+  std::string order_id;
+  std::string cl_ord_id;
+  std::string symbol;
+  Side side{Side::Buy};
+  OrdType ord_type{OrdType::Limit};
+  std::optional<Price> price;
+  Quantity order_qty{};
+  Quantity cum_qty{};
+  Quantity leaves_qty{};
+  /// Exact sum of LastQty * LastPx; AvgPx is derived from it.
+  Notional executed_cost{};
+  /// 0.000000 until the first execution.
+  PriceE6 avg_px6;
+  OrdStatus status{OrdStatus::PendingNew};
+  /// Trade reports recorded; a repeat or a refusal never moves it.
+  std::size_t executions{};
+  /// Every ExecID issued for this order, in issue order.
+  std::vector<std::string> exec_ids;
+
+  friend bool operator==(const BookOrder &, const BookOrder &) = default;
+};
+
+/// The whole book, in the order the orders were opened.
+struct BookSnapshot {
+  std::vector<BookOrder> orders;
+
+  friend bool operator==(const BookSnapshot &, const BookSnapshot &) = default;
 };
 
 /// What the client application believes happened. Same fields, separately
@@ -141,6 +173,15 @@ public:
   /// be accepted" differs.
   BrokerLedger(OrderIdentity identity, OrderAdmission admission);
 
+  /// The scenario profile's broker (M1.1): any number of orders, each with
+  /// its own state, Buy and Sell, and the terminal outcomes Rejected,
+  /// Canceled and Expired besides Filled. Same identity register, same
+  /// rules: nothing moves unless the whole action is valid, an identity is
+  /// spent once, and a terminal order executes nothing more. Whether an order
+  /// is wanted at all is the scenario's question, not the ledger's.
+  struct Book {};
+  explicit BrokerLedger(Book);
+
   BrokerLedger(const BrokerLedger &) = delete;
   BrokerLedger &operator=(const BrokerLedger &) = delete;
 
@@ -170,7 +211,41 @@ public:
 
   [[nodiscard]] BrokerSnapshot snapshot() const;
 
+  // --- Book (scenario profile). On a ledger not built with Book these fail
+  // as unsupported_order, and the single-order calls above fail on a book.
+
+  /// Registers a received order under `order_id`, status PendingNew, nothing
+  /// reported. ClOrdID and OrderID must be new; qty in 1..10^12.
+  [[nodiscard]] std::expected<void, LedgerError> open(const NewOrder &order, std::string order_id);
+  /// PendingNew -> New.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> acknowledge(const std::string &order_id,
+                                                                       std::string exec_id);
+  /// New | PartiallyFilled -> PartiallyFilled | Filled.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> execute(const std::string &order_id, std::string exec_id,
+                                                                   Quantity last_qty, Price last_px);
+  /// PendingNew -> Rejected; CumQty, LeavesQty and AvgPx 0.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> reject(const std::string &order_id, std::string exec_id,
+                                                                  int ord_rej_reason, std::string text);
+  /// New | PartiallyFilled -> Canceled; executed quantity and AvgPx kept, LeavesQty 0.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> cancel(const std::string &order_id, std::string exec_id,
+                                                                  std::string text);
+  /// New | PartiallyFilled -> Expired; as cancel.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> expire(const std::string &order_id,
+                                                                  std::string exec_id);
+  [[nodiscard]] BookSnapshot book() const;
+
 private:
+  /// Under the lock: the book order, or an error.
+  std::expected<BookOrder *, LedgerError> book_order(const std::string &order_id);
+  /// Under the lock: spends the identity in `report` and commits `next`.
+  std::expected<ExecutionReport, LedgerError> commit(BookOrder &order, BookOrder next, ExecutionReport report);
+  /// Shared by cancel and expire.
+  std::expected<ExecutionReport, LedgerError> close_open(const std::string &order_id, std::string exec_id,
+                                                         ExecType type, std::string text);
+
+  bool book_mode_{};
+  std::vector<BookOrder> book_;
+
   mutable std::mutex mutex_;
   OrderIdentity identity_;
   OrderAdmission admission_;
