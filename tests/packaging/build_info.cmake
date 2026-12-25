@@ -77,5 +77,10 @@ expect_msvc("a developer prompt" 14.44.35207 "2022 Community 17.14.22" 10.0.2610
   "${cl}" "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\" "17.14.22" "10.0.26100.0\\")
 expect_msvc("another installation's prompt" 14.44.35207 "2022 Community" 10.0.26100.0
   "${cl}" "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\" "17.13.1" "10.0.26100.0\\")
+# From 2026 on the installation directory has the major version, not the year.
+set(vs18 "C:/Program Files/Microsoft Visual Studio/18/Enterprise")
+expect_msvc("Visual Studio 2026" 14.52.37025 "18 Enterprise 18.13.0" 10.0.26100.0
+  "${vs18}/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe"
+  "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\" "18.13.0" "10.0.26100.0\\")
 expect_msvc("no prompt" 14.44.35207 "2022 Community" unknown "${cl}" "" "" "")
 expect_msvc("a compiler somewhere else" unknown unknown unknown "D:/tools/cl.exe" "" "17.14.22" "x")

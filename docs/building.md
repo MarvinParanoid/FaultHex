@@ -29,7 +29,8 @@ of any particular build:
   2022 17.14.22, MSVC 19.44.35222.0, Windows SDK 10.0.26100.0.
 - **CI** runs on GitHub's `ubuntu-24.04` and `windows-2025` images. GitHub
   updates them under the same name, so the name does not tell the toolchain.
-  Every Windows job reports the one it used in its *Toolchain* step.
+  Every Windows job reports the one it used in its *Toolchain* step: on
+  2026-12-25 that was Visual Studio 2026 18.13.0 with MSVC 19.52.
 - **A distribution kit** names its own toolchain in
   [`BUILD-INFO.txt`](#build-infotxt).
 
@@ -258,7 +259,7 @@ has:
 | Key | Example | From |
 |---|---|---|
 | `msvc_toolset_version` | `14.44.35207` | the path of the compiler in use |
-| `visual_studio` | `2022 Community 17.14.22` | the same path, and the developer prompt if it belongs to the same installation |
+| `visual_studio` | `2022 Community 17.14.22` | the same path (Visual Studio 2026 has `18` there instead of a year), and the developer prompt if it belongs to the same installation |
 | `windows_sdk_version` | `10.0.26100.0` | the developer prompt |
 | `crt_linkage` | `static (/MT)` | the build's own setting |
 

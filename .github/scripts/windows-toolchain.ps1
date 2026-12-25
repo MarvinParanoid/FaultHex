@@ -31,6 +31,7 @@ $report = [ordered]@{
   'runner image'       = "$(Known $env:ImageOS) $(Known $env:ImageVersion)"
   'OS'                 = [Environment]::OSVersion.VersionString
   'Visual Studio'      = "$(Known $vs.displayName) $(Known $vs.catalog.productDisplayVersion)"
+  'in BUILD-INFO'      = Known $info['visual_studio']
   'VCToolsVersion'     = Known $env:VCToolsVersion
   'MSVC toolset'       = Known $info['msvc_toolset_version']
   'cl.exe'             = Known $info['compiler_version']
