@@ -188,6 +188,16 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
   `end_run` policy ended the run) or `not_completed`;
 - `scripts`: each script's state and every step, `executed`, `failed` or
   `not_reached`, with its planned and actual time and how late it was;
+- for every step that sends a report, its `stages`: `business_transition`
+  (`committed`, `refused`, or `not_attempted` when the step never reached
+  the broker's book), `report_constructed`, `pre_send` (`passed`, `failed`),
+  `submission` (`handed_to_session`, `submission_unconfirmed`, `refused`,
+  `not_attempted`) and `delivery`, always `not_observed`: serve sees what it
+  handed to its FIX engine, never what your initiator received. A committed
+  transition is never rolled back: when its report cannot be sent, the book
+  keeps it, the step is `failed` and the run ends with ERROR. The same
+  `stages` appear in `broker_state.json` and in the step's event in
+  `events.jsonl`;
 - `bindings`: which order each script took;
 - `client_input`: how each application message from your initiator was
   classified: `conformant`, `fix_violation` (for example a different order

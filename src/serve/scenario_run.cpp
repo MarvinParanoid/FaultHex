@@ -99,7 +99,25 @@ struct StepRecord {
   std::string detail;
   std::uint64_t event_id{};
   json report;
+  /// The broker's business transition for this step: not_attempted (the
+  /// step did not reach the ledger), committed or refused. A committed
+  /// transition stays committed whatever happens to its report.
+  std::string_view transition{"not_attempted"};
 };
+
+/// F-M29: what became of one sending step, stage by stage. The transition
+/// and the report are made together by the ledger; the report is then
+/// checked, then submitted to the FIX engine. Delivery to the initiator is
+/// never observed by serve, so it is always not_observed.
+json stages_json(const StepRecord &r) {
+  const bool committed = r.transition == "committed";
+  const bool checked = committed && r.hand_off != HandOff::not_attempted;
+  return json{{"business_transition", r.transition},
+              {"report_constructed", committed},
+              {"pre_send", !committed ? json(nullptr) : json(checked ? "passed" : "failed")},
+              {"submission", checked ? to_string(r.hand_off) : "not_attempted"},
+              {"delivery", "not_observed"}};
+}
 
 struct ScriptRun {
   ScriptState state{ScriptState::unbound};
@@ -737,7 +755,8 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
     script.state = ScriptState::interrupted;
     script.detail = "the session was not logged on when the step was due";
     record.detail = script.detail;
-    record.event_id = note("step_not_executed", {{"script", plan.id}, {"step", script.next}, {"detail", script.detail}});
+    record.event_id = note("step_not_executed", {{"script", plan.id}, {"step", script.next}, {"detail", script.detail},
+                                                 {"stages", stages_json(record)}});
     maybe_finish();
     return;
   }
@@ -766,6 +785,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   }
   case Action::hold: break;
   }
+  record.transition = report ? "committed" : "refused";
   if (!report) {
     // Static validation and binding should have made this impossible: the
     // broker would have broken its own rules. Recorded as such (FAIL).
@@ -773,7 +793,8 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
     script.detail = std::format("{}: {}", model::to_string(report.error().kind), report.error().detail);
     record.detail = script.detail;
     ledger_errors_.push_back(std::format("script '{}' step {}: {}", plan.id, script.next, script.detail));
-    record.event_id = note("ledger_refused", {{"script", plan.id}, {"step", script.next}, {"detail", script.detail}});
+    record.event_id = note("ledger_refused", {{"script", plan.id}, {"step", script.next}, {"detail", script.detail},
+                                              {"stages", stages_json(record)}});
     ledger_error_events_.push_back(record.event_id);
     maybe_finish();
     return;
@@ -793,7 +814,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
     script.detail = std::format("the report failed its pre-send check: {}", violations.front());
     record.detail = script.detail;
     record.event_id = note("report_not_sent", {{"script", plan.id}, {"step", script.next}, {"exec_id", exec_id},
-                                               {"violations", violations}});
+                                               {"violations", violations}, {"stages", stages_json(record)}});
     pre_send_failures_.push_back(std::format("script '{}' step {}: {}", plan.id, script.next, violations.front()));
     pre_send_events_.push_back(record.event_id);
     maybe_finish();
@@ -809,7 +830,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
                           {"action", to_string(step.action)}, {"exec_id", exec_id},
                           {"planned_ms", record.planned_ms}, {"actual_ms", record.actual_ms},
                           {"late_by_ms", record.late_by_ms}, {"hand_off", to_string(record.hand_off)},
-                          {"report", record.report}});
+                          {"stages", stages_json(record)}, {"report", record.report}});
   if (record.hand_off != HandOff::handed_to_session) {
     // The ledger keeps what happened; what was reported is unknown, so the
     // script goes no further.
@@ -1058,6 +1079,7 @@ json ScenarioRun::scripts_json() const {
                            {"late_by_ms", r->late_by_ms},
                            {"exec_id", r->exec_id.empty() ? json(nullptr) : json(r->exec_id)},
                            {"hand_off", plan.action == Action::hold ? json(nullptr) : json(to_string(r->hand_off))},
+                           {"stages", plan.action == Action::hold ? json(nullptr) : stages_json(*r)},
                            {"detail", r->detail},
                            {"event_id", r->event_id}});
     }
@@ -1110,6 +1132,7 @@ json ScenarioRun::broker_state(const model::BookSnapshot &book) const {
                                {"exec_type", r.report.value("exec_type", "")},
                                {"step", r.index},
                                {"hand_off", to_string(r.hand_off)},
+                               {"stages", stages_json(r)},
                                {"event_id", r.event_id}});
         if (action == Action::trade) {
           trades.push_back(json{{"exec_id", r.exec_id},
@@ -1128,7 +1151,10 @@ json ScenarioRun::broker_state(const model::BookSnapshot &book) const {
               {"orders", orders},
               {"meaning", "the simulated broker's own book at the end of the run: what it executed and reported. "
                           "Prices in currency units; AvgPx at six decimals, half up, from the exact executed "
-                          "notional (in hundredths). Nothing here describes the external application's state"}};
+                          "notional (in hundredths). A report's stages say whether the broker's transition was committed, whether "
+                          "the report passed its pre-send check and how its submission to the FIX engine ended; "
+                          "handed_to_session is a submission, not a delivery. Nothing here describes the external "
+                          "application's state"}};
 }
 
 json ScenarioRun::manifest() const {
