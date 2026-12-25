@@ -1,0 +1,30 @@
+# expect_ok(<what> <command>...) and expect_refused(<what> <text> <command>...)
+# run a command in its own process; a refusal must be a failure that says
+# <text>, so that a check cannot pass for the wrong reason.
+function(_run out_rc out_text)
+  execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  # message(FATAL_ERROR) wraps long lines.
+  string(REGEX REPLACE "[ \n]+" " " text "${out}${err}")
+  set(${out_rc} "${rc}" PARENT_SCOPE)
+  set(${out_text} "${text}" PARENT_SCOPE)
+endfunction()
+
+function(expect_ok what)
+  _run(rc text ${ARGN})
+  if(NOT rc STREQUAL "0")
+    message(FATAL_ERROR "${what}: expected success, exited ${rc}: ${text}")
+  endif()
+  message(STATUS "accepted: ${what}")
+endfunction()
+
+function(expect_refused what said)
+  _run(rc text ${ARGN})
+  if(rc STREQUAL "0")
+    message(FATAL_ERROR "${what}: not detected")
+  endif()
+  string(FIND "${text}" "${said}" at)
+  if(at EQUAL -1)
+    message(FATAL_ERROR "${what}: refused (${rc}), but without saying '${said}': ${text}")
+  endif()
+  message(STATUS "refused:  ${what}")
+endfunction()

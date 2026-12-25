@@ -61,7 +61,7 @@ Patch 0001 carries a change proposed to QuickFIX by Nikolay Bolgurtsev (GitHub
 `446181e7b3e40af0169a1bb36a33db9866792f13`. Its diff and the file it produces
 are identical to that commit. The `From:` line of the patch file names the
 placeholder identity used to export the stack, not the author. Details are in
-`cmake/patches/quickfix/README.md`. This credit does not imply that the author
+the `README.md` next to the patches. This credit does not imply that the author
 or the QuickFIX project endorses FaultHex.
 
 ## Build and test only

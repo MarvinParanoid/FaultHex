@@ -1,0 +1,80 @@
+# Checksum files in the format of GNU sha256sum, one line per archive:
+#
+#   <64 lowercase hex digits><two spaces><file name>LF
+#
+# No byte order mark, no CR, no directory in the name.
+
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexTextFile.cmake")
+
+# faulthex_write_checksums(<checksum file> <dir> <name>...)
+# One line per name, in the order given, for the files in <dir>.
+function(faulthex_write_checksums checksum_file dir)
+  set(text "")
+  foreach(name IN LISTS ARGN)
+    file(SHA256 "${dir}/${name}" sum)
+    string(APPEND text "${sum}  ${name}\n")
+  endforeach()
+  faulthex_write_lf("${checksum_file}" "${text}")
+endfunction()
+
+# faulthex_check_checksums(<checksum file> <dir> <name>...)
+# Fatal unless the file is well formed, lists exactly the names given, each
+# once and in that order, and every sum is that of the file in <dir>.
+function(faulthex_check_checksums checksum_file dir)
+  if(NOT EXISTS "${checksum_file}")
+    message(FATAL_ERROR "checksums: ${checksum_file} is missing")
+  endif()
+  file(READ "${checksum_file}" hex HEX)
+  if(hex MATCHES "^efbbbf")
+    message(FATAL_ERROR "checksums: ${checksum_file} starts with a byte order mark")
+  endif()
+  string(REGEX REPLACE "(..)" "\\1 " bytes "${hex}")
+  if(bytes MATCHES "0d ")
+    message(FATAL_ERROR "checksums: ${checksum_file} has CR line endings")
+  endif()
+  if(NOT bytes MATCHES "0a $")
+    message(FATAL_ERROR "checksums: ${checksum_file} is empty or does not end with a line feed")
+  endif()
+
+  file(READ "${checksum_file}" text)
+  # Nothing outside these characters is valid here, and some of the rest
+  # (';', '[', ']') would be misread by CMake's lists below.
+  if(text MATCHES "[^A-Za-z0-9._ \n/\\:-]")
+    message(FATAL_ERROR "checksums: ${checksum_file} has a character that no archive name uses")
+  endif()
+  string(REGEX REPLACE "\n$" "" text "${text}")
+  string(REPLACE "\\" "/" text "${text}") # a backslash is a directory separator here, never an escape
+  string(REPLACE "\n" ";" lines "${text}")
+  set(listed "")
+  foreach(line IN LISTS lines)
+    if(NOT line MATCHES "^([0-9a-f]+)  ([^ ]+)$")
+      message(FATAL_ERROR "checksums: ${checksum_file}: not '<sha256>  <file name>': '${line}'")
+    endif()
+    set(sum "${CMAKE_MATCH_1}")
+    set(name "${CMAKE_MATCH_2}")
+    string(LENGTH "${sum}" digits)
+    if(NOT digits EQUAL 64)
+      message(FATAL_ERROR "checksums: ${checksum_file}: ${digits} hex digits instead of 64 for ${name}")
+    endif()
+    if(name MATCHES "[/:]")
+      message(FATAL_ERROR "checksums: ${checksum_file} names a path, not a file: ${name}")
+    endif()
+    if(name IN_LIST listed)
+      message(FATAL_ERROR "checksums: ${checksum_file} lists ${name} twice")
+    endif()
+    if(NOT name IN_LIST ARGN)
+      message(FATAL_ERROR "checksums: ${checksum_file} lists an unexpected file: ${name}")
+    endif()
+    list(APPEND listed "${name}")
+    if(NOT EXISTS "${dir}/${name}")
+      message(FATAL_ERROR "checksums: ${name} is missing from ${dir}")
+    endif()
+    file(SHA256 "${dir}/${name}" actual)
+    if(NOT actual STREQUAL sum)
+      message(FATAL_ERROR "checksums: ${name} does not match ${checksum_file}\n  listed: ${sum}\n  actual: ${actual}")
+    endif()
+  endforeach()
+  if(NOT listed STREQUAL "${ARGN}")
+    message(FATAL_ERROR "checksums: ${checksum_file} lists '${listed}', expected '${ARGN}'")
+  endif()
+endfunction()

@@ -15,6 +15,8 @@
 # included. THIRD_PARTY_NOTICES.md lists every component and where its text
 # is. Catch2 is test-only, never part of the binary, and is not installed.
 
+include(FaultHexTextFile)
+
 # The notice starts at the line matching first_line_regex and ends with the
 # first occurrence of last_text after it (both included). The file is read
 # whole: file(STRINGS) would merge lines at unbalanced brackets.
@@ -38,7 +40,7 @@ function(faulthex_extract_notice source first_line_regex last_text destination)
   string(LENGTH "${last_text}" last_length)
   math(EXPR length "${length} + ${last_length}")
   string(SUBSTRING "${rest}" 0 ${length} notice)
-  file(WRITE "${destination}" "${notice}")
+  faulthex_write_lf("${destination}" "${notice}")
 endfunction()
 
 set(FAULTHEX_LICENSE_DIR "${CMAKE_BINARY_DIR}/licenses")

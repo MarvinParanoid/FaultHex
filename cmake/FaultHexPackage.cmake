@@ -16,11 +16,15 @@
 #   1. install the faulthex component into a fresh staging directory
 #   2. add README.md, LICENSE, NOTICE, THIRD_PARTY_NOTICES.md and BUILD-INFO.txt
 #      at the top of the kit
-#   3. check the kit holds exactly the expected files, that no text file names
-#      the source, build or staging directory, and that the staged executable
-#      reports the product version and finds its dictionary
+#   3. check the kit holds exactly the expected files, that its text files have
+#      LF line endings and no broken local link, that BUILD-INFO.txt is
+#      complete, that no file names the source, build or staging directory, and
+#      that the staged executable reports the product version and the compiler
+#      of BUILD-INFO.txt, and finds its dictionary
 #   4. archive the kit with sorted entries, a fixed timestamp and no owner names
-#   5. write <archive>.sha256 and SHA256SUMS for every kit in OUTPUT_DIR
+#   5. write <archive>.sha256, and SHA256SUMS with the same line, for this
+#      archive alone. The SHA256SUMS of a release, for both platforms, is made
+#      by cmake/FaultHexReleaseChecksums.cmake
 #   6. extract the archive into a fresh directory, check it lists the same files,
 #      and run `faulthex --version` and `faulthex demo baseline` from there
 #
@@ -29,6 +33,9 @@
 # no owner names.
 
 cmake_minimum_required(VERSION 3.28)
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexBuildInfoCheck.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexChecksums.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexKitDocs.cmake")
 
 if(NOT BUILD_DIR)
   message(FATAL_ERROR "usage: cmake -D BUILD_DIR=<configured Release build> -P cmake/FaultHexPackage.cmake")
@@ -148,7 +155,8 @@ endif()
 
 # 2. Top-level files.
 set(doc "${kit}/share/doc/faulthex")
-foreach(name README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md)
+file(COPY_FILE "${BUILD_DIR}/kit/top/README.md" "${kit}/README.md")
+foreach(name LICENSE NOTICE THIRD_PARTY_NOTICES.md)
   file(COPY_FILE "${doc}/${name}" "${kit}/${name}")
 endforeach()
 set(FAULTHEX_PACKAGE_SOURCE_REVISION "${SOURCE_REVISION}")
@@ -207,6 +215,9 @@ foreach(entry IN LISTS links)
   endif()
 endforeach()
 
+faulthex_check_kit_docs("${kit}")
+faulthex_check_build_info("${kit}/BUILD-INFO.txt" "${kit}/share/faulthex/FIX44.xml")
+
 # No file may name a directory of this machine.
 set(local_dirs "${SOURCE_DIR}" "${BUILD_DIR}" "${OUTPUT_DIR}")
 if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
@@ -252,6 +263,13 @@ function(check_version kit_dir where)
   endif()
   if(NOT out MATCHES "^faulthex ${product_version_regex}\n")
     fail("${where}: faulthex --version does not report ${product_version}:\n${out}")
+  endif()
+  # BUILD-INFO.txt comes from the last configure, the executable from the last
+  # build: a kit whose two halves name different compilers is refused.
+  string(REGEX MATCH "\n  build +([^\n]+)" _ "${out}")
+  if(NOT CMAKE_MATCH_1 STREQUAL "${build_info_build_type} (${build_info_compiler} ${build_info_compiler_version})")
+    fail("${where}: faulthex was built as '${CMAKE_MATCH_1}', BUILD-INFO.txt says "
+      "'${build_info_build_type} (${build_info_compiler} ${build_info_compiler_version})'; build again")
   endif()
   if(out MATCHES "\\(missing\\)")
     fail("${where}: faulthex does not find its dictionary:\n${out}")
@@ -305,15 +323,10 @@ endif()
 
 # 5. Checksums.
 file(SHA256 "${archive}" archive_sha256)
-file(WRITE "${archive}.sha256" "${archive_sha256}  ${archive_name}\n")
-file(GLOB kits RELATIVE "${OUTPUT_DIR}" "${OUTPUT_DIR}/faulthex-*.tar.gz" "${OUTPUT_DIR}/faulthex-*.zip")
-list(SORT kits)
-set(sums "")
-foreach(name IN LISTS kits)
-  file(SHA256 "${OUTPUT_DIR}/${name}" sum)
-  string(APPEND sums "${sum}  ${name}\n")
+foreach(checksum_file "${archive}.sha256" "${OUTPUT_DIR}/SHA256SUMS")
+  faulthex_write_checksums("${checksum_file}" "${OUTPUT_DIR}" "${archive_name}")
+  faulthex_check_checksums("${checksum_file}" "${OUTPUT_DIR}" "${archive_name}")
 endforeach()
-file(WRITE "${OUTPUT_DIR}/SHA256SUMS" "${sums}")
 
 # 6. Extract and check again.
 set(verify "${work}/extracted")
@@ -345,4 +358,4 @@ endif()
 
 message(STATUS "kit:     ${archive}")
 message(STATUS "sha256:  ${archive_sha256}")
-message(STATUS "files:   ${OUTPUT_DIR}/SHA256SUMS lists ${kits}")
+message(STATUS "sums:    ${archive}.sha256, ${OUTPUT_DIR}/SHA256SUMS")
