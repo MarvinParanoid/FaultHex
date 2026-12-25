@@ -1,0 +1,115 @@
+# Distribution kits, built on demand only.
+#
+# Started by hand (Actions > kits > Run workflow). Each job builds the Release
+# preset, runs the full test suite against it, and packages the kit with
+# cmake/FaultHexPackage.cmake, which checks the kit's contents and runs the
+# extracted kit before it reports success. The kits are kept as workflow
+# artifacts of the run.
+#
+# This workflow publishes nothing: no GitHub Release, no tag, no push, no
+# deployment. It needs no secret and reads the repository only.
+
+name: kits
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++-14
+          g++-14 --version
+          cmake --version
+
+      # As in ci.yml: the preset names the unversioned g++, which is older
+      # than the floor on this image, so the compiler is named here.
+      - name: Configure
+        run: cmake --preset gcc-release -DFAULTHEX_WERROR=ON -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+
+      - name: Build
+        run: cmake --build --preset gcc-release
+
+      - name: Test
+        run: |
+          ctest --preset gcc-release --output-on-failure
+          ./build/gcc-release/tests/unit/faulthex_unit_tests
+          ./build/gcc-release/tests/integration/faulthex_integration_tests
+
+      - name: Package
+        run: cmake -D BUILD_DIR=build/gcc-release -D OUTPUT_DIR=dist -P cmake/FaultHexPackage.cmake
+
+      - name: Binary compatibility
+        run: |
+          readelf -d build/gcc-release/src/faulthex | grep -E 'NEEDED|RPATH|RUNPATH' || true
+          objdump -T build/gcc-release/src/faulthex | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -Vu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: faulthex-linux-x86_64
+          path: |
+            dist/faulthex-*.tar.gz
+            dist/faulthex-*.tar.gz.sha256
+          if-no-files-found: error
+
+  windows:
+    name: windows-x86_64
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Developer environment
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { Write-Error "no Visual Studio with the x64 C++ tools on this image"; exit 1 }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+          }
+
+      - name: Configure
+        run: |
+          cmake --preset msvc-release -DFAULTHEX_WERROR=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        run: |
+          cmake --build --preset msvc-release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test
+        run: |
+          ctest --preset msvc-release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($suite in 'unit', 'integration') {
+            & "./build/msvc-release/tests/$suite/faulthex_${suite}_tests.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Package
+        run: |
+          cmake -D BUILD_DIR=build/msvc-release -D OUTPUT_DIR=dist -P cmake/FaultHexPackage.cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dumpbin /nologo /dependents build/msvc-release/src/faulthex.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: faulthex-windows-x86_64
+          path: |
+            dist/faulthex-*.zip
+            dist/faulthex-*.zip.sha256
+          if-no-files-found: error
