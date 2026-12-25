@@ -28,6 +28,11 @@ faulthex_add_target_defaults(faulthex_unit_tests)
 target_include_directories(faulthex_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 # The serve tests read the shipped example configuration from the source tree.
 target_compile_definitions(faulthex_unit_tests PRIVATE FAULTHEX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# The dictionary the build staged, for the tests that load it directly.
+# Test-only: the product binary carries no such path.
+target_compile_definitions(faulthex_unit_tests PRIVATE
+  FAULTHEX_FIX44_DICTIONARY="${FAULTHEX_FIX44_XML}"
+)
 target_link_libraries(faulthex_unit_tests PRIVATE
   faulthex::build_info
   faulthex::wire

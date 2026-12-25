@@ -65,6 +65,28 @@ TEST_CASE("build provenance is embedded", "[smoke][build]") {
   CHECK(faulthex::build_info_text().find("faulthex 0.0.1") == 0);
 }
 
+TEST_CASE("the build provenance carries no path of the machine that built it", "[smoke][build][dictionary]") {
+  // F-W-07: the dictionary is located relative to the running executable,
+  // never at a path recorded at build time.
+  const std::filesystem::path recorded{faulthex::build_info().fix44_dictionary};
+  CHECK(recorded == std::filesystem::path{"share/faulthex/FIX44.xml"});
+  CHECK_FALSE(recorded.is_absolute());
+  CHECK(faulthex::build_info_text().find(FAULTHEX_FIX44_DICTIONARY) == std::string::npos);
+}
+
+TEST_CASE("the dictionary is found beside the running executable", "[smoke][build][dictionary]") {
+  // This binary lives in <build>/tests/unit; the build stages the dictionary
+  // at <build>/tests/share/faulthex/FIX44.xml for exactly this lookup.
+  const auto path = faulthex::fix44_dictionary_path();
+  REQUIRE_FALSE(path.empty());
+  CHECK(path.filename() == "FIX44.xml");
+  CHECK(path.parent_path().filename() == "faulthex");
+  CHECK(path.parent_path().parent_path().filename() == "share");
+  CHECK(faulthex::fix44_dictionary_available());
+  CHECK(faulthex::build_info_text().find(path.string()) != std::string::npos);
+  CHECK(faulthex::build_info_text().find("(missing)") == std::string::npos);
+}
+
 TEST_CASE("the QuickFIX patch stack is part of the build provenance", "[smoke][build]") {
   const faulthex::BuildInfo &info = faulthex::build_info();
 
@@ -84,7 +106,7 @@ TEST_CASE("exit code contract", "[smoke][cli]") {
 }
 
 TEST_CASE("pinned FIX44 dictionary is present and loadable", "[smoke][quickfix]") {
-  const std::filesystem::path path{faulthex::build_info().fix44_dictionary};
+  const std::filesystem::path path{FAULTHEX_FIX44_DICTIONARY};
   REQUIRE(std::filesystem::exists(path));
 
   const FIX::DataDictionary dictionary(path.string());
@@ -105,7 +127,7 @@ TEST_CASE("QuickFIX generated messages round-trip through the wire format", "[sm
   CHECK(wire.substr(wire.size() - 7, 3) == "10=");
   CHECK(wire.back() == kSoh);
 
-  const FIX::DataDictionary dictionary(std::string{faulthex::build_info().fix44_dictionary});
+  const FIX::DataDictionary dictionary(std::string{FAULTHEX_FIX44_DICTIONARY});
   FIX::Message parsed;
   REQUIRE_NOTHROW(parsed.setString(wire, true, &dictionary));
   REQUIRE_NOTHROW(dictionary.validate(parsed));
@@ -120,7 +142,7 @@ TEST_CASE("QuickFIX generated messages round-trip through the wire format", "[sm
 TEST_CASE("stock dictionary validation actually rejects bad messages", "[smoke][quickfix]") {
   // Guards against a silently disabled validator: if this ever stops throwing,
   // every later experiment's "QuickFIX validated it" claim becomes worthless.
-  const FIX::DataDictionary dictionary(std::string{faulthex::build_info().fix44_dictionary});
+  const FIX::DataDictionary dictionary(std::string{FAULTHEX_FIX44_DICTIONARY});
   const std::string wire = make_execution_report().toString();
 
   // Positive control. Without it the negative cases below could pass for an

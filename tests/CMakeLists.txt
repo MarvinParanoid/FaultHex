@@ -1,6 +1,12 @@
 add_subdirectory(unit)
 add_subdirectory(integration)
 
+# Test binaries live in tests/unit and tests/integration, and find the
+# dictionary as the product does: share/faulthex/FIX44.xml under the
+# directory above their own. The build stages it there, as it does beside
+# src/ for the faulthex binary.
+configure_file("${FAULTHEX_FIX44_XML}" "${CMAKE_CURRENT_BINARY_DIR}/share/faulthex/FIX44.xml" COPYONLY)
+
 # CLI contract checks run against the real binary, not a library call, so the
 # exit-code mapping is verified end to end. Exact codes are asserted -- never
 # WILL_FAIL, which would accept a crash as a pass.
@@ -198,6 +204,36 @@ add_test(NAME cli.serve.kit.config.invalid COMMAND ${CMAKE_COMMAND}
   -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexExpectExit.cmake"
 )
 set_tests_properties(cli.serve.kit.config.invalid PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED faulthex_kit)
+
+# The staged kit moved elsewhere, run from an unrelated directory with a
+# decoy dictionary in it; and a copy without its dictionary (F-W-07).
+if(MSVC AND CMAKE_CXX_FLAGS MATCHES "fsanitize")
+  set(_faulthex_minimal_path OFF) # the ASan runtime DLL is found through PATH
+else()
+  set(_faulthex_minimal_path ON)
+endif()
+add_test(NAME cli.serve.kit.relocated COMMAND ${CMAKE_COMMAND}
+  "-DKIT=${FAULTHEX_KIT}"
+  "-DWORK=${FAULTHEX_CLI_RUNS}/kit relocated"
+  -DBINDIR=${CMAKE_INSTALL_BINDIR}
+  -DDATADIR=${CMAKE_INSTALL_DATADIR}
+  -DDOCDIR=${CMAKE_INSTALL_DOCDIR}
+  -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+  -DBUILD_DIR=${PROJECT_BINARY_DIR}
+  -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+  -DMINIMAL_PATH=${_faulthex_minimal_path}
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexKitRelocation.cmake"
+)
+set_tests_properties(cli.serve.kit.relocated PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE FIXTURES_REQUIRED faulthex_kit)
+
+# No build-tree or source-tree path to the dictionary inside the binary.
+add_test(NAME cli.binary_has_no_build_tree_dictionary COMMAND ${CMAKE_COMMAND}
+  -DBINARY=$<TARGET_FILE:faulthex>
+  -DBUILD_DIR=${PROJECT_BINARY_DIR}
+  -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexNoBuildPaths.cmake"
+)
+set_tests_properties(cli.binary_has_no_build_tree_dictionary PROPERTIES TIMEOUT 60)
 
 # Output content, separate from the exit code.
 add_test(NAME cli.version_reports_pins COMMAND faulthex --version)

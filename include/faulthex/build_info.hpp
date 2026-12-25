@@ -24,15 +24,23 @@ struct BuildInfo {
   std::string_view json_version;
   std::string_view compiler;
   std::string_view build_type;
+  /// Where the FIX 4.4 dictionary belongs, relative to the installation
+  /// prefix (the directory above bin/). Never an absolute path.
   std::string_view fix44_dictionary;
 };
 
 [[nodiscard]] const BuildInfo &build_info() noexcept;
 
-/// The FIX 4.4 dictionary this executable uses: share/faulthex/FIX44.xml next
-/// to the directory the executable is in, which holds for the build tree and
-/// for an installed copy alike, or else the file the build staged.
+/// The FIX 4.4 dictionary this executable uses: share/faulthex/FIX44.xml
+/// under the directory above the one the executable is in. That holds for an
+/// installed or extracted kit wherever it is moved, and for the build tree,
+/// which stages the dictionary the same way. There is no other location: the
+/// path is returned whether or not the file exists, and is empty only if the
+/// executable's own location cannot be determined.
 [[nodiscard]] std::filesystem::path fix44_dictionary_path();
+
+/// Whether fix44_dictionary_path() names a regular file.
+[[nodiscard]] bool fix44_dictionary_available();
 
 /// Multi-line human-readable rendering used by `faulthex --version`.
 [[nodiscard]] std::string build_info_text();

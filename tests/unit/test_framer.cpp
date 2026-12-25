@@ -533,7 +533,7 @@ TEST_CASE("the unsupported-tag list matches the pinned FIX44 dictionary", "[wire
   // Guards the hardcoded list against a dependency-pin change: if upstream's
   // dictionary ever gains or loses a length/data pair, this fails rather than
   // letting the framer silently accept something it cannot scan.
-  std::ifstream xml{std::string{faulthex::build_info().fix44_dictionary}};
+  std::ifstream xml{std::string{FAULTHEX_FIX44_DICTIONARY}};
   REQUIRE(xml.is_open());
   const std::string text{std::istreambuf_iterator<char>{xml}, std::istreambuf_iterator<char>{}};
   REQUIRE_FALSE(text.empty());

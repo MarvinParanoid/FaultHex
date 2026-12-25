@@ -31,7 +31,6 @@ target_compile_definitions(faulthex_build_info PRIVATE
   FAULTHEX_JSON_COMMIT="${FAULTHEX_JSON_COMMIT}"
   FAULTHEX_COMPILER="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
   FAULTHEX_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
-  FAULTHEX_FIX44_DICTIONARY="${FAULTHEX_FIX44_XML}"
 )
 
 # After faulthex::build_info: the experiment stamps every manifest with the

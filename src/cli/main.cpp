@@ -82,7 +82,8 @@ constexpr std::string_view kUsage =
     "Exit codes:\n"
     "  0   PASS   required evidence collected, invariants hold\n"
     "  1   FAIL   required evidence collected, business invariant violated\n"
-    "  2   ERROR  I/O, timeout, missing evidence, inconclusive run\n"
+    "  2   ERROR  I/O, timeout, missing evidence, inconclusive run, or a kit\n"
+    "             without its FIX 4.4 dictionary\n"
     "  64  USAGE  invalid command line or configuration\n";
 
 constexpr std::string_view kServeUsage =
@@ -132,7 +133,8 @@ constexpr std::string_view kServeUsage =
     "  1   FAIL   the initiator violated the profile or the protocol\n"
     "              (incompatible order, second order, a reject)\n"
     "  2   ERROR  no verdict: listen failure, timeout, lost connection,\n"
-    "              internal or artifact failure\n"
+    "              internal or artifact failure, a kit without its FIX 4.4\n"
+    "              dictionary\n"
     "  64  USAGE  invalid command line, configuration or output directory\n";
 
 /// Set by SIGINT / SIGTERM; the serve run notices it and ends as
@@ -340,6 +342,21 @@ void line(std::string_view text) {
   std::fflush(stdout);
 }
 
+/// A run needs the FIX 4.4 dictionary of the kit it comes from. Without it
+/// nothing is started: the run could only end without evidence. ERROR, the
+/// exit code for "no verdict", and a sentence a user can act on.
+bool dictionary_present(std::string_view who) {
+  if (faulthex::fix44_dictionary_available()) {
+    return true;
+  }
+  const auto path = faulthex::fix44_dictionary_path();
+  std::println(stderr, "{}: the FIX 4.4 dictionary is missing: {}", who,
+               path.empty() ? std::string{"the executable's own location cannot be determined"} : path.string());
+  std::println(stderr, "  It belongs to the kit, at share/faulthex/FIX44.xml under the directory that\n"
+                       "  contains bin/. Extract or install the complete kit again. Nothing was run.");
+  return false;
+}
+
 int run_serve(const std::vector<std::string_view> &args) {
   if (args.size() == 2 && (args[1] == "--help" || args[1] == "-h")) {
     std::print("{}", kServeUsage);
@@ -357,6 +374,9 @@ int run_serve(const std::vector<std::string_view> &args) {
     std::println(stderr, "faulthex serve: configuration {}: {}{}{}", parsed->config.string(),
                  error.parameter, error.parameter.empty() ? "" : " ", error.message);
     return faulthex::to_int(ExitCode::usage);
+  }
+  if (!dictionary_present("faulthex serve")) {
+    return faulthex::to_int(ExitCode::error);
   }
 
   g_stop_requested.store(false);
@@ -437,6 +457,9 @@ int main(int argc, char **argv) {
     std::println(stderr, "faulthex: {}", options.error().message);
     std::print(stderr, "{}", kUsage);
     return faulthex::to_int(ExitCode::usage);
+  }
+  if (!dictionary_present("faulthex")) {
+    return faulthex::to_int(ExitCode::error);
   }
 
   std::println(

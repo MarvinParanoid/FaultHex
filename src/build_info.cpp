@@ -38,9 +38,6 @@
 #ifndef FAULTHEX_BUILD_TYPE
 #error "FAULTHEX_BUILD_TYPE must be supplied by the build system"
 #endif
-#ifndef FAULTHEX_FIX44_DICTIONARY
-#error "FAULTHEX_FIX44_DICTIONARY must be supplied by the build system"
-#endif
 
 namespace faulthex {
 namespace {
@@ -66,7 +63,7 @@ constexpr BuildInfo kBuildInfo{
     .json_version = kJsonVersion,
     .compiler = FAULTHEX_COMPILER,
     .build_type = FAULTHEX_BUILD_TYPE,
-    .fix44_dictionary = FAULTHEX_FIX44_DICTIONARY,
+    .fix44_dictionary = "share/faulthex/FIX44.xml",
 };
 
 std::filesystem::path executable_path() {
@@ -89,15 +86,20 @@ std::filesystem::path executable_path() {
 const BuildInfo &build_info() noexcept { return kBuildInfo; }
 
 std::filesystem::path fix44_dictionary_path() {
+  // Only ever relative to the executable that is running. No path from the
+  // machine that built it, and no search of the working directory: a
+  // FIX44.xml that happens to lie there must not replace the kit's own.
   const auto executable = executable_path();
-  if (!executable.empty()) {
-    auto beside = executable.parent_path().parent_path() / "share" / "faulthex" / "FIX44.xml";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(beside, ec)) {
-      return beside;
-    }
+  if (executable.empty()) {
+    return {};
   }
-  return std::filesystem::path{kBuildInfo.fix44_dictionary};
+  return executable.parent_path().parent_path() / std::filesystem::path{kBuildInfo.fix44_dictionary};
+}
+
+bool fix44_dictionary_available() {
+  const auto path = fix44_dictionary_path();
+  std::error_code ec;
+  return !path.empty() && std::filesystem::is_regular_file(path, ec);
 }
 
 std::string build_info_text() {
@@ -109,7 +111,7 @@ std::string build_info_text() {
       "  quickfix patch {} ({} patches, stack {})\n"
       "  asio           {} ({})\n"
       "  nlohmann/json  {} ({})\n"
-      "  FIX44 dict     {}\n",
+      "  FIX44 dict     {}{}\n",
       info.faulthex_version,
       info.build_type,
       info.compiler,
@@ -121,7 +123,8 @@ std::string build_info_text() {
       info.asio_commit,
       info.json_version,
       info.json_commit,
-      fix44_dictionary_path().string());
+      fix44_dictionary_path().string(),
+      fix44_dictionary_available() ? "" : " (missing)");
 }
 
 } // namespace faulthex
