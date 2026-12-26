@@ -545,21 +545,25 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 }
 
 // explainNoLogon adds what little is known. That no session was established
-// is FaultHex's finding; the rest is a hint from the FIX engine's log text,
-// never an outcome.
+// is FaultHex's finding, and so is a refused Logon; the rest is a hint from the
+// FIX engine's log text, never an outcome.
 func (b *Broker) explainNoLogon(reason string) []string {
 	before := "the Logon timeout"
 	if reason != "logon_timeout" {
 		before = "the run ended"
 	}
 	lines := []string{"No FIX session was established before " + before + ".",
-		fmt.Sprintf("  expected from your client: SenderCompID %s, TargetCompID %s", b.Initiator, b.BrokerCompID)}
+		fmt.Sprintf("  expected from your client: FIX.4.4, SenderCompID %s, TargetCompID %s", b.Initiator, b.BrokerCompID)}
+	if reason == "logon_rejected" {
+		return append(lines, "  the broker refused the Logon: it does not begin a new session (MsgSeqNum 1, or ResetSeqNumFlag=Y);",
+			"  events.jsonl, logon_rejected, has the numbers")
+	}
 	log, _ := os.ReadFile(filepath.Join(b.Dir, "quickfix", "log", "GLOBAL.event.current.log"))
 	switch {
 	case strings.Contains(string(log), "Session not found"):
 		return append(lines, "  possible session identifier mismatch: a client connected, and its Logon named no known session")
 	case strings.Contains(string(log), "Accepted connection"):
-		return append(lines, "  a client connected, but its Logon was not accepted; check the FIX engines' logs")
+		return append(lines, "  a client connected, but no Logon was accepted; check the FIX engines' logs")
 	}
 	return append(lines, "  check that your client connects to "+b.Address()+", and its log")
 }

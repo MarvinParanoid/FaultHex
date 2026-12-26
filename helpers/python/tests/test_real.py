@@ -47,13 +47,13 @@ def test_parallel(scenario):
 def test_bad_scenario(scenario):
     scenario.write_text('{"schema":"faulthex.scenario/1","nonsense":1}')
     with pytest.raises(FaultHexError, match="(?s)ended before it listened.*nonsense"):
-        Broker(scenario).start()
+        Broker(scenario, dir=scenario.parent).start()
 
 
 def test_busy_fixed_port(scenario):
     with socket.create_server(("127.0.0.1", 0)) as other:
         with pytest.raises(FaultHexError, match="the port is in use"):
-            Broker(scenario, port=other.getsockname()[1]).start()
+            Broker(scenario, port=other.getsockname()[1], dir=scenario.parent).start()
 
 
 def test_forgotten_wait(scenario):

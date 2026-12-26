@@ -1,0 +1,97 @@
+# The test helpers and their examples. Separate from ci.yml: a change here
+# needs no build matrix, and nothing here relaxes a gate there.
+#
+#   fast   the helpers against an imitated process, oldest and newest toolchains
+#   real   the helpers and real FIX clients (QuickFIX/Go, asyncfix) against
+#          FaultHex built from this commit; a missing binary is a failure here
+#
+# Linux only for now.
+
+name: helpers
+
+on:
+  push:
+    branches: [main, 'feature/**']
+    paths: ['helpers/**', 'examples/integration/**', '.github/workflows/helpers.yml']
+  pull_request:
+    branches: [main]
+    paths: ['helpers/**', 'examples/integration/**', '.github/workflows/helpers.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helpers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: fast (go ${{ matrix.go }}, python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { go: '1.21', python: '3.9' }
+          - { go: 'stable', python: '3.14' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '${{ matrix.go }}', cache: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ matrix.python }}' }
+      - name: Go
+        working-directory: helpers/go
+        run: |
+          test -z "$(gofmt -l . ../../examples/integration/go)"
+          go vet .
+          go test -race -v .
+      - name: Python
+        working-directory: helpers/python
+        run: |
+          python -m pip install -q 'pytest>=7'
+          python -m pytest -ra tests
+
+  real:
+    name: real FaultHex and FIX clients
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FAULTHEX_BIN: ${{ github.workspace }}/build/kit/bin/faulthex
+      FAULTHEX_REQUIRED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: FaultHex built earlier from the same sources
+        id: kit
+        uses: actions/cache@v4
+        with:
+          path: build/kit
+          key: helpers-kit-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'include/**', 'cmake/**') }}
+      - name: Build FaultHex
+        if: steps.kit.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++-14
+          cmake --preset gcc-release -DFAULTHEX_BUILD_TESTING=OFF \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          cmake --build --preset gcc-release --target faulthex
+          cmake --install build/gcc-release --component faulthex --prefix build/kit
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable', cache-dependency-path: examples/integration/go/go.sum }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - run: python -m pip install -q -r examples/integration/python/requirements.txt
+      - name: Go helper
+        working-directory: helpers/go
+        run: go test -v -run Real .
+      - name: Python helper
+        working-directory: helpers/python
+        run: python -m pytest -ra tests/test_real.py
+      - name: QuickFIX/Go
+        working-directory: examples/integration/go
+        run: go vet ./... && go test -v ./...
+      - name: asyncfix
+        working-directory: examples/integration/python
+        run: python -m pytest -ra

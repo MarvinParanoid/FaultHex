@@ -311,7 +311,7 @@ class Broker:
         if verdict == "FAIL":
             reason = (s.get("failure") or {}).get("kind") or "broker_invariant"
         if any(c["id"] == "serve.session_established" and not c["satisfied"] for c in s["checks"]):
-            details += self._explain_no_logon("the Logon timeout" if reason == "logon_timeout" else "the run ended")
+            details += self._explain_no_logon(reason)
         return Result(self, verdict, reason, summary, warnings, rejects, details, unsound)
 
     # ---- the current command line: replaced when FaultHex offers listen_port 0 and ready.json ----
@@ -376,11 +376,15 @@ class Broker:
         in_use = re.compile(r"errno\[(98|48|10048|10013)\]")  # Linux, macOS, Windows (two codes)
         return any('"type":"listen_failed"' in e and in_use.search(e) for e in events)
 
-    def _explain_no_logon(self, before):
-        """That no session was established is FaultHex's finding; the rest is a
-        hint from the FIX engine's log text, never an outcome."""
+    def _explain_no_logon(self, reason):
+        """That no session was established is FaultHex's finding, and so is a refused
+        Logon; the rest is a hint from the FIX engine's log text, never an outcome."""
+        before = "the Logon timeout" if reason == "logon_timeout" else "the run ended"
         lines = [f"No FIX session was established before {before}.",
-                 f"  expected from your client: SenderCompID {self.initiator}, TargetCompID {self.broker_comp_id}"]
+                 f"  expected from your client: FIX.4.4, SenderCompID {self.initiator}, TargetCompID {self.broker_comp_id}"]
+        if reason == "logon_rejected":
+            return [*lines, "  the broker refused the Logon: it does not begin a new session (MsgSeqNum 1, or ResetSeqNumFlag=Y);",
+                    "  events.jsonl, logon_rejected, has the numbers"]
         try:
             log = (self.dir / "quickfix/log/GLOBAL.event.current.log").read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -388,7 +392,7 @@ class Broker:
         if "Session not found" in log:
             return [*lines, "  possible session identifier mismatch: a client connected, and its Logon named no known session"]
         if "Accepted connection" in log:
-            return [*lines, "  a client connected, but its Logon was not accepted; check the FIX engines' logs"]
+            return [*lines, "  a client connected, but no Logon was accepted; check the FIX engines' logs"]
         return [*lines, f"  check that your client connects to {self.host}:{self.port}, and its log"]
 
     def _output(self, tail=False):

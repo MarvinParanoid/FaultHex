@@ -270,6 +270,8 @@ presets, the test gates and how to build a distribution kit are in
 - [docs/serve.md](docs/serve.md): `faulthex serve` reference
 - [docs/scenarios.md](docs/scenarios.md): the `scenario` profile: scripted
   broker behaviour, and short runs for automated clients
+- [helpers/](helpers/): FaultHex as the broker of a Go or pytest test, with
+  complete [examples](examples/integration/)
 - [docs/architecture.md](docs/architecture.md): how the experiments work, and
   the evidence model
 - [docs/order-model.md](docs/order-model.md): order states, quantity

@@ -10,6 +10,10 @@ Not part of 0.2.0-alpha.1.
 
 ### Added
 
+- **Test helpers for Go and pytest** in `helpers/`: single files to copy into a
+  project. They start `faulthex serve` for a test, fail the test unless the
+  scenario had the expected outcome, and keep the evidence of a failure.
+  Examples with QuickFIX/Go and asyncfix are in `examples/integration/`.
 - **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
   JSON file (`faulthex.scenario/1`) describes, per expected order, what the
   broker does: acknowledge, execute in parts at given prices, reject, hold,
