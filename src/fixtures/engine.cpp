@@ -106,6 +106,10 @@ std::expected<void, std::string> BrokerEngine::logout(const std::string &reason)
   }
   with_lock([this] { return logout_requested_ = true; });
   session->logout(reason);
+  // logout() only records the request; the acceptor's thread sends the Logout
+  // when it next looks at its sessions. No lock of this class is held here. The
+  // connector exists: its sessions are registered only while it does.
+  impl_->connector->wakeup();
   return {};
 }
 

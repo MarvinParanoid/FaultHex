@@ -44,6 +44,9 @@ Not part of 0.2.0-alpha.1.
 
 ### Changed
 
+- **`faulthex serve` no longer waits for the FIX engine's one-second poll** to
+  send its Logout or to stop listening, so runs end sooner. QuickFIX patch
+  0007 lets the acceptor's thread be woken; the patch stack is now 0001-0007.
 - **FIX 4.4 conformance of refusals:** an ExecutionReport *Rejected* carries
   OrderQty (38) as the order gave it (or omits it for an order sized by
   CashOrderQty); an order with neither is answered with a
