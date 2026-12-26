@@ -11,7 +11,8 @@ order and fills it. `session-only` executes nothing: it establishes the
 session, holds it for a planned period and closes it; see
 [The session-only profile](#the-session-only-profile). A third, `scenario`,
 follows a script you write (many orders, partial fills, rejects, cancels,
-delays); it has its own reference, [scenarios.md](scenarios.md).
+delays), and can wait for your application to cancel or replace an order
+and answer it; it has its own reference, [scenarios.md](scenarios.md).
 
 It is the counterpart of `faulthex demo`. A demo runs both sides itself — the
 client engine, the relay with its fault, the broker — and can therefore judge
@@ -666,6 +667,15 @@ EVALUATED.
 
 ERROR outranks FAIL: when evidence is missing, the run gives no verdict at
 all.
+
+In the `scenario` profile, a scenario with `expect` steps also judges your
+application's cancel and replace requests. The exit code then follows the
+overall **Result**: 1 when a client expectation failed (the request did not
+come, came different, or came before the scenario's expected point), even
+though the simulator passed; 2 when the run could not establish whether it
+came (the session was lost during the window, the run was stopped). The
+terminal then also prints `Client expectations:`, a short diagnosis and
+`Result:`. See [scenarios.md](scenarios.md#cancel-and-replace-on-request).
 
 What the three results mean:
 

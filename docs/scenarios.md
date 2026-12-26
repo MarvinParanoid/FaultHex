@@ -149,12 +149,231 @@ Every report is checked before it is sent (identities, quantities, status
 and ExecType agree, AvgPx present, LastQty and LastPx on trades only). A
 report that fails the check is not sent, and the run ends with ERROR.
 
+## Cancel and replace on request
+
+A scenario can also wait for your application to cancel or replace an
+order, check that it does so, and answer the request the way a broker
+would. This is the interactive order lifecycle: the broker reports, your
+application reacts, and the broker answers the reaction. It exercises the
+code in your application that cancel and replace go through, which a
+script of fills alone never reaches: pending states, trades that arrive
+while a request is pending, ClOrdID chains and refusals.
+
+### The steps
+
+| Step | What the broker does |
+|------|----------------------|
+| `{ "expect": { "request": "cancel", "within_ms": W } }` | waits up to W ms (1–600000) for an OrderCancelRequest (35=F) about this order |
+| `{ "expect": { "request": "replace", "within_ms": W, "qty": Q, "limit_px": P } }` | waits for an OrderCancelReplaceRequest (35=G); `qty` (the new total OrderQty) and `limit_px` are optional and, when given, must match |
+| `{ "pending_cancel": {} }` | ExecutionReport ExecType 6, OrdStatus 6 (Pending Cancel) |
+| `{ "pending_replace": {} }` | ExecutionReport ExecType E, OrdStatus E (Pending Replace) |
+| `{ "accept_cancel": {} }` | ExecutionReport ExecType 4, OrdStatus 4 (Canceled), under the request's ClOrdID |
+| `{ "accept_replace": {} }` | ExecutionReport ExecType 5 (Replaced), with the new terms |
+| `{ "reject_cancel": { "reason": R, "text": T } }` | OrderCancelReject (35=9), CxlRejResponseTo 1 |
+| `{ "reject_replace": { "reason": R, "text": T } }` | OrderCancelReject (35=9), CxlRejResponseTo 2 |
+
+- An `expect` is always mandatory: the run fails when the request does not
+  come, or comes different. There is no optional expect.
+- The steps after an `expect` answer the request it took: optionally a
+  `pending_*`, then `accept_*` or `reject_*`. Trades may come in between,
+  as they do at a real venue.
+- `reason` of `reject_*` is `too_late` (CxlRejReason 0), `broker_option`
+  (2, the default) or `other` (99). When the order filled while the
+  request was pending, the only refusal is `too_late` (and it is the
+  default then).
+- `accept_replace` applies the request as received: OrderQty is the new
+  total, executed quantity included; a total below CumQty fills the order
+  at CumQty. Price (44) is the new limit. ExecType 5 is the first report
+  with the new terms; until then every report, trades included, carries
+  the old ones.
+- A trade during Pending Cancel or Pending Replace is reported with
+  OrdStatus 6 or E, even when it fills the order, under the order's current
+  ClOrdID.
+
+The rules, checked before anything runs: an answer needs an open `expect`
+of its kind; one request at a time per order; `cancel`, `expire` and `hold`
+cannot leave a request unanswered; nothing follows `accept_cancel`; an
+`expect` is not allowed on IOC or FOK scripts; the windows fit in the
+`scenario` timeout. After an `accept_replace` whose `expect` pins `qty`
+(and `limit_px` for a limit order), the rest of the script is checked
+against the new terms before the run; without them a numeric trade
+quantity after the replace gets a warning, and is checked when the request
+arrives. A step that no longer fits then ends the run with ERROR
+(`not_applicable_after_replace`).
+
+### A complete example
+
+Goal: check that your application cancels the rest of a buy order after a
+partial fill. `partial-then-client-cancel.json`:
+
+```json
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-client-cancel",
+  "description": "Buy 100: 40 @ 100.00, then the client cancels the rest. CumQty 40 stays executed; the Canceled report carries no trade.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"accept_cancel": {}}
+      ] }
+  ]
+}
+```
+
+Run it:
+
+```sh
+faulthex scenario validate partial-then-client-cancel.json --config serve-scenario.json
+faulthex serve --config serve-scenario.json --scenario partial-then-client-cancel.json --out run1
+```
+
+What your initiator does: log on, send a buy order for 100 (a limit at
+100.00, for example), and, on the report of the partial fill (40,
+OrdStatus 1), send an OrderCancelRequest with OrigClOrdID = the order's
+ClOrdID and a new ClOrdID.
+
+What it receives: New; Trade 40 @ 100.00 (OrdStatus 1); Canceled (ExecType
+4, ClOrdID = the request's, OrigClOrdID = the order's, CumQty 40, LeavesQty
+0, AvgPx 100.000000, no LastQty). The run ends PASS, exit code 0, with
+`client_expectations.status` = `pass`. To have the broker report Pending
+Cancel first, put `{"pending_cancel": {}}` between the `expect` and the
+`accept_cancel`.
+
+If the application sends a replace instead, the broker answers it with an
+OrderCancelReject (CxlRejReason 2, Text `scenario_expectation_mismatch`),
+stops the script there, and the run ends FAIL, exit code 1:
+
+```text
+Simulator result: PASS
+Client expectations: FAIL
+  Script 'o1', step 2: expected OrderCancelRequest within 10000 ms
+  Observed: a replace request at 812 ms, qty 100, limit_px 101.00
+  Why: expected a OrderCancelRequest, received a OrderCancelReplaceRequest (request differs)
+  Order then: status PartiallyFilled, cum 40, leaves 60
+  Broker answered: OrderCancelReject, CxlRejReason 2 (scenario_expectation_mismatch), handed_to_session
+  Details: summary.json client_expectations, events.jsonl
+Result: FAIL
+```
+
+More examples, one per case: a cancel of a new order
+(`client-cancel-new.json`), a refused cancel
+(`client-cancel-rejected.json`), a trade during Pending
+Cancel (`trade-during-pending-cancel.json`), a fill during
+Pending Cancel (`filled-during-pending-cancel.json`), a replace of
+the price (`client-replace-price.json`), a partial fill then a
+replace of the quantity (`partial-then-replace-qty.json`), a trade during
+Pending Replace (`trade-during-pending-replace.json`) and a refused
+replace (`replace-rejected-order-continues.json`).
+
+### When the expectation is decided
+
+- **Met**: a valid request of the expected kind (and terms) about this
+  order arrives while the window is open.
+- **Mismatch** (FAIL at once): the first new request about this order is
+  the other kind, other terms, or one the broker must refuse (stale
+  OrigClOrdID, wrong Side or Symbol, unusable quantity or price). It is
+  answered with an OrderCancelReject and the script stops. A later, correct
+  request does not undo it.
+- **Not received** (FAIL): the window passed whole, with the session logged
+  on, and no request about this order came.
+- **Not evaluated** (ERROR): the window could not be observed to its end:
+  the session was lost or logged out, the run was stopped or ended by
+  policy. Nothing is said about your application.
+
+**Causality.** A request counts only when your application could have sent
+it in reaction to what the script puts before the `expect`. A request that
+arrives after the broker began handing over the report just before the
+`expect`, but before the `expect` became active, is held for it and decided
+when it activates: sending the cancel as soon as the partial fill arrives
+works, with no timing margin. A request that arrives earlier (for example,
+right after New when the script expects it after a partial fill) is
+**premature**: it is answered with an OrderCancelReject (CxlRejReason 2,
+Text `scenario_request_before_expected_point`) and the expectation fails.
+Only the one request that could belong to the next `expect` is held; the
+broker never queues requests.
+
+**What does not count.** A repeated delivery of a request already received
+(same ClOrdID, same content, with or without PossDup/PossResend) is
+recorded and ignored: it neither meets nor fails an expectation, and it is
+never acted on twice. A request about another order never decides this
+order's expectation. Session messages (Heartbeat, TestRequest, Resend,
+Logout) are not requests.
+
+### How requests are answered
+
+Every request is routed before the scenario sees it. The first rule that
+applies decides:
+
+| Situation | Answer | Status of the rule |
+|-----------|--------|--------------------|
+| no ClOrdID or OrigClOrdID | recorded, not answered | FIX requirement (the FIX engine normally refuses it first) |
+| repeated delivery: same ClOrdID, same content | ignored | FaultHex policy, as for orders |
+| a ClOrdID already used, different content | 35=9, CxlRejReason 6 | FIX: ClOrdID is unique per session |
+| OrigClOrdID names no order of the run | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | FIX requirement |
+| the order already has a request open | 35=9, CxlRejReason 3 | **FaultHex policy**: one unresolved request per order. FIX allows a broker to accept more |
+| the order is filled, canceled or expired | 35=9, CxlRejReason 0 | FIX requirement |
+| OrigClOrdID is an earlier or a refused ClOrdID | 35=9, CxlRejReason 99, Text `stale_orig_cl_ord_id` | FIX: OrigClOrdID is the last accepted ClOrdID |
+| OrderID, Side or Symbol differ from the order | 35=9, CxlRejReason 99 | FIX: they must not change |
+| replace changes OrdType | 35=9, CxlRejReason 99 | **MVP limitation**: FIX allows it; this version does not |
+| replace quantity not a positive whole number, or unusable price | 35=9, CxlRejReason 99 | MVP limitation (whole quantities, two decimals) |
+| limit replace without Price | BusinessMessageReject, reason 5 | FIX: Price is conditionally required |
+| otherwise | the scenario decides | |
+
+Counterparty options, not FIX requirements: whether to report Pending
+Cancel or Pending Replace at all (`pending_*` is optional), whether to
+accept or refuse, and the CxlRejReason of a refusal. Unsupported in this
+version: replacing Side, Symbol or OrdType; requests on an order before
+its `ack`; mass cancel (35=q); order status requests (35=H); replace of a
+replace that is still pending.
+
+### What FaultHex checks, and what you check
+
+FaultHex checks its own side: every report it sends is checked before it
+leaves (ExecType and OrdStatus agree, ClOrdID and OrigClOrdID follow the
+request chain, OrderQty = CumQty + LeavesQty, terms change only on
+Replaced); its book stays consistent; your application sent the requests
+the scenario expects, when it expects them. It cannot see what your
+application did with the reports: whether it moved the order to Canceled,
+kept the old ClOrdID after a refused replace, counted a trade during
+Pending Cancel, or showed the new limit after Replaced. Check those in your
+application, against `broker_state.json`, which lists every order version
+and every OrderCancelReject the broker sent.
+
+### Artifacts
+
+A scenario with `expect` adds to `summary.json`:
+
+- `status`: the overall result, PASS, FAIL or ERROR; `simulator.status`
+  stays the broker's own verdict, without the client's expectations;
+- `client_expectations`: `status` (`pass`, `fail`, `not_evaluated`, or
+  `none` for a scenario without `expect`) and, for every `expect`, its
+  `result`, what was expected, what was observed, why it failed, the
+  order's quantities and status at that point, and the broker's answer;
+- `requests`: every cancel and replace request, with its route, how it was
+  decided and how it was answered;
+- `failure`: on FAIL, `kind` = `client_expectation` (your application did
+  not do what the scenario expects) or `broker_invariant` (the broker broke
+  its own rules);
+- `diagnosis`: the lines the CLI prints;
+- `scenario.outcome`: `completed_with_failed_expectations` when every
+  script ended and at least one stopped at a failed expectation.
+
+`broker_state.json` adds, per order, its `versions` (each accepted
+ClOrdID with its quantity and price), the `request` still open at the end,
+if any, and its `cancel_rejects`. A scenario without `expect` gives the
+same results, files and exit codes as before.
+
 ## Other messages
 
-- A cancel request (F) or a cancel/replace request (G) is answered with an
-  OrderCancelReject (35=9): CxlRejResponseTo 1 or 2, CxlRejReason 1 for an
-  unknown order, 0 for one that is already done. Orders are never canceled
-  or replaced on request in this version.
+- In a scenario without `expect`, a cancel request (F) or a cancel/replace
+  request (G) is answered with an OrderCancelReject (35=9): CxlRejResponseTo
+  1 or 2, CxlRejReason 1 for an unknown order, 0 for one that is already
+  done, 99 otherwise. With `expect`, see
+  [Cancel and replace on request](#cancel-and-replace-on-request).
 - Any other application message is answered with a BusinessMessageReject,
   and handled as `on_unexpected` says.
 - A repeated ClOrdID for an order the broker already holds is ignored when
@@ -169,6 +388,15 @@ A scenario run reports, as every serve run does:
   was handed to the session; ERROR when the run could not finish (timeout,
   lost connection, a report not sent); FAIL when the broker's own book
   broke an invariant.
+- **Client expectations** (only with `expect`): FAIL when your application
+  did not send a request the scenario expects, or sent another one; the
+  overall **Result** is then FAIL even though the simulator passed. ERROR
+  wins over FAIL: when the run could not finish, the result is ERROR, and
+  a failed expectation stays recorded in `client_expectations`.
+
+FAIL means a violation was proven: by the broker, or by your application.
+ERROR means the run could not establish a verdict. Exit codes: 0 PASS,
+1 FAIL, 2 ERROR, 64 usage.
 - **External business verdict**: always NOT EVALUATED. serve sees what it
   sent, not what your application did with it.
 
@@ -219,7 +447,11 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
 
 ## Limits of this version
 
-- No assertions on the initiator's behaviour: a scenario drives the broker,
-  it does not judge the client.
-- No cancel or replace on request, no trade corrections, no market data.
+- Assertions on the initiator only through `expect`: whether it sends the
+  cancel or replace the scenario expects, in time. What it does with the
+  reports is not observed.
+- One unresolved request per order; no replace of OrdType, Side or Symbol;
+  no mass cancel, order status request, trade corrections or market data.
+- Idempotency covers one run: a repeated request is recognised within the
+  run that received it, not across runs or processes.
 - One initiator, one session, loopback only.

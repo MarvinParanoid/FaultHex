@@ -149,6 +149,29 @@ agree is refused, with the reason. Only the run's own first order is executed.
 [docs/serve.md](docs/serve.md) is the reference: configuration, lifecycle,
 sequence policy, evidence and troubleshooting.
 
+### Scripted brokers, and cancel or replace on request
+
+The `scenario` profile follows a JSON script per order: acknowledge, partial
+fills at given prices, rejects, venue cancels, delays. A script can also
+wait for your application to cancel or replace the order, and answer it as a
+broker would, with Pending Cancel or Pending Replace, trades while the
+request is pending, Canceled or Replaced, or an OrderCancelReject:
+
+```json
+"steps": [
+  {"ack": {}},
+  {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+  {"expect": {"request": "cancel", "within_ms": 10000}},
+  {"accept_cancel": {}}
+]
+```
+
+An `expect` is mandatory: when your application does not send the request
+in time, sends another one, or sends it before the report it should react
+to, the run ends FAIL (exit code 1) and says which order, which step and
+what came instead. A lost session during the window is an ERROR (exit code
+2), not a FAIL. See [docs/scenarios.md](docs/scenarios.md#cancel-and-replace-on-request).
+
 ## Evidence and verdicts
 
 Every run writes into `--out`:
@@ -240,10 +263,12 @@ presets, the test gates and how to build a distribution kit are in
 - **`serve`:** one session per run. The `new-then-fill` profile takes one
   order (Buy, Market or Limit) and fills it completely at a fixed price; the
   `session-only` profile takes none. The `scenario` profile follows a script
-  (many orders, Buy and Sell, partial fills, rejects, venue cancels, delays)
-  but never cancels or replaces on request.
+  (many orders, Buy and Sell, partial fills, rejects, venue cancels, delays,
+  cancel and replace on request), with one unresolved request per order and
+  no replace of Side, Symbol or OrdType.
 - **`serve` does not evaluate your application's business state.** Its
-  verdict covers the simulated broker only.
+  verdict covers the simulated broker, and, with `expect`, which requests
+  your application sent and when; not what it did with the reports.
 - **No idempotency across runs.** Each run starts a fresh FIX session and
   remembers nothing from earlier runs. An order resent from an earlier run is
   not executed; a fresh order that repeats an earlier `ClOrdID` is.

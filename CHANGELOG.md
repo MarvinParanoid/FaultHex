@@ -10,6 +10,28 @@ Not part of 0.2.0-alpha.1.
 
 ### Added
 
+- **Cancel and replace on request in the `scenario` profile.** Seven new
+  steps in `faulthex.scenario/1`: `expect` (a mandatory OrderCancelRequest or
+  OrderCancelReplaceRequest about the order, within a window, optionally with
+  the new quantity and limit), `pending_cancel`, `pending_replace`,
+  `accept_cancel`, `accept_replace`, `reject_cancel`, `reject_replace`.
+  Trades may come while a request is pending (reported with OrdStatus 6 or
+  E); new terms apply from ExecType 5; a refused replace keeps the order's
+  ClOrdID and terms. Every request is routed before the scenario sees it:
+  repeated deliveries are ignored, and requests that name an unknown,
+  finished or replaced order, or one that already has a request open, are
+  refused with an OrderCancelReject and a stated CxlRejReason. A request
+  that arrives before the report it should react to does not meet the
+  expectation. Examples in `examples/scenarios/`; reference in
+  `docs/scenarios.md`.
+- **Client expectations in the result.** With `expect`, `summary.json`
+  carries `client_expectations` (each expectation, what was observed, why it
+  failed), `requests`, `failure.kind` and `diagnosis`; `status` and the exit
+  code follow the overall result (1 when an expectation failed, 2 when it
+  could not be evaluated), while `simulator.status` keeps the broker's own
+  verdict. `broker_state.json` lists each order's versions and the
+  OrderCancelRejects sent. A scenario without `expect` gives the same
+  results and exit codes as before.
 - **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
   JSON file (`faulthex.scenario/1`) describes, per expected order, what the
   broker does: acknowledge, execute in parts at given prices, reject, hold,

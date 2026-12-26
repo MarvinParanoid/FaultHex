@@ -325,7 +325,7 @@ your initiator's session handling alone.
 
 The `scenario` profile follows a script you write: many orders, Buy and Sell,
 partial fills at different prices, rejects, holds, venue cancels and expiries,
-with delays. The kit has ten examples and a configuration for them:
+with delays, and cancel or replace on request. The kit has nineteen examples and a configuration for them:
 
 ```bash
 EX="$KIT/share/doc/faulthex/examples/scenarios"
@@ -337,6 +337,24 @@ EX="$KIT/share/doc/faulthex/examples/scenarios"
 Connect your initiator as in step 4 (port 19877). Besides the files of step 6,
 the run directory holds `broker_state.json`, the broker's book at the end.
 Reference: `share/doc/faulthex/scenarios.md` in the kit.
+
+A scenario can also wait for your application to cancel or replace an order.
+`partial-then-client-cancel.json` sends New and a partial fill of 40, then
+expects an OrderCancelRequest for the order within 10 seconds:
+
+```bash
+"$KIT/bin/faulthex" serve --config "$EX/serve-scenario.json" \
+  --scenario "$EX/partial-then-client-cancel.json" --out runs/cancel
+```
+
+Send a buy order for 100; when the report of the partial fill arrives, send an
+OrderCancelRequest with OrigClOrdID = the order's ClOrdID. The broker answers
+with Canceled (CumQty 40, LeavesQty 0) and the run ends PASS. If no request
+comes within the window, or a different one comes, the run ends FAIL (exit
+code 1) and prints what was expected and what was observed. The other
+interactive examples cover a cancel of a new order, refused cancels and
+replaces, trades during Pending Cancel and Pending Replace, and a replace of
+price or quantity.
 
 ### 9. The output directory and privacy
 
