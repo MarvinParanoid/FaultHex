@@ -269,7 +269,7 @@ presets, the test gates and how to build a distribution kit are in
   Windows
 - [docs/serve.md](docs/serve.md): `faulthex serve` reference
 - [docs/scenarios.md](docs/scenarios.md): the `scenario` profile: scripted
-  broker behaviour
+  broker behaviour, and short runs for automated clients
 - [docs/architecture.md](docs/architecture.md): how the experiments work, and
   the evidence model
 - [docs/order-model.md](docs/order-model.md): order states, quantity

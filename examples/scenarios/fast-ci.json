@@ -1,0 +1,11 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "fast-ci",
+  "description": "For an automated client that logs out by itself once it has its reports: no window after the last report, and the broker waits for the client's Logout.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy" },
+      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } } ] }
+  ],
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}

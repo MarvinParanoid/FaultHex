@@ -36,6 +36,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -136,6 +139,12 @@ FIX::Message logon_with_heartbeat(int seconds) {
   logon.setField(FIX::FIELD::EncryptMethod, "0");
   logon.setField(FIX::FIELD::HeartBtInt, std::to_string(seconds));
   return logon;
+}
+
+std::string example_text(const std::string &name) {
+  std::ifstream in(std::filesystem::path{FAULTHEX_SOURCE_DIR} / "examples" / "scenarios" / name, std::ios::binary);
+  REQUIRE(in.good());
+  return {std::istreambuf_iterator<char>(in), {}};
 }
 
 } // namespace
@@ -429,6 +438,87 @@ TEST_CASE("serve connections have TCP_NODELAY, the demo's settings are unchanged
   client.close();
   bare->acceptor.stop();
 #endif
+}
+
+TEST_CASE("the fast-ci example: the client's Logout ends the run, and its reject is still seen",
+          "[wakeup][serve][scenario][m1.1-p]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, example_text("fast-ci.json"));
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  auto order = synthetic_order("SYN-FAST-1", "SYNX", "100");
+  order.removeField(FIX::FIELD::TimeInForce);
+  order.removeField(FIX::FIELD::ExecInst);
+  raw.send(order, "D");
+  (void)raw.read_messages(3); // Logon, New, Filled
+  FIX::Message reject;
+  reject.setField(FIX::FIELD::RefSeqNum, RawInitiator::field(raw.messages().back(), 34));
+  reject.setField(FIX::FIELD::RefMsgType, "8");
+  reject.setField(FIX::FIELD::BusinessRejectReason, "0");
+  raw.send(reject, "j");
+  raw.logout();
+  (void)raw.read_for(kTimeout, false);
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+
+  CHECK(raw.types() == std::vector<std::string>{"A", "8", "8", "5"});
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::initiator_logout);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  const auto &rejects = summary.at("session").at("business_message_rejects");
+  CHECK(rejects.at("inbound") == 1);
+  CHECK(rejects.at("inbound_references").at("confirmed") == 1);
+  CHECK(std::ranges::any_of(outcome.warnings, [](const std::string &w) {
+    return w.find("BusinessMessageReject") != std::string::npos;
+  }));
+}
+
+TEST_CASE("the fast-ci example: a client that never logs out meets the logout timeout",
+          "[wakeup][serve][scenario][m1.1-p]") {
+  Timeouts timeouts;
+  timeouts.logout = 1;
+  ServeRun run(timeouts, std::nullopt, {}, {}, example_text("fast-ci.json"));
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  auto order = synthetic_order("SYN-FAST-2", "SYNX", "100");
+  order.removeField(FIX::FIELD::TimeInForce);
+  order.removeField(FIX::FIELD::ExecInst);
+  raw.send(order, "D");
+  (void)raw.read_for(kTimeout); // the broker's Logout, answered
+  const auto &outcome = run.finish();
+
+  CHECK(raw.types() == std::vector<std::string>{"A", "8", "8", "5"});
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::observation_window_elapsed);
+}
+
+TEST_CASE("the default observation window after the last report is still one second",
+          "[wakeup][serve][scenario][m1.1-p]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, example_text("market-buy-fill.json"));
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  auto order = synthetic_order("SYN-WINDOW-1", "SYNX", "100");
+  order.removeField(FIX::FIELD::TimeInForce);
+  order.removeField(FIX::FIELD::ExecInst);
+  raw.send(order, "D");
+  (void)raw.read_messages(3);
+  const auto filled = Clock::now();
+  (void)raw.read_messages(4); // the broker's Logout
+  // A lower bound: the window can only be longer on a busy machine. The
+  // margin is for this test's own late reading of the last report.
+  CHECK(Clock::now() - filled > 500ms);
+  raw.logout();
+  (void)raw.read_for(kTimeout, false);
+  const auto &outcome = run.finish();
+
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::broker_initiated_logout);
+  const auto scenario = read_json(run.out() / "scenario.json");
+  CHECK(scenario.at("end").at("after_last_step_ms") == 1000);
 }
 
 } // namespace faulthex::test

@@ -325,7 +325,7 @@ your initiator's session handling alone.
 
 The `scenario` profile follows a script you write: many orders, Buy and Sell,
 partial fills at different prices, rejects, holds, venue cancels and expiries,
-with delays. The kit has ten examples and a configuration for them:
+with delays. The kit has eleven examples and a configuration for them:
 
 ```bash
 EX="$KIT/share/doc/faulthex/examples/scenarios"
@@ -333,6 +333,10 @@ EX="$KIT/share/doc/faulthex/examples/scenarios"
 "$KIT/bin/faulthex" serve --config "$EX/serve-scenario.json" \
   --scenario "$EX/new-partial-filled.json" --out runs/scenario
 ```
+
+For automated tests, `fast-ci.json` ends the run on your client's own Logout,
+without the default one-second window; see
+[scenarios.md](scenarios.md#short-runs-in-ci).
 
 Connect your initiator as in step 4 (port 19877). Besides the files of step 6,
 the run directory holds `broker_state.json`, the broker's book at the end.

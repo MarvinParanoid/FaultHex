@@ -135,6 +135,40 @@ The rules of a script, checked before anything runs:
   expire;
 - the delays fit in the configured `scenario` timeout.
 
+### Short runs in CI
+
+After the last step the broker keeps the session open for
+`after_last_step_ms`, one second unless the scenario says otherwise, and then
+logs out. That window is there for what your client may still send: a
+BusinessMessageReject, another order, its own Logout. It is part of every
+run's duration.
+
+A controlled client that logs out by itself, once it has every report it
+expects, does not need the window. `fast-ci.json` is written for it:
+
+```json
+"end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+```
+
+- The client sends the Logout. The broker answers it and the run ends with
+  `initiator_logout`.
+- Until then the broker waits, for up to `timeouts_seconds.logout`. If no
+  Logout comes, the broker logs out itself, and the run ends with
+  `observation_window_elapsed` as its termination; the verdict does not change
+  for that. A client that never logs out therefore makes the run longer, not
+  shorter.
+- What the client sends before its Logout is still recorded, a
+  BusinessMessageReject included. A client that has something to say about the
+  last report has to say it before it logs out.
+
+Keep the default window for a client that does not log out by itself, or when
+you want to see what arrives late. With `"logout": "broker"` and a window of
+0, the broker logs out right after its last report, and a late reject may go
+unseen.
+
+How long a whole run takes also depends on the client: some FIX engines act on
+a one-second timer of their own.
+
 ## What the broker computes
 
 - **CumQty, LeavesQty** from the trades. A cancel or an expire sets

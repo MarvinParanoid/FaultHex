@@ -42,6 +42,11 @@ Not part of 0.2.0-alpha.1.
   exit codes are unchanged; `new-then-fill` and `session-only` still FAIL on
   any reject.
 
+- **Example `fast-ci.json`** for automated clients that log out by themselves:
+  the scenario has no window after the last report and waits for the client's
+  Logout. The default window of one second is unchanged. See "Short runs in
+  CI" in `docs/scenarios.md`.
+
 ### Changed
 
 - **`faulthex serve` no longer waits for the FIX engine's one-second poll** to

@@ -18,7 +18,8 @@ set(FAULTHEX_SCENARIO_EXAMPLES
   delayed-execution.json
   two-sequential-orders.json
   partial-then-venue-cancel.json
-  cross-sequence.json)
+  cross-sequence.json
+  fast-ci.json)
 # The example the end-to-end check of an extracted kit runs.
 set(FAULTHEX_SCENARIO_E2E_EXAMPLE new-partial-filled.json)
 # The scenario reference, installed beside serve.md.

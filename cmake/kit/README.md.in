@@ -42,7 +42,7 @@ that you run yourself, and waits for it; the kit does not contain one.
 
 With the `scenario` profile, `faulthex serve` follows a script you write in a
 separate JSON file: per expected order, acknowledge, execute in parts at
-given prices, reject, hold, cancel the rest or expire, with delays. Ten
+given prices, reject, hold, cancel the rest or expire, with delays. Eleven
 examples and a matching configuration are in
 [`@FAULTHEX_KIT_DOC@examples/scenarios/`](@FAULTHEX_KIT_DOC@examples/scenarios/).
 The reference is [scenarios.md](@FAULTHEX_KIT_DOC@scenarios.md).
