@@ -51,6 +51,10 @@ enum class CheckKind : std::uint8_t {
   /// A business invariant. A failed invariant check is a FAIL: the run did
   /// happen as described, and the system under test got the answer wrong.
   invariant,
+  /// An expectation the user declared about the client (M1.2, `expect` in a
+  /// scenario). A failed one is a FAIL, like an invariant; an ERROR still
+  /// outranks it. Only the scenario profile produces this kind.
+  expectation,
 };
 
 [[nodiscard]] std::string_view to_string(CheckKind kind) noexcept;

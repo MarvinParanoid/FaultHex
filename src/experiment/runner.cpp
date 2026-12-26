@@ -720,7 +720,12 @@ std::string_view to_string(Status status) noexcept {
 }
 
 std::string_view to_string(CheckKind kind) noexcept {
-  return kind == CheckKind::evidence ? "evidence" : "invariant";
+  switch (kind) {
+  case CheckKind::evidence:    return "evidence";
+  case CheckKind::invariant:   return "invariant";
+  case CheckKind::expectation: return "expectation";
+  }
+  return "unknown";
 }
 
 Outcome run(const Options &options) noexcept try {

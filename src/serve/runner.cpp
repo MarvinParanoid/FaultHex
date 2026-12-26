@@ -1363,7 +1363,9 @@ ServeOutcome serve(const ServeOptions &options, const ProgressSink &progress) no
     return run_scenario(options, progress);
   }
   Run run(options, progress);
-  return run.execute();
+  auto outcome = run.execute();
+  outcome.status = outcome.simulator; // no client expectations outside the scenario profile
+  return outcome;
 } catch (const std::exception &e) {
   ServeOutcome failed;
   failed.summary = std::format("serve: the run could not be set up: {}", e.what());

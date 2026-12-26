@@ -24,6 +24,7 @@
 #include "faulthex/serve/lifecycle.hpp"
 #include "faulthex/serve/refusal.hpp"
 #include "faulthex/serve/report_check.hpp"
+#include "faulthex/serve/request_routing.hpp"
 #include "faulthex/serve/scenario.hpp"
 
 #include "experiment/checks.hpp"
@@ -40,8 +41,10 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,25 +72,112 @@ constexpr std::size_t kMaxListed = 64;
 
 /// Timer tags: kind * kTagStride + script index.
 constexpr std::uint64_t kTagStride = 1'000'000;
-enum class TimerKind : std::uint64_t { step = 1, deadline = 2, end_window = 3, logout_wait = 4 };
+enum class TimerKind : std::uint64_t { step = 1, deadline = 2, end_window = 3, logout_wait = 4, expect_deadline = 5 };
 std::uint64_t tag(TimerKind kind, std::size_t script = 0) {
   return static_cast<std::uint64_t>(kind) * kTagStride + script;
 }
 TimerKind kind_of(std::uint64_t t) { return static_cast<TimerKind>(t / kTagStride); }
 std::size_t script_of(std::uint64_t t) { return t % kTagStride; }
 
-enum class ScriptState : std::uint8_t { unbound, running, holding, completed, interrupted, failed };
+/// expectation_failed (M1.2): the script stopped at a client expectation that
+/// was decided against the client. It is settled -- the run has its answer
+/// for this order -- and its remaining steps are not executed.
+enum class ScriptState : std::uint8_t { unbound, running, holding, completed, interrupted, failed, expectation_failed };
 std::string_view to_string(ScriptState s) noexcept {
   switch (s) {
-  case ScriptState::unbound:     return "unbound";
-  case ScriptState::running:     return "running";
-  case ScriptState::holding:     return "holding";
-  case ScriptState::completed:   return "completed";
-  case ScriptState::interrupted: return "interrupted";
-  case ScriptState::failed:      return "failed";
+  case ScriptState::unbound:            return "unbound";
+  case ScriptState::running:            return "running";
+  case ScriptState::holding:            return "holding";
+  case ScriptState::completed:          return "completed";
+  case ScriptState::interrupted:        return "interrupted";
+  case ScriptState::failed:             return "failed";
+  case ScriptState::expectation_failed: return "expectation_failed";
   }
   return "unknown";
 }
+
+/// What became of one `expect` step (M1.2).
+///
+///   not_reached    the script never got to it
+///   waiting        active: the window is open
+///   met            the request came, in time, and as expected
+///   mismatch       a new request about this order came and was not the one
+///                  expected (kind, terms, or reference)
+///   premature      a request came before the report that precedes the
+///                  expectation was handed to the FIX engine: the client did
+///                  not act on what the scenario puts before it (F-M48)
+///   not_received   the window passed whole, the session logged on, nothing
+///   not_evaluated  the window could not be observed whole (session ended,
+///                  run stopped, policy end): no verdict about the client
+enum class ExpectResult : std::uint8_t { not_reached, waiting, met, mismatch, premature, not_received, not_evaluated };
+std::string_view to_string(ExpectResult r) noexcept {
+  switch (r) {
+  case ExpectResult::not_reached:   return "not_reached";
+  case ExpectResult::waiting:       return "waiting";
+  case ExpectResult::met:           return "met";
+  case ExpectResult::mismatch:      return "mismatch";
+  case ExpectResult::premature:     return "premature";
+  case ExpectResult::not_received:  return "not_received";
+  case ExpectResult::not_evaluated: return "not_evaluated";
+  }
+  return "unknown";
+}
+bool decided_against(ExpectResult r) noexcept {
+  return r == ExpectResult::mismatch || r == ExpectResult::premature || r == ExpectResult::not_received;
+}
+
+struct ExpectRecord {
+  std::size_t step{};
+  model::RequestKind request{model::RequestKind::cancel};
+  std::int64_t within_ms{};
+  std::optional<model::Quantity> qty;
+  std::optional<model::Price> limit_px;
+  ExpectResult result{ExpectResult::not_reached};
+  std::int64_t activated_ms{-1};
+  std::int64_t deadline_ms{-1};
+  std::int64_t observed_ms{-1};
+  bool early{}; ///< the request had arrived before the window opened, and was held
+  // The request that decided it, if one did.
+  std::optional<std::size_t> request_index;
+  std::string observed_request; ///< "cancel" | "replace"
+  std::string observed_qty;
+  std::string observed_px;
+  std::string refers_to;
+  std::string route;
+  std::vector<std::string> mismatch;
+  std::string detail;
+  // The order when it was decided.
+  model::Quantity order_qty{};
+  model::Quantity cum_qty{};
+  model::Quantity leaves_qty{};
+  std::string ord_status;
+  std::string answer; ///< what the broker answered the deciding request
+  std::uint64_t event_id{};
+};
+
+/// One OrderCancelRequest or OrderCancelReplaceRequest as the run handled it (M1.2).
+struct RequestRecord {
+  std::size_t index{};
+  std::uint64_t event_id{};
+  std::int64_t received_ms{};
+  std::uint64_t seq_num{};
+  char msg_type{'F'};
+  std::string cl_ord_id;      ///< through the allow-list
+  std::string orig_cl_ord_id; ///< through the allow-list
+  bool poss_dup{};
+  bool poss_resend{};
+  std::optional<std::size_t> script;
+  std::string order_id;
+  std::string refers_to;
+  std::string route;
+  /// consumed (met an expectation), held, refused, expectation_failed,
+  /// duplicate_delivery, unanswered, not_handled (M1.1 answer)
+  std::string decision;
+  std::string answer;  ///< order_cancel_reject | business_message_reject | none
+  int cxl_rej_reason{-1};
+  std::string text;
+  std::string hand_off;
+};
 
 struct StepRecord {
   std::size_t index{};
@@ -119,6 +209,14 @@ json stages_json(const StepRecord &r) {
               {"delivery", "not_observed"}};
 }
 
+struct HeldRequest {
+  std::size_t request{};     ///< index into the engine's inbound requests
+  std::size_t record{};      ///< index into requests_
+  Clock::time_point at{};    ///< when it was registered
+  RequestFacts facts;
+  Routing routing;
+};
+
 struct ScriptRun {
   ScriptState state{ScriptState::unbound};
   std::optional<std::size_t> inbound; ///< index into the engine's inbound orders
@@ -130,13 +228,39 @@ struct ScriptRun {
   std::vector<StepRecord> steps;
   std::uint64_t bound_event{};
   std::string detail;
+  // M1.2.
+  std::vector<ExpectRecord> expects;          ///< one per expect step, in order
+  std::optional<std::size_t> active;          ///< the expect whose window is open
+  std::uint64_t expect_timer{};
+  std::optional<HeldRequest> held;            ///< a request held for the next expect
+  /// When the hand-off of this script's latest report or OrderCancelReject
+  /// to the FIX engine began: the causal boundary of the next expect (F-M48).
+  std::optional<Clock::time_point> handoff_started;
+  std::vector<std::string> refused_cl_ord_ids; ///< requests about this order the broker refused
+  std::vector<json> cancel_rejects;           ///< every OrderCancelReject about this order
 };
 
 class ScenarioRun {
 public:
   ScenarioRun(const ServeOptions &options, const ProgressSink &progress)
       : options_(options), scenario_(*options.scenario), progress_(progress),
-        journal_(options.out, options.journal_limits), queue_(clock_), scripts_(scenario_.orders.size()) {}
+        journal_(options.out, options.journal_limits), queue_(clock_), scripts_(scenario_.orders.size()) {
+    for (std::size_t i = 0; i < scripts_.size(); ++i) {
+      const auto &steps = scenario_.orders[i].steps;
+      for (std::size_t k = 0; k < steps.size(); ++k) {
+        if (steps[k].action == Action::expect) {
+          ExpectRecord record;
+          record.step = k;
+          record.request = steps[k].request;
+          record.within_ms = steps[k].within_ms;
+          record.qty = steps[k].expect_qty;
+          record.limit_px = steps[k].expect_limit_px;
+          scripts_[i].expects.push_back(std::move(record));
+          has_expect_ = true;
+        }
+      }
+    }
+  }
 
   ServeOutcome execute();
 
@@ -176,7 +300,27 @@ private:
   void session(fixtures::BrokerEngine &engine);
   void run_scripts(fixtures::BrokerEngine &engine);
   void on_order(fixtures::BrokerEngine &engine, std::size_t index);
-  void on_request(fixtures::BrokerEngine &engine, std::size_t index);
+  void on_request(fixtures::BrokerEngine &engine, std::size_t index, Clock::time_point at);
+  void answer_unhandled_request(fixtures::BrokerEngine &engine, std::size_t index);
+  // M1.2: the interactive lifecycle.
+  [[nodiscard]] std::vector<OrderView> order_views() const;
+  [[nodiscard]] std::optional<std::size_t> next_expect(std::size_t script) const;
+  [[nodiscard]] ExpectRecord *expect_at_step(std::size_t script, std::size_t step);
+  void activate_expect(fixtures::BrokerEngine &engine, std::size_t script);
+  void on_expect_deadline(fixtures::BrokerEngine &engine, std::size_t script);
+  void decide_expectation(fixtures::BrokerEngine &engine, std::size_t script, const HeldRequest &request, bool early);
+  void fail_expectation(std::size_t script, ExpectRecord &record, ExpectResult result, std::string detail);
+  void observe(ExpectRecord &record, const HeldRequest &request, const RequestRecord &logged);
+  void snapshot_order(std::size_t script, ExpectRecord &record);
+  HandOff send_cancel_reject(fixtures::BrokerEngine &engine, std::optional<std::size_t> script,
+                                 const RequestFacts &facts, int reason, const std::string &text,
+                                 RequestRecord &logged);
+  void after_replace(std::size_t script);
+  void answer_request_step(fixtures::BrokerEngine &engine, std::size_t script, const Step &step, StepRecord &record);
+  [[nodiscard]] json client_expectations_json() const;
+  [[nodiscard]] json requests_json() const;
+  [[nodiscard]] std::vector<std::string> diagnosis() const;
+  [[nodiscard]] const ExpectRecord *first_failed_expectation(std::size_t *script = nullptr) const;
   void on_unsupported(std::size_t index);
   void on_step(fixtures::BrokerEngine &engine, std::size_t script);
   void schedule_step(std::size_t script, Clock::time_point from);
@@ -259,6 +403,12 @@ private:
   std::vector<std::uint64_t> hand_off_events_;
   bool broker_state_written_{};
   std::string broker_state_error_;
+
+  // M1.2.
+  bool has_expect_{};
+  std::vector<RequestRecord> requests_;
+  std::vector<EarlierRequest> earlier_requests_;
+  std::set<std::string> order_cl_ord_ids_;
 
   std::string tag_{run_tag()};
   std::size_t next_order_{1};
@@ -397,7 +547,7 @@ void ScenarioRun::await_logout_answer(fixtures::BrokerEngine &engine, Clock::dur
 bool ScenarioRun::all_settled() const {
   return std::ranges::all_of(scripts_, [](const ScriptRun &s) {
     return s.state == ScriptState::completed || s.state == ScriptState::holding || s.state == ScriptState::failed
-        || s.state == ScriptState::interrupted;
+        || s.state == ScriptState::interrupted || s.state == ScriptState::expectation_failed;
   });
 }
 
@@ -412,10 +562,26 @@ void ScenarioRun::maybe_finish() {
 }
 
 void ScenarioRun::interrupt_open(std::string_view why) {
-  for (auto &script : scripts_) {
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    auto &script = scripts_[i];
     if (script.state == ScriptState::running || script.state == ScriptState::holding) {
       script.state = ScriptState::interrupted;
       script.detail = std::string{why};
+      // An open window that could not be observed to its end says nothing
+      // about the client (F-M49): not_evaluated, never not_received.
+      if (script.active) {
+        auto &record = script.expects[*script.active];
+        record.result = ExpectResult::not_evaluated;
+        record.detail = std::string{why};
+        record.event_id = note("expectation_not_evaluated",
+                               {{"script", scenario_.orders[i].id}, {"step", record.step}, {"reason", why}});
+        queue_.cancel(script.expect_timer);
+        script.active.reset();
+      }
+      if (script.held) {
+        requests_[script.held->record].decision = "unanswered";
+        script.held.reset();
+      }
     }
   }
 }
@@ -461,7 +627,7 @@ void ScenarioRun::run_scripts(fixtures::BrokerEngine &engine) {
       switch (event.inbound.kind) {
       case InboundKind::order:           on_order(engine, event.inbound.index); break;
       case InboundKind::cancel_request:
-      case InboundKind::replace_request: on_request(engine, event.inbound.index); break;
+      case InboundKind::replace_request: on_request(engine, event.inbound.index, event.at); break;
       case InboundKind::unsupported_message:
         on_unsupported(event.inbound.index);
         if (scenario_.on_unexpected == UnexpectedPolicy::end_run) {
@@ -498,6 +664,7 @@ void ScenarioRun::run_scripts(fixtures::BrokerEngine &engine) {
     // A timer.
     switch (kind_of(event.tag)) {
     case TimerKind::step: on_step(engine, script_of(event.tag)); break;
+    case TimerKind::expect_deadline: on_expect_deadline(engine, script_of(event.tag)); break;
     case TimerKind::deadline:
       if (finishing_ && end_window_elapsed_) {
         break;
@@ -596,6 +763,9 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
     event["unreadable"] = to_json(inbound.order.error(), text_, "orders");
   }
   const auto received_id = note("order_received", event);
+  if (inbound.order) {
+    order_cl_ord_ids_.insert(inbound.order->cl_ord_id); // spent for requests too (M1.2)
+  }
 
   // SC-2: an order of a later session is not the run's.
   if (origin == fixtures::OrderOrigin::outside_run_session) {
@@ -774,20 +944,42 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
     return;
   }
 
+  if (step.action == Action::expect) {
+    activate_expect(engine, i);
+    return;
+  }
+  if (step.action == Action::reject_cancel || step.action == Action::reject_replace) {
+    answer_request_step(engine, i, step, record);
+    return;
+  }
+
   const auto exec_id = new_exec_id();
   std::expected<model::ExecutionReport, model::LedgerError> report = std::unexpected(model::LedgerError{});
-  const auto leaves = [&] {
+  const auto current = [&]() -> std::optional<model::BookOrder> {
     const auto book = ledger_.book();
     const auto found = std::ranges::find_if(book.orders, [&](const model::BookOrder &o) { return o.order_id == script.order_id; });
-    return found == book.orders.end() ? model::Quantity{0} : found->leaves_qty;
+    return found == book.orders.end() ? std::nullopt : std::optional{*found};
+  };
+  const auto leaves = [&] {
+    const auto o = current();
+    return o ? o->leaves_qty : model::Quantity{0};
   };
   switch (step.action) {
   case Action::ack:    report = ledger_.acknowledge(script.order_id, exec_id); break;
   case Action::reject: report = ledger_.reject(script.order_id, exec_id, step.ord_rej_reason, step.text.empty() ? step.reason : step.text); break;
   case Action::cancel: report = ledger_.cancel(script.order_id, exec_id, step.text); break;
   case Action::expire: report = ledger_.expire(script.order_id, exec_id); break;
+  case Action::pending_cancel:
+  case Action::pending_replace: report = ledger_.acknowledge_request(script.order_id, exec_id); break;
+  case Action::accept_cancel:   report = ledger_.accept_cancel(script.order_id, exec_id); break;
+  case Action::accept_replace:  report = ledger_.accept_replace(script.order_id, exec_id); break;
+  case Action::expect:
+  case Action::reject_cancel:
+  case Action::reject_replace:  break; // handled above
   case Action::trade: {
-    const auto px = step_px(step, script.order);
+    // At the limit in force: after an accepted replace, the new one.
+    const auto o = current();
+    const auto px = step_px(step, o && o->ord_type == model::OrdType::Limit ? o->price : std::nullopt);
     if (!px) {
       report = std::unexpected(model::LedgerError{.kind = model::LedgerErrorKind::invalid_transition,
                                                   .detail = "the step trades at the limit of an order without one"});
@@ -835,6 +1027,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   }
 
   const bool before = engine.logged_on();
+  script.handoff_started = Clock::now();
   const auto sent = engine.send_report(*report);
   record.hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
   record.detail = sent ? std::string{} : sent.error();
@@ -857,6 +1050,13 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   }
   script.last_done = Clock::now();
   script.next += 1;
+  if (step.action == Action::accept_replace) {
+    after_replace(i);
+    if (script.state != ScriptState::running) {
+      maybe_finish();
+      return;
+    }
+  }
   if (script.next < plan.steps.size()) {
     schedule_step(i, script.last_done);
     return;
@@ -865,7 +1065,10 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   maybe_finish();
 }
 
-void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index) {
+/// M1.1, unchanged: the answer to a request in a scenario without any
+/// expect -- OrderCancelReject 102=1 for an unknown order, 0 for a done one,
+/// 99 otherwise -- and the on_unexpected policy.
+void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::size_t index) {
   const auto requests = engine.inbound_requests();
   if (index >= requests.size()) {
     return;
@@ -904,6 +1107,8 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index) 
     case model::OrdStatus::Rejected:        status = '8'; break;
     case model::OrdStatus::Canceled:        status = '4'; break;
     case model::OrdStatus::Expired:         status = 'C'; break;
+    case model::OrdStatus::PendingCancel:   status = '6'; break; // never a book status
+    case model::OrdStatus::PendingReplace:  status = 'E'; break; // never a book status
     }
     reject.reason = model::is_terminal(st) ? 0 : 99; // too late / other
   }
@@ -933,6 +1138,633 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index) 
   if (scenario_.on_unexpected == UnexpectedPolicy::end_run) {
     end_by_policy(engine, cancel ? "an OrderCancelRequest arrived" : "an OrderCancelReplaceRequest arrived");
   }
+}
+
+char fix_status(model::OrdStatus status) noexcept {
+  switch (status) {
+  case model::OrdStatus::PendingNew:      return 'A';
+  case model::OrdStatus::New:             return '0';
+  case model::OrdStatus::PartiallyFilled: return '1';
+  case model::OrdStatus::Filled:          return '2';
+  case model::OrdStatus::Rejected:        return '8';
+  case model::OrdStatus::Canceled:        return '4';
+  case model::OrdStatus::Expired:         return 'C';
+  case model::OrdStatus::PendingCancel:   return '6';
+  case model::OrdStatus::PendingReplace:  return 'E';
+  }
+  return '8';
+}
+
+std::string_view message_name(model::RequestKind kind) noexcept {
+  return kind == model::RequestKind::cancel ? "OrderCancelRequest" : "OrderCancelReplaceRequest";
+}
+
+std::vector<OrderView> ScenarioRun::order_views() const {
+  std::vector<OrderView> views(scripts_.size());
+  const auto book = ledger_.book();
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    const auto &s = scripts_[i];
+    auto &v = views[i];
+    if (!s.inbound) {
+      continue; // unbound: no order; an empty view never matches (ClOrdIDs are never empty)
+    }
+    const auto found = std::ranges::find_if(book.orders, [&](const model::BookOrder &o) { return o.order_id == s.order_id; });
+    if (found == book.orders.end()) {
+      continue;
+    }
+    v.order_id = found->order_id;
+    v.cl_ord_id = found->cl_ord_id;
+    for (const auto &version : found->versions) {
+      if (version.cl_ord_id != found->cl_ord_id) {
+        v.earlier_cl_ord_ids.push_back(version.cl_ord_id);
+      }
+    }
+    v.refused_cl_ord_ids = s.refused_cl_ord_ids;
+    v.request_open = found->request.has_value() || s.held.has_value();
+    v.done = model::is_terminal(found->status);
+    v.side = found->side;
+    v.symbol = found->symbol;
+    v.ord_type = found->ord_type;
+  }
+  return views;
+}
+
+std::optional<std::size_t> ScenarioRun::next_expect(std::size_t script) const {
+  const auto &s = scripts_[script];
+  for (std::size_t k = 0; k < s.expects.size(); ++k) {
+    if (s.expects[k].result == ExpectResult::not_reached && s.expects[k].step >= s.next) {
+      return k;
+    }
+  }
+  return std::nullopt;
+}
+
+ExpectRecord *ScenarioRun::expect_at_step(std::size_t script, std::size_t step) {
+  for (auto &e : scripts_[script].expects) {
+    if (e.step == step) {
+      return &e;
+    }
+  }
+  return nullptr;
+}
+
+void ScenarioRun::snapshot_order(std::size_t script, ExpectRecord &record) {
+  const auto book = ledger_.book();
+  const auto found =
+      std::ranges::find_if(book.orders, [&](const model::BookOrder &o) { return o.order_id == scripts_[script].order_id; });
+  if (found != book.orders.end()) {
+    record.order_qty = found->order_qty;
+    record.cum_qty = found->cum_qty;
+    record.leaves_qty = found->leaves_qty;
+    record.ord_status = std::string{model::to_string(model::wire_status(*found))};
+  }
+}
+
+void ScenarioRun::observe(ExpectRecord &record, const HeldRequest &request, const RequestRecord &logged) {
+  record.request_index = request.record;
+  record.observed_request = std::string{model::to_string(request.facts.kind)};
+  record.observed_ms = logged.received_ms;
+  record.refers_to = std::string{to_string(request.routing.refers_to)};
+  record.route = std::string{to_string(request.routing.route)};
+  if (request.facts.kind == model::RequestKind::replace) {
+    record.observed_qty = request.routing.qty ? std::to_string(*request.routing.qty)
+                                              : text_.put("client_expectations.observed.qty",
+                                                          request.facts.order_qty.value_or(""));
+    record.observed_px = request.routing.price ? request.routing.price->to_string()
+                                               : text_.put("client_expectations.observed.limit_px",
+                                                           request.facts.price.value_or(""));
+  }
+}
+
+void ScenarioRun::fail_expectation(std::size_t i, ExpectRecord &record, ExpectResult result, std::string detail) {
+  auto &script = scripts_[i];
+  record.result = result;
+  record.detail = std::move(detail);
+  snapshot_order(i, record);
+  if (script.active && &script.expects[*script.active] == &record) {
+    queue_.cancel(script.expect_timer);
+    script.active.reset();
+  }
+  // The script stops here: the order stays as it is, nothing implicit is
+  // done to it, and the run has its answer for this order (O1).
+  script.state = ScriptState::expectation_failed;
+  script.detail = std::format("client expectation at step {} {}: {}", record.step, to_string(result), record.detail);
+  record.event_id = note("expectation_failed", {{"script", scenario_.orders[i].id},
+                                                {"step", record.step},
+                                                {"request", model::to_string(record.request)},
+                                                {"result", to_string(result)},
+                                                {"mismatch", record.mismatch},
+                                                {"detail", record.detail}});
+  say(std::format("Script '{}': client expectation failed ({}) at step {}", scenario_.orders[i].id, to_string(result),
+                  record.step));
+  maybe_finish();
+}
+
+HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::optional<std::size_t> script,
+                                            const RequestFacts &facts, int reason, const std::string &text,
+                                            RequestRecord &logged) {
+  fixtures::CancelReject reject;
+  reject.cl_ord_id = facts.cl_ord_id.value_or("");
+  reject.orig_cl_ord_id = facts.orig_cl_ord_id.value_or("");
+  reject.response_to = facts.kind == model::RequestKind::cancel ? '1' : '2';
+  reject.reason = reason;
+  reject.text = text;
+  reject.order_id = "NONE";
+  reject.ord_status = '8';
+  if (script) {
+    const auto book = ledger_.book();
+    const auto found = std::ranges::find_if(
+        book.orders, [&](const model::BookOrder &o) { return o.order_id == scripts_[*script].order_id; });
+    if (found != book.orders.end()) {
+      reject.order_id = found->order_id;
+      reject.ord_status = fix_status(model::wire_status(*found));
+    }
+  }
+  logged.answer = "order_cancel_reject";
+  logged.cxl_rej_reason = reason;
+  logged.text = text;
+  const auto violations = cancel_reject_violations(CancelRejectFacts{.order_id = reject.order_id,
+                                                                     .cl_ord_id = reject.cl_ord_id,
+                                                                     .orig_cl_ord_id = reject.orig_cl_ord_id,
+                                                                     .ord_status = reject.ord_status,
+                                                                     .response_to = reject.response_to,
+                                                                     .reason = reject.reason,
+                                                                     .text = reject.text});
+  json event{{"msg_type", std::string(1, facts.kind == model::RequestKind::cancel ? 'F' : 'G')},
+             {"cl_ord_id", logged.cl_ord_id},
+             {"orig_cl_ord_id", logged.orig_cl_ord_id},
+             {"order_id", reject.order_id},
+             {"cxl_rej_reason", reason},
+             {"ord_status", std::string(1, reject.ord_status)},
+             {"text", text}};
+  if (!violations.empty()) {
+    logged.hand_off = "not_attempted";
+    event["violations"] = violations;
+    event["hand_off"] = "not_attempted";
+    const auto id = note("cancel_reject_not_sent", event);
+    pre_send_failures_.push_back(std::format("OrderCancelReject for request {}: {}", logged.index, violations.front()));
+    pre_send_events_.push_back(id);
+    return HandOff::not_attempted;
+  }
+  const bool before = engine.logged_on();
+  if (script) {
+    scripts_[*script].handoff_started = Clock::now();
+  }
+  const auto sent = engine.send_cancel_reject(reject);
+  const auto hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  logged.hand_off = std::string{to_string(hand_off)};
+  event["hand_off"] = logged.hand_off;
+  event["detail"] = sent ? std::string{} : sent.error();
+  const auto id = note("cancel_reject_sent", event);
+  if (script) {
+    scripts_[*script].cancel_rejects.push_back(json{{"cl_ord_id", logged.cl_ord_id},
+                                                    {"orig_cl_ord_id", logged.orig_cl_ord_id},
+                                                    {"cxl_rej_reason", reason},
+                                                    {"ord_status", std::string(1, reject.ord_status)},
+                                                    {"text", text},
+                                                    {"hand_off", logged.hand_off},
+                                                    {"event_id", id}});
+  }
+  if (hand_off != HandOff::handed_to_session) {
+    unconfirmed_hand_offs_.push_back(std::format("OrderCancelReject for request {}: {}", logged.index, logged.hand_off));
+    hand_off_events_.push_back(id);
+  }
+  return hand_off;
+}
+
+void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, Clock::time_point at) {
+  if (!has_expect_) {
+    answer_unhandled_request(engine, index); // M1.1, byte for byte
+    return;
+  }
+  const auto requests = engine.inbound_requests();
+  if (index >= requests.size()) {
+    return;
+  }
+  const auto &in = requests[index];
+  HeldRequest request;
+  request.request = index;
+  request.at = at;
+  request.facts = RequestFacts{.kind = in.msg_type == 'F' ? model::RequestKind::cancel : model::RequestKind::replace,
+                               .cl_ord_id = in.cl_ord_id,
+                               .orig_cl_ord_id = in.orig_cl_ord_id,
+                               .order_id = in.order_id,
+                               .side = in.side,
+                               .symbol = in.symbol,
+                               .order_qty = in.order_qty,
+                               .price = in.price,
+                               .ord_type = in.ord_type,
+                               .body = in.body};
+  const auto views = order_views();
+  request.routing = route(request.facts, views, earlier_requests_, order_cl_ord_ids_);
+  const auto &routing = request.routing;
+  const std::optional<std::size_t> script = routing.order;
+  const bool cancel = request.facts.kind == model::RequestKind::cancel;
+
+  RequestRecord logged;
+  logged.index = index;
+  logged.received_ms = ms_since_start(at);
+  logged.seq_num = in.seq_num;
+  logged.msg_type = in.msg_type;
+  logged.cl_ord_id = text_.put("requests.cl_ord_id", in.cl_ord_id.value_or(""));
+  logged.orig_cl_ord_id = text_.put("requests.orig_cl_ord_id", in.orig_cl_ord_id.value_or(""));
+  logged.poss_dup = in.poss_dup;
+  logged.poss_resend = in.poss_resend;
+  logged.script = script;
+  logged.order_id = script ? scripts_[*script].order_id : std::string{};
+  logged.refers_to = std::string{to_string(routing.refers_to)};
+  logged.route = std::string{to_string(routing.route)};
+  logged.answer = "none";
+  logged.event_id = note("request_received", {{"index", index},
+                                              {"msg_type", std::string(1, in.msg_type)},
+                                              {"seq_num", in.seq_num},
+                                              {"poss_dup", in.poss_dup},
+                                              {"poss_resend", in.poss_resend},
+                                              {"cl_ord_id", logged.cl_ord_id},
+                                              {"orig_cl_ord_id", logged.orig_cl_ord_id},
+                                              {"script", script ? json(scenario_.orders[*script].id) : json(nullptr)},
+                                              {"refers_to", logged.refers_to},
+                                              {"route", logged.route}});
+  // Its ClOrdID is spent once the request names an order (FIX 4.4 Vol 4,
+  // B.1.f: a request about an unknown order does not spend it).
+  if (routing.is_new() && routing.route != Route::unknown_order && routing.route != Route::duplicate_cl_ord_id) {
+    earlier_requests_.push_back(EarlierRequest{.cl_ord_id = in.cl_ord_id.value_or(""), .body = in.body});
+  }
+  requests_.push_back(std::move(logged));
+  auto &record = requests_.back();
+  request.record = requests_.size() - 1;
+  const auto refused = [&](std::size_t s) {
+    scripts_[s].refused_cl_ord_ids.push_back(in.cl_ord_id.value_or(""));
+  };
+
+  // Identity first: a repeat changes nothing and decides nothing.
+  if (routing.route == Route::duplicate_delivery) {
+    record.decision = "duplicate_delivery";
+    classify_input("conformant", record.event_id, "repeated delivery of a request already received");
+    return;
+  }
+  if (routing.route == Route::unanswerable) {
+    record.decision = "unanswered";
+    classify_input("fix_violation", record.event_id, "a request without ClOrdID or OrigClOrdID");
+    return;
+  }
+
+  ScriptRun *owner = script ? &scripts_[*script] : nullptr;
+  ExpectRecord *active = owner && owner->active ? &owner->expects[*owner->active] : nullptr;
+  const auto upcoming = script ? next_expect(*script) : std::nullopt;
+  // The order's script can still be waiting for the client only while it runs.
+  const bool awaiting = owner && owner->state == ScriptState::running && (active != nullptr || upcoming.has_value());
+
+  if (routing.route == Route::missing_price) {
+    // A limit replace without a price lacks a conditionally required field:
+    // a BusinessMessageReject, reason 5 (FIX 4.4 Vol 1).
+    fixtures::OrderRefusal bmr;
+    bmr.form = fixtures::OrderRefusal::Form::business_reject;
+    bmr.ref_seq_num = in.seq_num;
+    bmr.ref_msg_type = "G";
+    bmr.business_reject_reason = 5;
+    bmr.business_reject_ref_id = in.cl_ord_id.value_or("");
+    bmr.text = routing.text;
+    const bool before = engine.logged_on();
+    const auto sent = engine.refuse(bmr);
+    record.answer = "business_message_reject";
+    record.text = routing.text;
+    record.hand_off = std::string{to_string(classify_hand_off(sent.has_value(), before, engine.logged_on()))};
+    classify_input("fix_violation", record.event_id, "a limit replace without Price (44)");
+    note("business_message_reject_sent", {{"ref_msg_type", "G"}, {"reason", 5}, {"text", routing.text},
+                                          {"hand_off", record.hand_off}});
+    if (owner) {
+      refused(*script);
+    }
+    if (awaiting) {
+      auto &target = active != nullptr ? *active : owner->expects[*upcoming];
+      observe(target, request, record);
+      target.mismatch = {"limit_px"};
+      target.answer = "BusinessMessageReject, reason 5";
+      record.decision = "expectation_failed";
+      fail_expectation(*script, target, ExpectResult::mismatch, "the replace carries no Price (44) for a limit order");
+    } else {
+      record.decision = "refused";
+    }
+    return;
+  }
+
+  if (routing.route != Route::valid) {
+    // Refused by routing: OrderCancelReject with the routing's reason.
+    const auto hand_off = send_cancel_reject(engine, script, request.facts, routing.cxl_rej_reason, routing.text, record);
+    const bool about_order = owner != nullptr && routing.route != Route::unknown_order;
+    if (about_order && routing.route != Route::already_pending && routing.route != Route::too_late) {
+      refused(*script);
+    }
+    const bool conformant = routing.route == Route::already_pending || routing.route == Route::too_late;
+    classify_input(conformant ? "conformant" : routing.route == Route::unknown_order ? "unsupported_by_scenario" : "fix_violation",
+                   record.event_id, routing.text);
+    // A new, unambiguously wrong request about an order whose client
+    // expectation is open (or next) decides it (O5). A competing request
+    // while one is open (102=3) and a request after the end (102=0) do not.
+    const bool decides = awaiting && routing.route != Route::already_pending && routing.route != Route::too_late
+                      && routing.route != Route::unknown_order;
+    if (decides) {
+      auto &target = active != nullptr ? *active : owner->expects[*upcoming];
+      observe(target, request, record);
+      target.mismatch = {std::string{to_string(routing.route)}};
+      target.answer = std::format("OrderCancelReject, CxlRejReason {} ({})", routing.cxl_rej_reason, routing.text);
+      record.decision = "expectation_failed";
+      fail_expectation(*script, target, ExpectResult::mismatch,
+                       std::format("the {} was refused: {}", message_name(request.facts.kind), routing.text));
+    } else {
+      record.decision = "refused";
+      if (!about_order || !awaiting) {
+        ++unexpected_count_;
+        if (unexpected_.size() < kMaxListed) {
+          unexpected_.push_back(json{{"event_id", record.event_id},
+                                     {"kind", cancel ? "order_cancel_request" : "order_cancel_replace_request"}});
+        }
+      }
+    }
+    (void)hand_off;
+    return;
+  }
+
+  // A valid request about a known order.
+  if (active != nullptr) {
+    decide_expectation(engine, *script, request, false);
+    return;
+  }
+  if (awaiting && upcoming) {
+    auto &target = owner->expects[*upcoming];
+    // F-M48: held only when the script stands right before this expect --
+    // every earlier step done -- and the request was registered after the
+    // hand-off of the report before it began. Otherwise the client cannot
+    // have acted on what the scenario puts before the expectation.
+    const bool at_point = owner->next == target.step;
+    const bool after_report = owner->handoff_started && at >= *owner->handoff_started;
+    if (at_point && after_report) {
+      record.decision = "held";
+      owner->held = request;
+      note("request_held", {{"script", scenario_.orders[*script].id}, {"step", target.step},
+                            {"request_event_id", record.event_id}});
+      classify_input("conformant", record.event_id, "held for the next expect");
+      return;
+    }
+    observe(target, request, record);
+    target.mismatch = {"timing"};
+    const auto &before_step = scenario_.orders[*script].steps[at_point ? target.step - 1 : owner->next];
+    const auto answered = send_cancel_reject(engine, script, request.facts, 2, "scenario_request_before_expected_point",
+                                             record);
+    target.answer =
+        std::format("OrderCancelReject, CxlRejReason 2 (scenario_request_before_expected_point), {}", to_string(answered));
+    refused(*script);
+    record.decision = "expectation_failed";
+    classify_input("conformant", record.event_id, "a request before the scenario's expected point");
+    fail_expectation(*script, target, ExpectResult::premature,
+                     std::format("the {} arrived before the report of step {} ({}) was handed to the FIX engine",
+                                 message_name(request.facts.kind), at_point ? target.step - 1 : owner->next,
+                                 to_string(before_step.action)));
+    return;
+  }
+  // No expectation of this order is left: answered as M1.1 answers it.
+  record.decision = "not_handled";
+  send_cancel_reject(engine, script, request.facts, 99,
+                     cancel ? "cancel_requests_not_supported" : "replace_requests_not_supported", record);
+  refused(*script);
+  classify_input("unsupported_by_scenario", record.event_id,
+                 cancel ? "order_cancel_request" : "order_cancel_replace_request");
+  ++unexpected_count_;
+  if (unexpected_.size() < kMaxListed) {
+    unexpected_.push_back(json{{"event_id", record.event_id},
+                               {"kind", cancel ? "order_cancel_request" : "order_cancel_replace_request"}});
+  }
+  if (scenario_.on_unexpected == UnexpectedPolicy::end_run) {
+    end_by_policy(engine, cancel ? "an OrderCancelRequest arrived" : "an OrderCancelReplaceRequest arrived");
+  }
+}
+
+void ScenarioRun::activate_expect(fixtures::BrokerEngine &engine, std::size_t i) {
+  auto &script = scripts_[i];
+  auto &record = script.steps.back();
+  auto *e = expect_at_step(i, script.next);
+  if (e == nullptr) {
+    script.state = ScriptState::failed;
+    script.detail = "internal: an expect step without its record";
+    return;
+  }
+  const auto now = Clock::now();
+  e->result = ExpectResult::waiting;
+  e->activated_ms = ms_since_start(now);
+  e->deadline_ms = e->activated_ms + e->within_ms;
+  script.active = static_cast<std::size_t>(e - script.expects.data());
+  script.expect_timer = queue_.schedule(now + std::chrono::milliseconds{e->within_ms}, tag(TimerKind::expect_deadline, i));
+  record.event_id = note("expectation_activated", {{"script", scenario_.orders[i].id},
+                                                   {"step", e->step},
+                                                   {"request", model::to_string(e->request)},
+                                                   {"within_ms", e->within_ms},
+                                                   {"held_request", script.held.has_value()}});
+  say(std::format("Script '{}': expecting a {} request within {} ms", scenario_.orders[i].id,
+                  model::to_string(e->request), e->within_ms));
+  if (script.held) {
+    const auto held = *script.held;
+    script.held.reset();
+    decide_expectation(engine, i, held, true);
+  }
+}
+
+void ScenarioRun::on_expect_deadline(fixtures::BrokerEngine &engine, std::size_t i) {
+  auto &script = scripts_[i];
+  if (!script.active || script.state != ScriptState::running) {
+    return; // decided or interrupted meanwhile
+  }
+  auto &e = script.expects[*script.active];
+  if (!engine.logged_on()) {
+    // The window was not observed to its end with the session up.
+    script.active.reset();
+    e.result = ExpectResult::not_evaluated;
+    e.detail = "the session was not logged on at the end of the window";
+    script.state = ScriptState::interrupted;
+    script.detail = e.detail;
+    e.event_id = note("expectation_not_evaluated", {{"script", scenario_.orders[i].id}, {"step", e.step},
+                                                    {"reason", e.detail}});
+    maybe_finish();
+    return;
+  }
+  script.active.reset();
+  fail_expectation(i, e, ExpectResult::not_received,
+                   std::format("no {} for this order within {} ms", message_name(e.request), e.within_ms));
+}
+
+void ScenarioRun::decide_expectation(fixtures::BrokerEngine &engine, std::size_t i, const HeldRequest &request,
+                                     bool early) {
+  auto &script = scripts_[i];
+  auto &e = script.expects[*script.active];
+  auto &logged = requests_[request.record];
+  observe(e, request, logged);
+  e.early = early;
+  std::vector<std::string> mismatch;
+  if (request.facts.kind != e.request) {
+    mismatch.emplace_back("request");
+  } else if (e.request == model::RequestKind::replace) {
+    if (e.qty && request.routing.qty != e.qty) {
+      mismatch.emplace_back("qty");
+    }
+    if (e.limit_px && request.routing.price != e.limit_px) {
+      mismatch.emplace_back("limit_px");
+    }
+  }
+  if (!mismatch.empty()) {
+    e.mismatch = mismatch;
+    const auto hand_off =
+        send_cancel_reject(engine, i, request.facts, 2, "scenario_expectation_mismatch", logged);
+    e.answer = std::format("OrderCancelReject, CxlRejReason 2 (scenario_expectation_mismatch), {}", to_string(hand_off));
+    script.refused_cl_ord_ids.push_back(request.facts.cl_ord_id.value_or(""));
+    logged.decision = "expectation_failed";
+    classify_input("conformant", logged.event_id, "a request other than the one the scenario expects");
+    std::string what;
+    for (const auto &m : mismatch) {
+      what += (what.empty() ? "" : ", ") + m;
+    }
+    fail_expectation(i, e, ExpectResult::mismatch,
+                     std::format("expected an {}, received an {} ({} differs)", message_name(e.request),
+                                 message_name(request.facts.kind), what));
+    return;
+  }
+  // Met: the broker takes the request; the next steps answer it.
+  model::OpenRequest open{.kind = request.facts.kind,
+                          .cl_ord_id = request.facts.cl_ord_id.value_or(""),
+                          .order_qty = request.routing.qty.value_or(0),
+                          .price = request.routing.price,
+                          .acknowledged = false};
+  if (const auto taken = ledger_.open_request(script.order_id, std::move(open)); !taken) {
+    script.active.reset();
+    queue_.cancel(script.expect_timer);
+    script.state = ScriptState::failed;
+    script.detail = std::format("{}: {}", model::to_string(taken.error().kind), taken.error().detail);
+    ledger_errors_.push_back(std::format("script '{}' step {}: {}", scenario_.orders[i].id, e.step, script.detail));
+    ledger_error_events_.push_back(note("ledger_refused", {{"script", scenario_.orders[i].id}, {"step", e.step},
+                                                           {"detail", script.detail}}));
+    maybe_finish();
+    return;
+  }
+  queue_.cancel(script.expect_timer);
+  script.active.reset();
+  e.result = ExpectResult::met;
+  snapshot_order(i, e);
+  logged.decision = "consumed";
+  if (!early) {
+    classify_input("conformant", logged.event_id, "the request the scenario expects");
+  }
+  e.event_id = note("expectation_met", {{"script", scenario_.orders[i].id},
+                                        {"step", e.step},
+                                        {"request_event_id", logged.event_id},
+                                        {"early", early},
+                                        {"observed_ms", e.observed_ms}});
+  say(std::format("Script '{}': the expected {} request arrived", scenario_.orders[i].id, model::to_string(e.request)));
+  auto &step_record = script.steps.back();
+  step_record.event_id = e.event_id;
+  script.last_done = Clock::now();
+  script.next += 1;
+  if (script.next < scenario_.orders[i].steps.size()) {
+    schedule_step(i, script.last_done);
+  } else {
+    script.state = ScriptState::completed;
+    maybe_finish();
+  }
+}
+
+void ScenarioRun::answer_request_step(fixtures::BrokerEngine &engine, std::size_t i, const Step &step,
+                                      StepRecord &record) {
+  auto &script = scripts_[i];
+  const auto &plan = scenario_.orders[i];
+  const auto refusal = ledger_.refuse_request(script.order_id);
+  if (!refusal) {
+    record.transition = "refused";
+    script.state = ScriptState::failed;
+    script.detail = std::format("{}: {}", model::to_string(refusal.error().kind), refusal.error().detail);
+    record.detail = script.detail;
+    ledger_errors_.push_back(std::format("script '{}' step {}: {}", plan.id, script.next, script.detail));
+    record.event_id = note("ledger_refused", {{"script", plan.id}, {"step", script.next}, {"detail", script.detail},
+                                              {"stages", stages_json(record)}});
+    ledger_error_events_.push_back(record.event_id);
+    maybe_finish();
+    return;
+  }
+  record.transition = "committed";
+  const bool done = refusal->ord_status == model::OrdStatus::Filled || model::is_terminal(refusal->ord_status);
+  const int reason = step.cxl_rej_reason.value_or(done ? 0 : 2);
+  const std::string text = !step.text.empty() ? step.text : reason == 0 ? "too_late" : reason == 2 ? "broker_option" : "other";
+  RequestFacts facts{.kind = refusal->kind,
+                     .cl_ord_id = refusal->cl_ord_id,
+                     .orig_cl_ord_id = refusal->orig_cl_ord_id,
+                     .order_id = std::nullopt,
+                     .side = std::nullopt,
+                     .symbol = std::nullopt,
+                     .order_qty = std::nullopt,
+                     .price = std::nullopt,
+                     .ord_type = std::nullopt,
+                     .body = {}};
+  RequestRecord logged;
+  logged.index = requests_.size();
+  logged.cl_ord_id = text_.put("requests.cl_ord_id", refusal->cl_ord_id);
+  logged.orig_cl_ord_id = text_.put("requests.orig_cl_ord_id", refusal->orig_cl_ord_id);
+  const auto hand_off = send_cancel_reject(engine, i, facts, reason, text, logged);
+  script.refused_cl_ord_ids.push_back(refusal->cl_ord_id);
+  record.report = json{{"msg_type", "9"},
+                       {"cl_ord_id", logged.cl_ord_id},
+                       {"orig_cl_ord_id", logged.orig_cl_ord_id},
+                       {"cxl_rej_reason", reason},
+                       {"ord_status", std::string(1, fix_status(refusal->ord_status))},
+                       {"text", text}};
+  record.hand_off = hand_off;
+  record.event_id = script.cancel_rejects.empty() ? 0 : script.cancel_rejects.back().value("event_id", std::uint64_t{0});
+  if (hand_off == HandOff::not_attempted) {
+    script.state = ScriptState::failed;
+    script.detail = "the OrderCancelReject failed its pre-send check";
+    record.detail = script.detail;
+    record.event_id = pre_send_events_.empty() ? 0 : pre_send_events_.back();
+    maybe_finish();
+    return;
+  }
+  if (record.hand_off != HandOff::handed_to_session) {
+    script.state = ScriptState::interrupted;
+    script.detail = std::format("the OrderCancelReject was not confirmed handed to the session ({})", to_string(hand_off));
+    record.detail = script.detail;
+    maybe_finish();
+    return;
+  }
+  script.last_done = Clock::now();
+  script.next += 1;
+  if (script.next < plan.steps.size()) {
+    schedule_step(i, script.last_done);
+    return;
+  }
+  script.state = ScriptState::completed;
+  maybe_finish();
+}
+
+void ScenarioRun::after_replace(std::size_t i) {
+  auto &script = scripts_[i];
+  const auto book = ledger_.book();
+  const auto found = std::ranges::find_if(book.orders, [&](const model::BookOrder &o) { return o.order_id == script.order_id; });
+  if (found == book.orders.end()) {
+    return;
+  }
+  // The client's terms are known now: walk what is left over them (§6.5).
+  const auto rest = walk_steps(scenario_.orders[i], script.next,
+                               WalkState{.side = found->side,
+                                         .ord_type = found->ord_type,
+                                         .limit = found->price,
+                                         .order_qty = found->order_qty,
+                                         .cum = found->cum_qty,
+                                         .cost = found->executed_cost},
+                               tif_of(script.order).value_or(Tif::day));
+  if (rest.kind == Applicability::Kind::applicable) {
+    return;
+  }
+  script.state = ScriptState::failed;
+  script.detail = std::format("not_applicable_after_replace: {} ({}); pin qty and limit_px in the expect to have the "
+                              "scenario checked before the run",
+                              rest.detail, rest.code);
+  note("step_not_applicable_after_replace", {{"script", scenario_.orders[i].id}, {"code", rest.code},
+                                             {"detail", rest.detail}});
 }
 
 void ScenarioRun::on_unsupported(std::size_t index) {
@@ -979,6 +1811,151 @@ std::vector<std::string> ScenarioRun::ledger_inconsistencies(const model::BookSn
   return out;
 }
 
+const ExpectRecord *ScenarioRun::first_failed_expectation(std::size_t *script) const {
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    for (const auto &e : scripts_[i].expects) {
+      if (decided_against(e.result)) {
+        if (script != nullptr) {
+          *script = i;
+        }
+        return &e;
+      }
+    }
+  }
+  return nullptr;
+}
+
+json ScenarioRun::client_expectations_json() const {
+  if (!has_expect_) {
+    return json{{"status", "none"}, {"counts", json::object()}, {"listed", json::array()}};
+  }
+  std::map<std::string, std::size_t> counts;
+  bool failed = false;
+  bool all_met = true;
+  json listed = json::array();
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    for (const auto &e : scripts_[i].expects) {
+      counts[std::string{to_string(e.result)}] += 1;
+      failed = failed || decided_against(e.result);
+      all_met = all_met && e.result == ExpectResult::met;
+      json expected{{"request", model::to_string(e.request)}, {"within_ms", e.within_ms}};
+      if (e.qty) {
+        expected["qty"] = std::to_string(*e.qty);
+      }
+      if (e.limit_px) {
+        expected["limit_px"] = e.limit_px->to_string();
+      }
+      json observed = nullptr;
+      if (e.request_index) {
+        observed = json{{"request", e.observed_request},
+                        {"received_ms", e.observed_ms},
+                        {"refers_to", e.refers_to},
+                        {"route", e.route},
+                        {"request_index", *e.request_index}};
+        if (!e.observed_qty.empty()) {
+          observed["qty"] = e.observed_qty;
+        }
+        if (!e.observed_px.empty()) {
+          observed["limit_px"] = e.observed_px;
+        }
+      }
+      const bool decided = e.result != ExpectResult::not_reached && e.result != ExpectResult::waiting;
+      listed.push_back(json{{"script", scenario_.orders[i].id},
+                            {"step", e.step},
+                            {"result", to_string(e.result)},
+                            {"expected", expected},
+                            {"activated_ms", e.activated_ms < 0 ? json(nullptr) : json(e.activated_ms)},
+                            {"deadline_ms", e.deadline_ms < 0 ? json(nullptr) : json(e.deadline_ms)},
+                            {"held_before_activation", e.early},
+                            {"observed", observed},
+                            {"mismatch", e.mismatch},
+                            {"detail", e.detail},
+                            {"order_qty", decided && !e.ord_status.empty() ? json(e.order_qty) : json(nullptr)},
+                            {"cum_qty", decided && !e.ord_status.empty() ? json(e.cum_qty) : json(nullptr)},
+                            {"leaves_qty", decided && !e.ord_status.empty() ? json(e.leaves_qty) : json(nullptr)},
+                            {"ord_status", e.ord_status.empty() ? json(nullptr) : json(e.ord_status)},
+                            {"broker_answer", e.answer.empty() ? json(nullptr) : json(e.answer)},
+                            {"event_id", e.event_id == 0 ? json(nullptr) : json(e.event_id)}});
+    }
+  }
+  const std::string_view status = failed ? "fail" : all_met ? "pass" : "not_evaluated";
+  return json{{"status", status},
+              {"counts", counts},
+              {"listed", listed},
+              {"meaning", "what the scenario's expect steps required of the external application and what it did. "
+                          "met: the request came in time and as written; mismatch: a different request about the "
+                          "order came; premature: a request came before the report the scenario puts before the "
+                          "expectation was handed to the FIX engine; not_received: the window passed whole with the "
+                          "session up; not_evaluated / not_reached: no verdict about the client"}};
+}
+
+json ScenarioRun::requests_json() const {
+  json listed = json::array();
+  for (std::size_t k = 0; k < requests_.size() && k < kMaxListed; ++k) {
+    const auto &r = requests_[k];
+    listed.push_back(json{{"index", r.index},
+                          {"msg_type", std::string(1, r.msg_type)},
+                          {"seq_num", r.seq_num},
+                          {"received_ms", r.received_ms},
+                          {"cl_ord_id", r.cl_ord_id},
+                          {"orig_cl_ord_id", r.orig_cl_ord_id},
+                          {"poss_dup", r.poss_dup},
+                          {"poss_resend", r.poss_resend},
+                          {"script", r.script ? json(scenario_.orders[*r.script].id) : json(nullptr)},
+                          {"order_id", r.order_id.empty() ? json(nullptr) : json(r.order_id)},
+                          {"refers_to", r.refers_to},
+                          {"route", r.route},
+                          {"decision", r.decision},
+                          {"answer", r.answer},
+                          {"cxl_rej_reason", r.cxl_rej_reason < 0 ? json(nullptr) : json(r.cxl_rej_reason)},
+                          {"text", r.text.empty() ? json(nullptr) : json(r.text)},
+                          {"hand_off", r.hand_off.empty() ? json(nullptr) : json(r.hand_off)},
+                          {"event_id", r.event_id}});
+  }
+  return json{{"count", requests_.size()}, {"listed", listed}};
+}
+
+std::vector<std::string> ScenarioRun::diagnosis() const {
+  std::vector<std::string> out;
+  std::size_t i = 0;
+  const auto *e = first_failed_expectation(&i);
+  if (e == nullptr) {
+    return out;
+  }
+  const auto &id = scenario_.orders[i].id;
+  out.push_back(std::format("Script '{}', step {}: expected {}{} within {} ms", id, e->step,
+                            message_name(e->request),
+                            e->qty ? std::format(" (qty {}{})", *e->qty,
+                                                 e->limit_px ? std::format(", limit_px {}", e->limit_px->to_string())
+                                                             : std::string{})
+                                   : std::string{},
+                            e->within_ms));
+  switch (e->result) {
+  case ExpectResult::not_received:
+    out.push_back(std::format("Observed: no request about this order in the window ({} ms to {} ms)", e->activated_ms,
+                              e->deadline_ms));
+    break;
+  case ExpectResult::premature:
+    out.push_back(std::format("Observed: a {} request at {} ms, before the scenario's expected point",
+                              e->observed_request, e->observed_ms));
+    break;
+  default:
+    out.push_back(std::format("Observed: a {} request at {} ms{}{}", e->observed_request, e->observed_ms,
+                              e->observed_qty.empty() ? std::string{} : std::format(", qty {}", e->observed_qty),
+                              e->observed_px.empty() ? std::string{} : std::format(", limit_px {}", e->observed_px)));
+    break;
+  }
+  out.push_back(std::format("Why: {}", e->detail));
+  if (!e->ord_status.empty()) {
+    out.push_back(std::format("Order then: status {}, cum {}, leaves {}", e->ord_status, e->cum_qty, e->leaves_qty));
+  }
+  if (!e->answer.empty()) {
+    out.push_back(std::format("Broker answered: {}", e->answer));
+  }
+  out.emplace_back("Details: summary.json client_expectations, events.jsonl");
+  return out;
+}
+
 std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters, const model::BookSnapshot &book,
                                        bool journal_ok, const std::string &journal_detail) const {
   std::vector<Check> out;
@@ -1009,7 +1986,9 @@ std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters,
     std::vector<std::uint64_t> evidence;
     for (std::size_t i = 0; i < scripts_.size(); ++i) {
       const auto &s = scripts_[i];
-      if (s.state == ScriptState::completed) {
+      // A script stopped by a failed client expectation has its answer: the
+      // expectation check below carries the verdict (O1).
+      if (s.state == ScriptState::completed || (has_expect_ && s.state == ScriptState::expectation_failed)) {
         ++done;
         if (!s.steps.empty()) {
           evidence.push_back(s.steps.back().event_id);
@@ -1034,8 +2013,32 @@ std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters,
       }
     }
     add(CheckKind::evidence, "scenario.all_scripts_completed",
-        "every script of the scenario was bound to an order and completed", done == scripts_.size(), observed,
-        evidence);
+        has_expect_ ? "every script of the scenario was bound to an order and completed, or stopped at a failed client "
+                      "expectation"
+                    : "every script of the scenario was bound to an order and completed",
+        done == scripts_.size(), observed, evidence);
+    if (has_expect_) {
+      std::size_t at = 0;
+      const auto *failed = first_failed_expectation(&at);
+      std::vector<std::uint64_t> ids;
+      std::size_t met = 0;
+      std::size_t total = 0;
+      for (const auto &s : scripts_) {
+        for (const auto &e : s.expects) {
+          ++total;
+          met += e.result == ExpectResult::met ? 1U : 0U;
+        }
+      }
+      if (failed != nullptr) {
+        ids.push_back(failed->event_id);
+      }
+      add(CheckKind::expectation, "client.expectations_met",
+          "every expect step the scenario reached was met by the external application", failed == nullptr,
+          failed == nullptr ? std::format("{} of {} met", met, total)
+                            : std::format("script '{}' step {}: {} -- {}", scenario_.orders[at].id, failed->step,
+                                          to_string(failed->result), failed->detail),
+          ids);
+    }
     add(CheckKind::evidence, "scenario.reports_handed_off",
         "every report the scenario's steps produced was handed to a logged-on session",
         unconfirmed_hand_offs_.empty(),
@@ -1155,7 +2158,20 @@ json ScenarioRun::broker_state(const model::BookSnapshot &book) const {
         }
       }
       entry["bound_event_id"] = script->bound_event;
+      entry["cancel_rejects"] = script->cancel_rejects;
     }
+    json versions = json::array();
+    for (const auto &v : o.versions) {
+      versions.push_back(json{{"cl_ord_id", text_.put("broker_state.cl_ord_id", v.cl_ord_id)},
+                              {"order_qty", v.order_qty},
+                              {"price", v.price ? json(v.price->to_string()) : json(nullptr)},
+                              {"exec_id", v.exec_id.empty() ? json(nullptr) : json(v.exec_id)}});
+    }
+    entry["versions"] = versions;
+    entry["request"] = o.request ? json{{"kind", model::to_string(o.request->kind)},
+                                        {"cl_ord_id", text_.put("broker_state.cl_ord_id", o.request->cl_ord_id)},
+                                        {"acknowledged", o.request->acknowledged}}
+                                 : json(nullptr);
     entry["trades"] = trades;
     entry["reports"] = reports;
   }
@@ -1244,8 +2260,10 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
     checks.push_back(to_json(check));
   }
   std::size_t completed = 0;
+  std::size_t expectation_failed = 0;
   for (const auto &s : scripts_) {
     completed += s.state == ScriptState::completed ? 1U : 0U;
+    expectation_failed += s.state == ScriptState::expectation_failed ? 1U : 0U;
   }
   const auto session_ended_by = [&]() -> std::string_view {
     if (counters.logons == 0) {
@@ -1265,9 +2283,9 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
                               {"event_id", scripts_[i].bound_event}});
     }
   }
-  return json{
+  json out{
       {"mode", "serve"},
-      {"status", experiment::to_string(outcome.simulator)},
+      {"status", experiment::to_string(outcome.status)},
       {"summary", outcome.summary},
       {"profile", options_.config.profile.name},
       {"simulator", {{"status", experiment::to_string(outcome.simulator)}}},
@@ -1287,13 +2305,17 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
                     {"file", options_.scenario_file.filename().string()},
                     {"outcome", termination_ == Termination::ended_by_policy ? "ended_by_policy"
                                 : completed == scripts_.size()                ? "completed"
-                                                                              : "not_completed"},
+                                : expectation_failed > 0 && completed + expectation_failed == scripts_.size()
+                                    ? "completed_with_failed_expectations"
+                                    : "not_completed"},
                     {"scripts_required", scripts_.size()},
                     {"scripts_completed", completed},
                     {"unmatched_orders", scenario_.unmatched_orders == UnmatchedPolicy::reject ? "reject" : "end_run"},
                     {"on_unexpected", scenario_.on_unexpected == UnexpectedPolicy::reject ? "reject" : "end_run"}}},
       {"scripts", scripts_json()},
       {"bindings", bindings},
+      {"client_expectations", client_expectations_json()},
+      {"requests", requests_json()},
       {"client_input", {{"counts", client_input_counts_},
                         {"listed", client_input_},
                         {"meaning", "how each application message from the initiator was classified: conformant, "
@@ -1321,6 +2343,23 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
       {"text_encoding", text_.to_json()},
       {"events_recorded", journal_.events_recorded()},
       {"checks", checks}};
+  if (outcome.status == Status::fail) {
+    std::size_t at = 0;
+    if (const auto *e = first_failed_expectation(&at);
+        e != nullptr && outcome.simulator != Status::fail) {
+      out["failure"] = json{{"kind", "client_expectation"},
+                            {"script", scenario_.orders[at].id},
+                            {"step", e->step},
+                            {"result", to_string(e->result)},
+                            {"detail", e->detail}};
+    } else {
+      out["failure"] = json{{"kind", "broker_invariant"}};
+    }
+  }
+  if (!outcome.diagnosis.empty()) {
+    out["diagnosis"] = outcome.diagnosis;
+  }
+  return out;
 }
 
 std::string summarise(Status status, const std::vector<Check> &checks, Termination termination) {
@@ -1328,8 +2367,15 @@ std::string summarise(Status status, const std::vector<Check> &checks, Terminati
   case Status::pass:
     return std::format("serve: the scenario completed (ended by {})", to_string(termination));
   case Status::fail: {
-    const auto violated =
+    auto violated =
         std::ranges::find_if(checks, [](const Check &c) { return c.kind == CheckKind::invariant && !c.satisfied; });
+    if (violated == checks.end()) {
+      violated = std::ranges::find_if(checks,
+                                      [](const Check &c) { return c.kind == CheckKind::expectation && !c.satisfied; });
+      if (violated != checks.end()) {
+        return std::format("serve: client expectation failed -- {}", violated->observed);
+      }
+    }
     return violated == checks.end()
                ? std::string{"serve: the broker broke an invariant"}
                : std::format("serve: {} does not hold -- expected that {}; observed {}", violated->id,
@@ -1412,12 +2458,19 @@ ServeOutcome ScenarioRun::execute() {
   outcome.termination = termination_;
   outcome.checks = checks(counters, book, finished.has_value(),
                           finished ? std::format("{} events recorded", journal_.events_recorded()) : finished.error());
-  outcome.simulator = experiment::classify(outcome.checks);
-  outcome.summary = summarise(outcome.simulator, outcome.checks, termination_);
-  if (!internal_error_.empty() && outcome.simulator == Status::error) {
+  // The broker's own verdict leaves the client's expectations out; the
+  // overall verdict takes both, ERROR before FAIL (O1).
+  std::vector<Check> broker_checks;
+  std::ranges::copy_if(outcome.checks, std::back_inserter(broker_checks),
+                       [](const Check &c) { return c.kind != CheckKind::expectation; });
+  outcome.simulator = experiment::classify(broker_checks);
+  outcome.status = experiment::classify(outcome.checks);
+  outcome.summary = summarise(outcome.status, outcome.checks, termination_);
+  if (!internal_error_.empty() && outcome.status == Status::error) {
     outcome.summary = std::format("serve: {}", internal_error_);
   }
-  outcome.warnings = warnings(outcome.simulator, counters);
+  outcome.diagnosis = diagnosis();
+  outcome.warnings = warnings(outcome.status, counters);
 
   std::error_code ec;
   for (const char *name : {"wire.c2b.fix", "wire.b2c.fix"}) {
@@ -1436,6 +2489,7 @@ ServeOutcome ScenarioRun::execute() {
                                      .observed = result.error(),
                                      .evidence = {}});
       outcome.simulator = Status::error;
+      outcome.status = Status::error;
       outcome.summary = std::format("serve: the result could not be recorded: {}", result.error());
       return outcome;
     }

@@ -1,0 +1,673 @@
+// M1.2: the interactive order lifecycle end to end. A serve run with a
+// scenario on its own thread, a QuickFIX initiator on loopback that plays the
+// client's part (cancel, replace, repeat, disconnect), and the artifacts the
+// run leaves. Every number a test checks is worked out in the test from the
+// scenario, not read back from the broker. Synthetic identifiers only.
+
+#include "serve_harness.hpp"
+
+#include <quickfix/FixFields.h>
+#include <quickfix/fix44/NewOrderSingle.h>
+#include <quickfix/fix44/OrderCancelReplaceRequest.h>
+#include <quickfix/fix44/OrderCancelRequest.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <format>
+#include <string>
+#include <vector>
+
+namespace faulthex::test {
+namespace {
+
+using namespace std::chrono_literals;
+
+FIX44::NewOrderSingle limit_order(const std::string &cl, const std::string &qty, const std::string &px,
+                                  const std::string &side = "1") {
+  auto order = synthetic_order(cl, "SYNX", qty);
+  order.removeField(FIX::FIELD::TimeInForce);
+  order.removeField(FIX::FIELD::ExecInst);
+  order.setField(FIX::FIELD::Side, side);
+  order.setField(FIX::FIELD::OrdType, "2");
+  order.setField(FIX::FIELD::Price, px);
+  return order;
+}
+
+FIX44::NewOrderSingle market_order(const std::string &cl, const std::string &qty) {
+  auto order = synthetic_order(cl, "SYNX", qty);
+  order.removeField(FIX::FIELD::TimeInForce);
+  order.removeField(FIX::FIELD::ExecInst);
+  return order;
+}
+
+FIX44::OrderCancelRequest cancel_of(const std::string &orig, const std::string &cl, const std::string &qty = "100",
+                                    const std::string &side = "1") {
+  FIX44::OrderCancelRequest m;
+  m.setField(FIX::FIELD::OrigClOrdID, orig);
+  m.setField(FIX::FIELD::ClOrdID, cl);
+  m.setField(FIX::FIELD::Symbol, "SYNX");
+  m.setField(FIX::FIELD::Side, side);
+  m.setField(FIX::FIELD::TransactTime, FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3));
+  m.setField(FIX::FIELD::OrderQty, qty);
+  return m;
+}
+
+FIX44::OrderCancelReplaceRequest replace_of(const std::string &orig, const std::string &cl, const std::string &qty,
+                                            const std::string &px, const std::string &side = "1") {
+  FIX44::OrderCancelReplaceRequest m;
+  m.setField(FIX::FIELD::OrigClOrdID, orig);
+  m.setField(FIX::FIELD::ClOrdID, cl);
+  m.setField(FIX::FIELD::Symbol, "SYNX");
+  m.setField(FIX::FIELD::Side, side);
+  m.setField(FIX::FIELD::TransactTime, FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3));
+  m.setField(FIX::FIELD::OrderQty, qty);
+  m.setField(FIX::FIELD::OrdType, px.empty() ? "1" : "2");
+  if (!px.empty()) {
+    m.setField(FIX::FIELD::Price, px);
+  }
+  m.setField(FIX::FIELD::HandlInst, "1");
+  return m;
+}
+
+std::string tag(const FIX::Message &m, int t) { return tag_text(m, t); }
+std::string type_of(const FIX::Message &m) { return m.getHeader().getField(FIX::FIELD::MsgType); }
+
+/// Application messages the initiator received, in order: 8 and 9.
+std::vector<FIX::Message> answers(const SyntheticInitiator &initiator) {
+  std::vector<FIX::Message> out;
+  for (const auto &m : initiator.received()) {
+    const auto t = type_of(m);
+    if (t == "8" || t == "9" || t == "j") {
+      out.push_back(m);
+    }
+  }
+  return out;
+}
+
+/// The initiator keeps only application messages, and receives no other
+/// kind than 8, 9 and j here. (wait()'s predicate runs under the
+/// initiator's lock, so it cannot call answers().)
+bool wait_answers(SyntheticInitiator &initiator, std::size_t n) { return initiator.wait_app(n, kTimeout); }
+
+/// "8:0/0", "8:F/1", "9:r3" -- the shape of the conversation, for one CHECK.
+std::string shape(const std::vector<FIX::Message> &ms) {
+  std::string out;
+  for (const auto &m : ms) {
+    if (!out.empty()) {
+      out += " ";
+    }
+    const auto t = type_of(m);
+    if (t == "8") {
+      out += std::format("8:{}/{}", tag(m, 150), tag(m, 39));
+    } else if (t == "9") {
+      out += std::format("9:r{}/{}", tag(m, 102), tag(m, 39));
+    } else {
+      out += "j";
+    }
+  }
+  return out;
+}
+
+const json &expectation(const json &summary, std::size_t i = 0) {
+  const auto &listed = summary.at("client_expectations").at("listed");
+  REQUIRE(listed.size() > i);
+  return listed.at(i);
+}
+
+std::string scenario_one(std::string_view steps, std::string_view match = R"({ "qty": "100" })",
+                         int after_last_ms = 200) {
+  return std::format(R"({{ "schema": "faulthex.scenario/1", "name": "m12-test",
+    "orders": [ {{ "id": "o1", "match": {}, "steps": [ {} ] }} ],
+    "end": {{ "after_last_step_ms": {} }} }})",
+                     match, steps, after_last_ms);
+}
+
+} // namespace
+
+// UC01 / S19: a working order cancelled at the client's request.
+TEST_CASE("interactive S19: the client cancels a working order", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-19-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(cancel_of("SYN-19-A", "SYN-19-B")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:4/4");
+  CHECK(tag(ms[1], 11) == "SYN-19-B");
+  CHECK(tag(ms[1], 41) == "SYN-19-A");
+  CHECK(tag(ms[1], 14) == "0");
+  CHECK(tag(ms[1], 151) == "0");
+  CHECK(tag(ms[1], 37) == tag(ms[0], 37));
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.status == Status::pass);
+
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "pass");
+  CHECK(summary.at("client_expectations").at("status") == "pass");
+  CHECK(expectation(summary).at("result") == "met");
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  CHECK(order.at("status") == "Canceled");
+  CHECK(order.at("cl_ord_id") == "SYN-19-B");
+}
+
+// UC02 / S20 and F-M48 (the correct side): the cancel is sent as soon as the
+// partial fill arrives -- possibly before the runner has activated the
+// expectation; it is held and then meets it.
+TEST_CASE("interactive S20: a cancel sent on receipt of the partial fill meets the expectation",
+          "[serve][interactive][m1.2][f-m48]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 300 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-20-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(cancel_of("SYN-20-A", "SYN-20-B")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:4/4");
+  CHECK(tag(ms[2], 14) == "40");
+  CHECK(tag(ms[2], 151) == "0");
+  CHECK(tag(ms[2], 6) == "100.000000");
+  CHECK(outcome.status == Status::pass);
+}
+
+// F-M48: a cancel sent right after New, before the partial fill was handed to
+// the FIX engine, must not satisfy an expectation placed after that fill.
+TEST_CASE("interactive F-M48: a cancel sent before the partial fill does not meet a later expectation",
+          "[serve][interactive][m1.2][f-m48]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 1500 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-48-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(cancel_of("SYN-48-A", "SYN-48-B")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  // The early cancel is refused; the trade planned after it is not executed.
+  CHECK(shape(ms) == "8:0/0 9:r2/0");
+  CHECK(tag(ms[1], 58) == "scenario_request_before_expected_point");
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "fail");
+  CHECK(summary.at("failure").at("kind") == "client_expectation");
+  CHECK(expectation(summary).at("result") == "premature");
+  CHECK(summary.at("scenario").at("outcome") == "completed_with_failed_expectations");
+}
+
+// The same for Replace.
+TEST_CASE("interactive F-M48: a replace sent before the partial fill does not meet a later expectation",
+          "[serve][interactive][m1.2][f-m48]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "30", "px": "100.00" }, "after_ms": 1500 },
+                               { "expect": { "request": "replace", "within_ms": 10000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" } })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-48R-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-48R-A", "SYN-48R-B", "80", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(shape(answers(*initiator)) == "8:0/0 9:r2/0");
+  CHECK(outcome.status == Status::fail);
+}
+
+// UC03 / S21: the broker refuses the cancel; the order then fills.
+TEST_CASE("interactive S21: a refused cancel leaves the order working", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "reject_cancel": {} },
+                               { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-21-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(cancel_of("SYN-21-A", "SYN-21-B")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 9:r2/0 8:F/2");
+  CHECK(tag(ms[1], 11) == "SYN-21-B");
+  CHECK(tag(ms[1], 41) == "SYN-21-A");
+  CHECK(tag(ms[1], 434) == "1");
+  CHECK(tag(ms[2], 11) == "SYN-21-A"); // the refused request never became the order's ClOrdID
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC04 / S22: a trade while the cancel is pending carries OrdStatus 6.
+TEST_CASE("interactive S22: a trade during Pending Cancel, then Canceled", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "pending_cancel": {} },
+                               { "trade": { "qty": "20", "px": "101.00" }, "after_ms": 100 },
+                               { "accept_cancel": {}, "after_ms": 100 })",
+                            R"({ "ord_type": "market", "qty": "100" })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(market_order("SYN-22-A", "100")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(cancel_of("SYN-22-A", "SYN-22-B")));
+  REQUIRE(wait_answers(*initiator, 5));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:6/6 8:F/6 8:4/4");
+  CHECK(tag(ms[2], 11) == "SYN-22-B");
+  CHECK(tag(ms[2], 41) == "SYN-22-A");
+  CHECK(tag(ms[3], 11) == "SYN-22-A"); // a trade is reported under the order's current ClOrdID
+  CHECK_FALSE(ms[3].isSetField(41));
+  CHECK(tag(ms[3], 14) == "60");
+  CHECK(tag(ms[3], 151) == "40");
+  CHECK(tag(ms[4], 14) == "60");
+  CHECK(tag(ms[4], 151) == "0");
+  CHECK(tag(ms[4], 6) == "100.333333"); // (40*100 + 20*101) / 60
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC07 / S23 and UC17: replace to a new price, pinned in the expectation.
+TEST_CASE("interactive S23: a replace to a new price, then filled at it", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 10000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-23-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-23-A", "SYN-23-B", "100", "101.0000"))); // F-M32: four decimals
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:5/0 8:F/2");
+  CHECK(tag(ms[1], 11) == "SYN-23-B");
+  CHECK(tag(ms[1], 41) == "SYN-23-A");
+  CHECK(tag(ms[1], 44) == "101.00");
+  CHECK(tag(ms[2], 11) == "SYN-23-B");
+  CHECK(tag(ms[2], 31) == "101.00");
+  CHECK(tag(ms[2], 6) == "101.000000");
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC17: a replace with another quantity than the one the scenario pinned.
+TEST_CASE("interactive: a replace with the wrong quantity fails the expectation at once", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "replace", "qty": "150", "within_ms": 10000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" } })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-QX-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  // The leaves (110) instead of the new total (150): a classic client bug.
+  REQUIRE(initiator->send(replace_of("SYN-QX-A", "SYN-QX-B", "110", "100.00")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 9:r2/1");
+  CHECK(tag(ms[2], 434) == "2");
+  CHECK(tag(ms[2], 58) == "scenario_expectation_mismatch");
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &e = expectation(summary);
+  CHECK(e.at("result") == "mismatch");
+  CHECK(e.at("mismatch") == json::array({"qty"}));
+  CHECK(e.at("observed").at("qty") == "110");
+  CHECK(e.at("expected").at("qty") == "150");
+  CHECK(e.at("cum_qty") == 40);
+  CHECK(e.at("leaves_qty") == 60);
+}
+
+// UC11 / S25: a trade while the replace is pending runs on the old terms.
+TEST_CASE("interactive S25: a trade during Pending Replace keeps the old terms", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "replace", "qty": "150", "limit_px": "101.00", "within_ms": 10000 } },
+                               { "pending_replace": {} },
+                               { "trade": { "qty": "20", "px": "limit" }, "after_ms": 100 },
+                               { "accept_replace": {}, "after_ms": 100 },
+                               { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-25-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-25-A", "SYN-25-B", "150", "101.00")));
+  REQUIRE(wait_answers(*initiator, 6));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:E/E 8:F/E 8:5/1 8:F/2");
+  // During Pending Replace: the old ClOrdID, OrderQty and limit.
+  CHECK(tag(ms[3], 11) == "SYN-25-A");
+  CHECK(tag(ms[3], 38) == "100");
+  CHECK(tag(ms[3], 31) == "100.00");
+  CHECK(tag(ms[3], 14) == "60");
+  CHECK(tag(ms[3], 151) == "40");
+  // Replaced: the new total, the executed quantity kept.
+  CHECK(tag(ms[4], 11) == "SYN-25-B");
+  CHECK(tag(ms[4], 41) == "SYN-25-A");
+  CHECK(tag(ms[4], 38) == "150");
+  CHECK(tag(ms[4], 14) == "60");
+  CHECK(tag(ms[4], 151) == "90");
+  CHECK(tag(ms[5], 31) == "101.00");
+  CHECK(tag(ms[5], 14) == "150");
+  CHECK(tag(ms[5], 6) == "100.600000"); // (4000 + 2000 + 9090) / 150
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC10 / S26: a refused replace; the order keeps its ClOrdID and terms.
+TEST_CASE("interactive S26: a refused replace keeps the old ClOrdID and terms", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "replace", "within_ms": 10000 } },
+                               { "reject_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-26-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-26-A", "SYN-26-B", "150", "101.00")));
+  REQUIRE(wait_answers(*initiator, 4));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 9:r2/1 8:F/2");
+  CHECK(tag(ms[2], 434) == "2");
+  CHECK(tag(ms[2], 11) == "SYN-26-B");
+  CHECK(tag(ms[2], 41) == "SYN-26-A");
+  CHECK(tag(ms[3], 11) == "SYN-26-A");
+  CHECK(tag(ms[3], 38) == "100");
+  CHECK(tag(ms[3], 31) == "100.00");
+  CHECK(tag(ms[3], 6) == "100.000000");
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC06 / S27: the order fills while the cancel is pending; the fill carries
+// OrdStatus 6, and the cancel is refused as too late with OrdStatus 2.
+TEST_CASE("interactive S27: filled during Pending Cancel, the cancel refused too late",
+          "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "pending_cancel": {} },
+                               { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 },
+                               { "reject_cancel": { "reason": "too_late" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-27-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(cancel_of("SYN-27-A", "SYN-27-B")));
+  REQUIRE(wait_answers(*initiator, 5));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:6/6 8:F/6 9:r0/2");
+  CHECK(tag(ms[3], 14) == "100");
+  CHECK(tag(ms[3], 151) == "0");
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC05 / S28, F-M50: a second cancel while one is pending is refused (102=3)
+// without disturbing the first; the exact repeat of the first is ignored;
+// a cancel after the order is done is too late; none consumes a step.
+TEST_CASE("interactive S28: repeated and competing cancels", "[serve][interactive][m1.2][f-m50]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "pending_cancel": {} },
+                               { "accept_cancel": {}, "after_ms": 1500 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-28-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  auto first = cancel_of("SYN-28-A", "SYN-28-B");
+  REQUIRE(initiator->send(first));
+  REQUIRE(wait_answers(*initiator, 3)); // Pending Cancel
+  auto repeat = first;
+  repeat.getHeader().setField(FIX::FIELD::PossResend, "Y");
+  REQUIRE(initiator->send(repeat));                                  // ignored
+  REQUIRE(initiator->send(cancel_of("SYN-28-A", "SYN-28-C")));       // competing: 102=3
+  REQUIRE(wait_answers(*initiator, 5));
+  REQUIRE(initiator->send(cancel_of("SYN-28-B", "SYN-28-D")));       // after Canceled: too late
+  REQUIRE(wait_answers(*initiator, 6));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:6/6 9:r3/6 8:4/4 9:r0/4");
+  CHECK(tag(ms[3], 11) == "SYN-28-C");
+  CHECK(tag(ms[4], 11) == "SYN-28-B"); // the first request, intact
+  CHECK(tag(ms[4], 14) == "40");
+  CHECK(outcome.status == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  std::size_t repeats = 0;
+  for (const auto &r : summary.at("requests").at("listed")) {
+    repeats += r.at("route") == "duplicate_delivery" ? 1U : 0U;
+  }
+  CHECK(repeats == 1);
+}
+
+// F-M51 / S29: two orders alike in everything but ClOrdID, both waiting; the
+// client answers them in the reverse order; trades run on both while their
+// requests are pending.
+TEST_CASE("interactive S29: two alike orders, requests in reverse order, trades while pending",
+          "[serve][interactive][m1.2][f-m51]") {
+  const std::string text = R"({ "schema": "faulthex.scenario/1", "name": "two-orders",
+    "orders": [
+      { "id": "a", "match": { "qty": "100" }, "steps": [
+        { "ack": {} },
+        { "expect": { "request": "cancel", "within_ms": 10000 } },
+        { "pending_cancel": {} },
+        { "trade": { "qty": "30", "px": "limit" }, "after_ms": 100 },
+        { "accept_cancel": {}, "after_ms": 100 } ] },
+      { "id": "b", "match": { "qty": "100" }, "steps": [
+        { "ack": {} },
+        { "expect": { "request": "replace", "qty": "60", "within_ms": 10000 } },
+        { "pending_replace": {} },
+        { "trade": { "qty": "20", "px": "limit" }, "after_ms": 100 },
+        { "accept_replace": {}, "after_ms": 100 },
+        { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 } ] } ],
+    "end": { "after_last_step_ms": 200 } })";
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, text);
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-29-A", "100", "100.00")));
+  REQUIRE(initiator->send(limit_order("SYN-29-B", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-29-B", "SYN-29-B2", "60", "100.00")));
+  REQUIRE(initiator->send(cancel_of("SYN-29-A", "SYN-29-A2")));
+  REQUIRE(wait_answers(*initiator, 9));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &orders = state.at("orders");
+  REQUIRE(orders.size() == 2);
+  const auto &a = orders.at(0).at("script") == "a" ? orders.at(0) : orders.at(1);
+  const auto &b = orders.at(0).at("script") == "b" ? orders.at(0) : orders.at(1);
+  CHECK(a.at("status") == "Canceled");
+  CHECK(a.at("cum_qty") == 30);
+  CHECK(a.at("cl_ord_id") == "SYN-29-A2");
+  CHECK(b.at("status") == "Filled");
+  CHECK(b.at("order_qty") == 60);
+  CHECK(b.at("cum_qty") == 60);
+  CHECK(b.at("cl_ord_id") == "SYN-29-B2");
+  CHECK(b.at("versions").size() == 2);
+}
+
+// UC18 / S30: the required cancel never comes; the window was observed whole.
+TEST_CASE("interactive S30: a required cancel that is not sent fails", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 1000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-30-A", "100", "100.00")));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(shape(answers(*initiator)) == "8:0/0");
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "fail");
+  CHECK(summary.at("simulator").at("status") == "pass");
+  CHECK(summary.at("failure").at("kind") == "client_expectation");
+  CHECK(expectation(summary).at("result") == "not_received");
+  CHECK(expectation(summary).at("expected").at("within_ms") == 1000);
+}
+
+// UC16: a replace where a cancel was expected fails at once.
+TEST_CASE("interactive: a replace where a cancel was expected fails at once", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-MM-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-MM-A", "SYN-MM-B", "100", "101.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  // A correct cancel afterwards does not undo the established failure.
+  REQUIRE(initiator->send(cancel_of("SYN-MM-A", "SYN-MM-C")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(shape(answers(*initiator)) == "8:0/0 9:r2/0 9:r99/0");
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(expectation(summary).at("result") == "mismatch");
+  CHECK(expectation(summary).at("observed").at("request") == "replace");
+}
+
+// UC12/UC13 and F-M50: after a replace, a cancel naming the replaced (old)
+// ClOrdID is a stale reference and fails the expectation.
+TEST_CASE("interactive: a cancel naming the replaced ClOrdID is stale", "[serve][interactive][m1.2][f-m50]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "replace", "within_ms": 5000 } },
+                               { "accept_replace": {} },
+                               { "expect": { "request": "cancel", "within_ms": 5000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-ST-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-ST-A", "SYN-ST-B", "100", "101.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(cancel_of("SYN-ST-A", "SYN-ST-C")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:5/0 9:r99/0");
+  CHECK(tag(ms[2], 58) == "stale_orig_cl_ord_id");
+  CHECK(tag(ms[2], 41) == "SYN-ST-A");
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(expectation(summary, 1).at("result") == "mismatch");
+  CHECK(expectation(summary, 1).at("observed").at("refers_to") == "earlier");
+}
+
+// F-M49: the connection is lost while the expectation is open.
+TEST_CASE("interactive: a disconnect during the expectation is an ERROR, not a FAIL",
+          "[serve][interactive][m1.2][f-m49]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-DC-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  initiator->stop(); // no Logout
+  const auto &outcome = run.finish();
+  CHECK(outcome.status == Status::error);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "error");
+  CHECK(expectation(summary).at("result") == "not_evaluated");
+  CHECK(summary.at("client_expectations").at("status") == "not_evaluated");
+}
+
+// F-M49: a Logout while the expectation is open.
+TEST_CASE("interactive: a Logout during the expectation is an ERROR", "[serve][interactive][m1.2][f-m49]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-LO-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->logout(kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::error);
+  CHECK(outcome.termination == Termination::initiator_logout);
+}
+
+// F-M49: a request after the deadline: the failure stands, the late request is
+// answered and listed.
+TEST_CASE("interactive: a cancel after the deadline does not rescue the expectation", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 300 } },
+                               { "accept_cancel": {} })",
+                            R"({ "qty": "100" })", 1500));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-LT-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(run.wait_printed("expectation failed"));
+  REQUIRE(initiator->send(cancel_of("SYN-LT-A", "SYN-LT-B")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(shape(answers(*initiator)) == "8:0/0 9:r99/0");
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(expectation(summary).at("result") == "not_received");
+}
+
+// M1.1 compatibility: without any expect, a cancel request is answered
+// exactly as before.
+TEST_CASE("interactive: without expect a cancel request is answered as in M1.1", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} }, { "hold": {} })", R"({ "qty": "100" })", 1000));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-NE-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(cancel_of("SYN-NE-A", "SYN-NE-B")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 9:r99/0");
+  CHECK(tag(ms[1], 58) == "cancel_requests_not_supported");
+  CHECK(outcome.status == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("client_expectations").at("status") == "none");
+  CHECK_FALSE(summary.contains("failure"));
+}
+
+} // namespace faulthex::test

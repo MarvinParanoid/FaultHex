@@ -12,6 +12,7 @@
 #include "faulthex/serve/runner.hpp"
 #include "faulthex/serve/scenario.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -569,11 +570,25 @@ int run_serve(const std::vector<std::string_view> &args) {
     line(std::format("Warning: {}", warning));
   }
   line(std::format("Simulator result: {}", upper_name(outcome.simulator)));
+  // M1.2: only a scenario with expect steps has client expectations.
+  const auto expectations = std::ranges::find_if(
+      outcome.checks, [](const faulthex::experiment::Check &c) { return c.id == "client.expectations_met"; });
+  if (expectations != outcome.checks.end()) {
+    line(std::format("Client expectations: {}", expectations->satisfied
+                                                    ? (outcome.status == faulthex::experiment::Status::pass
+                                                           ? "PASS"
+                                                           : "NOT EVALUATED")
+                                                    : "FAIL"));
+    for (const auto &text : outcome.diagnosis) {
+      line(std::format("  {}", text));
+    }
+    line(std::format("Result: {}", upper_name(outcome.status)));
+  }
   line(std::format("External business verdict: {}", upper(to_string(outcome.external_business))));
   line(outcome.summary);
   line("");
   line(std::format("Artifacts: {}", outcome.artifacts.string()));
-  return faulthex::to_int(to_exit_code(outcome.simulator));
+  return faulthex::to_int(to_exit_code(outcome.status));
 }
 
 } // namespace

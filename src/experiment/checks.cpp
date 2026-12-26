@@ -161,7 +161,7 @@ Status classify(const std::vector<Check> &checks) noexcept {
     return Status::error;
   }
   const bool violated = std::ranges::any_of(checks, [](const Check &c) {
-    return c.kind == CheckKind::invariant && !c.satisfied;
+    return (c.kind == CheckKind::invariant || c.kind == CheckKind::expectation) && !c.satisfied;
   });
   return violated ? Status::fail : Status::pass;
 }

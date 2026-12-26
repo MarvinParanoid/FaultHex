@@ -126,6 +126,15 @@ struct ServeOptions {
 
 struct ServeOutcome {
   experiment::Status simulator{experiment::Status::error};
+  /// The run's verdict, which decides the exit code. The simulator's, except
+  /// that a failed client expectation (M1.2, scenario `expect`) makes it FAIL
+  /// when the simulator itself has no ERROR. Without expectations it is the
+  /// simulator's.
+  experiment::Status status{experiment::Status::error};
+  /// Why a client expectation failed, in a few lines for the terminal (M1.2).
+  /// Empty when none did. Never raw FIX: identifiers go through the
+  /// evidence allow-list.
+  std::vector<std::string> diagnosis;
   ExternalBusiness external_business{ExternalBusiness::not_evaluated};
   Termination termination{Termination::internal_error};
   /// One line, matching summary.json.
