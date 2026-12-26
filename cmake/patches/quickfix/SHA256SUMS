@@ -4,3 +4,4 @@ f4ad1897e23a6e77d58020e7f927cd5335a09d44a4482c28bc3ca2bd46945b6f  0001-acceptor-
 64e62e26d7e9e775a6d6760bed4d2a927fbedc1ec32260b3f1c1a0ca31865d74  0004-release-listeners-on-failed-initialize.patch
 97f87d0b86a0abd1f2b8df3d599bad230079fc9bc6108bfef5299d312543a7df  0005-socket-server-close-drops-from-monitor.patch
 3ea89c5ba0e8c7c557d1c5f194ba7e3c496a3d6b16e4173f64f014e58aaacb15  0006-createpair-loopback.patch
+b41c25d17dcb4fe74b568594fcad7b84370153958060f1262ed6813ec806ffc2  0007-wake-socket-acceptor.patch

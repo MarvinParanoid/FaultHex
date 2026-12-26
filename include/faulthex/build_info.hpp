@@ -13,7 +13,7 @@ namespace faulthex {
 struct BuildInfo {
   std::string_view faulthex_version;
   std::string_view quickfix_commit;
-  /// The patch stack applied on top of the commit: "0001-0006", how many
+  /// The patch stack applied on top of the commit: "0001-0007", how many
   /// patches, and the SHA-256 that identifies their content and order.
   std::string_view quickfix_patch_range;
   int quickfix_patch_count;

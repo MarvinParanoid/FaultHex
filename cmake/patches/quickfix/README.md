@@ -1,11 +1,11 @@
 # QuickFIX patch stack
 
 FaultHex builds QuickFIX from the pinned upstream revision with the patches in this
-directory applied on top. The patches come unchanged from the cross-platform research
+directory applied on top. Patches 0001 to 0006 come unchanged from the cross-platform research
 (branch `research/quickfix-cross-platform`, commit
 `35e56198e9784e8760accdd1f8dd5c76199e9165`, directory `research/quickfix/patches`). That
 research verified them on Linux and Windows. Upstream acceptance of these changes is
-tracked separately.
+tracked separately. Patch 0007 was written for FaultHex later.
 
 ## Pin
 
@@ -27,6 +27,7 @@ Applied in the order of `series`. The SHA-256 of each one is listed in `SHA256SU
 | 0004 | QF-04, QF-07 | Both acceptors release every listener created before a failed `onInitialize`, exceptions included, so a second `start()` works |
 | 0005 | QF-05 | `SocketServer::close` drops listeners from the `SocketMonitor`, so `~SocketMonitor` does not close the same handles again |
 | 0006 | QF-03 | Windows only: the temporary listener of the `SocketMonitor` signal pair binds to `127.0.0.1` instead of `INADDR_ANY` |
+| 0007 | latency | `SocketAcceptor::wakeup()` has the acceptor thread look at its sessions at once instead of at its next one-second timeout; `Acceptor::stop` ends that wait too. See [Patch 0007](#patch-0007) |
 
 The stack does not touch QF-02 (type confusion, see `tests/data/ubsan-ignorelist.txt`)
 or the data races QF-01b to QF-01d. These defects stay open.
@@ -51,15 +52,45 @@ or the QuickFIX project endorses FaultHex.
 
 The headers of 0002 to 0006 carry the same placeholder identity.
 
+**0007** was written for FaultHex in December 2026. It has not been proposed to QuickFIX
+and is not part of any QuickFIX release. `FaultHex` in its `From:` line names this
+project, not a person.
+
+## Patch 0007
+
+`Session::logout()` only records a request. The acceptor thread sends the Logout when it
+next looks at its sessions, which it does when its wait of up to one second times out.
+`Acceptor::stop()` waits for the same timeout before it can join the thread.
+
+- `wakeup()` ends the wait through the `SocketMonitor`'s own signal socket. The acceptor
+  thread then runs `onTimeout()`, so all session work stays on that thread. Repeated calls
+  are merged until the thread has taken one.
+- `stop()` ends the wait the same way. Once the acceptor is stopped, the wakeup causes no
+  `onTimeout()`; sessions still logged on are drained as before.
+- `m_pServer` is set and deleted under `m_serverMutex`, because `wakeup()` reads it from
+  another thread. Nothing that calls back, takes another lock or joins runs under that
+  mutex.
+- `Acceptor` gets one private virtual with an empty default. The other acceptors keep
+  their behaviour. The class layout changes, so everything that includes these headers is
+  rebuilt; FaultHex links QuickFIX statically.
+
+`wakeup()` may be called from any thread while the acceptor object exists. It does not make
+the rest of the class thread-safe: `start()`, `stop()` and the destructor still need one
+owner.
+
+An update of QuickFIX has to recheck two assumptions in both `SocketMonitor_UNIX.cpp` and
+`SocketMonitor_WIN32.cpp`: both ends of the signal pair are non-blocking, and a signal that
+carries `INVALID_SOCKET_HANDLE` adds no socket and calls nothing back.
+
 ## Identity
 
-- Stack id: `700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8`. It is the
+- Stack id: `13720798c18b3c2d8582181b02ce95af3521ddbf1232237e2f9063e8ca2015ec`. It is the
   SHA-256 of the lines `<sha256>  <file>` for the patches in series order. With the files
   here, that equals the SHA-256 of `SHA256SUMS`. `faulthex --version` prints it.
-- Patched tree: `e27b01489a4623b262d668e1d760b818ff7eb8d9e0e2f6f23ab46210350706cc`. It is the
+- Patched tree: `91541a43dffd8459a548fb91402062d6f6776be940478c1768bb62e6cf393b69`. It is the
   SHA-256 of the sorted lines `<sha256>  ./<path>` over every file of the source tree,
   except `.git/` and `src/python3/`. The research used the same definition.
-- Patched sources: `668654028de25d7fb9219653aad04b03bb6e3616f10c97064ca8ac59f01a4069`. It is
+- Patched sources: `ba0f5843663839bc675f907228d212beaaebe845629953792efd7785e5f1ddbb`. It is
   the same hash without `include/` and `src/C++/config.h`. QuickFIX's own configure writes
   these two into its source directory, so this is the hash that can be checked after it
   has run. Off Windows it also writes `src/C++/Allocator.h` as an empty stub when the file

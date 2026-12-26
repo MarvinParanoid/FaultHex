@@ -4,3 +4,4 @@
 0004-release-listeners-on-failed-initialize.patch
 0005-socket-server-close-drops-from-monitor.patch
 0006-createpair-loopback.patch
+0007-wake-socket-acceptor.patch

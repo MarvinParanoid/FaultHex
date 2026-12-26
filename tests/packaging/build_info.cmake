@@ -31,7 +31,7 @@ cmake_version: 4.2.1
 cmake_generator: Ninja
 quickfix_version: 1.16.0
 quickfix_commit: 2ce8a60667d95a55cdc57a210f165e19cb757126
-quickfix_patch_stack: 0001-0006 (6 patches, sha256 00)
+quickfix_patch_stack: 0001-0007 (7 patches, sha256 00)
 fix44_dictionary: share/faulthex/FIX44.xml (sha256 ${sum})
 ")
 faulthex_write_lf("${info}" "${common}")
