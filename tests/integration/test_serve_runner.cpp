@@ -1384,11 +1384,16 @@ TEST_CASE("serve: a later order differing only inside a nested group is a second
           "[serve][runner][p1.1.1][g1][g4]") {
   ServeRun run({});
   auto initiator = run.initiator();
-  REQUIRE(initiator->send(extended_order("SYN-ORD-NEST", "SYN-SUB-A")));
+  auto first = extended_order("SYN-ORD-NEST", "SYN-SUB-A");
+  first.setField(FIX::FIELD::TransactTime, "20261223-10:00:00.000");
+  REQUIRE(initiator->send(first));
   REQUIRE(initiator->wait_app(2, kTimeout));
-  // The same order again, and then one whose only difference is the
-  // PartySubID inside the first Parties entry.
-  REQUIRE(initiator->send(extended_order("SYN-ORD-NEST", "SYN-SUB-A")));
+  // The same order again with a new TransactTime, and then one that also
+  // differs in the PartySubID inside the first Parties entry. The times are
+  // written out: two orders can be made within one millisecond.
+  auto again = extended_order("SYN-ORD-NEST", "SYN-SUB-A");
+  again.setField(FIX::FIELD::TransactTime, "20261223-10:00:07.000");
+  REQUIRE(initiator->send(again));
   REQUIRE(run.wait_printed("Repeated delivery of the order already received ignored"));
   REQUIRE(initiator->send(extended_order("SYN-ORD-NEST", "SYN-SUB-B")));
   REQUIRE(run.wait_printed("Second order refused"));
@@ -1401,8 +1406,8 @@ TEST_CASE("serve: a later order differing only inside a nested group is a second
   const auto summary = read_json(run.out() / "summary.json");
   const auto &later = summary.at("later_orders");
   REQUIRE(later.size() == 2);
-  // TransactTime is stamped anew by each send; only that differs, so the
-  // first is the same intent (D-3), and it is ignored.
+  // Only TransactTime differs, so the first is the same intent (D-3), and it
+  // is ignored.
   CHECK(later[0].at("classification") == "repeated_delivery");
   CHECK(later[0].at("differing_fields") == json::array({"60"}));
   CHECK(later[1].at("classification") == "second_order");

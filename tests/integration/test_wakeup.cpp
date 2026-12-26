@@ -26,6 +26,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -381,6 +387,48 @@ TEST_CASE("wakeup: every wakeup of a series is taken, not only the first", "[wak
   INFO("ten Logouts took " << std::chrono::duration_cast<std::chrono::milliseconds>(waiting).count() << " ms");
   CHECK(waiting < 5s);
   bare->acceptor.stop();
+}
+
+TEST_CASE("serve connections have TCP_NODELAY, the demo's settings are unchanged", "[wakeup][nodelay][m1.1-p]") {
+  const Directory dir;
+  CHECK(acceptor_settings(dir, 4242).find("SocketNodelay=Y\n") != std::string::npos);
+  CHECK(fixtures::broker_settings("store", "log", "FIX44.xml", 4242).find("SocketNodelay") == std::string::npos);
+  CHECK(fixtures::client_settings("store", "log", "FIX44.xml", 4242).find("SocketNodelay") == std::string::npos);
+
+#ifdef __linux__
+  // On the accepted socket itself, found among this process's descriptors by
+  // the port of its peer.
+  std::uint16_t port = 0;
+  auto bare = started_acceptor(dir, port);
+  asio::io_context io;
+  asio::ip::tcp::socket client(io);
+  client.connect({asio::ip::make_address("127.0.0.1"), port});
+  const std::uint16_t client_port = client.local_endpoint().port();
+  std::optional<int> nodelay;
+  const auto deadline = Clock::now() + kTimeout;
+  // The option is set right after accept(), so an unset one is looked at
+  // again until the deadline.
+  while (nodelay.value_or(0) == 0 && Clock::now() < deadline) {
+    for (int fd = 0; fd < 1024; ++fd) {
+      sockaddr_in peer{};
+      socklen_t size = sizeof(peer);
+      if (::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &size) != 0 || peer.sin_family != AF_INET
+          || ntohs(peer.sin_port) != client_port) {
+        continue;
+      }
+      int value = 0;
+      socklen_t length = sizeof(value);
+      if (::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &length) == 0) {
+        nodelay = value;
+      }
+    }
+    std::this_thread::sleep_for(1ms);
+  }
+  REQUIRE(nodelay.has_value());
+  CHECK(*nodelay != 0);
+  client.close();
+  bare->acceptor.stop();
+#endif
 }
 
 } // namespace faulthex::test
