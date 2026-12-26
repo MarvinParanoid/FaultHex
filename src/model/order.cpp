@@ -165,6 +165,9 @@ std::string_view to_string(ExecType type) noexcept {
   case ExecType::Rejected: return "Rejected";
   case ExecType::Canceled: return "Canceled";
   case ExecType::Expired: return "Expired";
+  case ExecType::PendingCancel: return "PendingCancel";
+  case ExecType::PendingReplace: return "PendingReplace";
+  case ExecType::Replaced: return "Replaced";
   }
   return "unknown";
 }
@@ -178,6 +181,8 @@ std::string_view to_string(OrdStatus status) noexcept {
   case OrdStatus::Rejected:        return "Rejected";
   case OrdStatus::Canceled:        return "Canceled";
   case OrdStatus::Expired:         return "Expired";
+  case OrdStatus::PendingCancel:   return "PendingCancel";
+  case OrdStatus::PendingReplace:  return "PendingReplace";
   }
   return "unknown";
 }

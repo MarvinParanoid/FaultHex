@@ -121,13 +121,17 @@ enum class OrdType : std::uint8_t {
 };
 
 /// The subset of ExecType(150) the fixture produces. Rejected, Canceled and
-/// Expired come from the scenario profile only (M1.1).
+/// Expired come from the scenario profile only (M1.1); PendingCancel,
+/// PendingReplace and Replaced too, answering a client's request (M1.2).
 enum class ExecType : std::uint8_t {
-  New,      ///< 150=0
-  Trade,    ///< 150=F
-  Rejected, ///< 150=8
-  Canceled, ///< 150=4
-  Expired,  ///< 150=C
+  New,            ///< 150=0
+  Trade,          ///< 150=F
+  Rejected,       ///< 150=8
+  Canceled,       ///< 150=4
+  Expired,        ///< 150=C
+  PendingCancel,  ///< 150=6
+  PendingReplace, ///< 150=E
+  Replaced,       ///< 150=5
 };
 
 /// The subset of OrdStatus(39) the fixture produces.
@@ -143,6 +147,12 @@ enum class OrdStatus : std::uint8_t {
   Rejected,   ///< 39=8 (scenario profile)
   Canceled,   ///< 39=4 (scenario profile)
   Expired,    ///< 39=C (scenario profile)
+  /// 39=6 and 39=E (M1.2). Values of the wire projection only: what a report
+  /// says while the broker has acknowledged a client's request and not yet
+  /// answered it. Never the status a book order holds -- that stays its base
+  /// lifecycle, so a fill during Pending Cancel is not lost to the projection.
+  PendingCancel,  ///< 39=6
+  PendingReplace, ///< 39=E
 };
 
 /// Whether no further execution can happen on an order in this status.
@@ -202,6 +212,10 @@ struct ExecutionReport {
   std::optional<Price> price{};     ///< 44, echoed from the order
   std::optional<int> ord_rej_reason{}; ///< 103 on a Rejected report
   std::string text{};               ///< 58, from the scenario; empty means absent
+  /// 41 (M1.2): on a report that answers a client's request -- Pending
+  /// Cancel, Pending Replace, Replaced, Canceled on request -- the ClOrdID
+  /// the order was known by until then. Absent on every other report.
+  std::optional<std::string> orig_cl_ord_id{};
 
   friend bool operator==(const ExecutionReport &, const ExecutionReport &) = default;
 };

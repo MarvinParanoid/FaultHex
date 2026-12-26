@@ -64,6 +64,39 @@ struct BrokerSnapshot {
   friend bool operator==(const BrokerSnapshot &, const BrokerSnapshot &) = default;
 };
 
+/// One accepted set of terms of a book order (M1.2): the original order, then
+/// every replace the broker accepted, in order.
+struct OrderVersion {
+  std::string cl_ord_id;
+  Quantity order_qty{};
+  std::optional<Price> price;
+  /// ExecID of the Replaced report that accepted it; empty for the original.
+  std::string exec_id;
+
+  friend bool operator==(const OrderVersion &, const OrderVersion &) = default;
+};
+
+/// What a client asked of an order (M1.2).
+enum class RequestKind : std::uint8_t {
+  cancel,  ///< OrderCancelRequest (35=F)
+  replace, ///< OrderCancelReplaceRequest (35=G)
+};
+[[nodiscard]] std::string_view to_string(RequestKind kind) noexcept;
+
+/// The one request of an order the broker has taken and not yet answered
+/// (M1.2). FaultHex keeps at most one per order.
+struct OpenRequest {
+  RequestKind kind{RequestKind::cancel};
+  std::string cl_ord_id;      ///< the request's own ClOrdID
+  Quantity order_qty{};       ///< replace: the new total quantity, as received
+  std::optional<Price> price; ///< replace: the new limit, as received
+  /// A Pending Cancel or Pending Replace report was sent: from then on the
+  /// order's reports say 39=6 or 39=E until the request is answered.
+  bool acknowledged{};
+
+  friend bool operator==(const OpenRequest &, const OpenRequest &) = default;
+};
+
 /// One order of the scenario profile's book (M1.1). Owned copy.
 struct BookOrder {
   std::string order_id;
@@ -84,8 +117,32 @@ struct BookOrder {
   std::size_t executions{};
   /// Every ExecID issued for this order, in issue order.
   std::vector<std::string> exec_ids;
+  /// M1.2. Every accepted set of terms; `cl_ord_id`, `order_qty` and `price`
+  /// above are the last one's, except that a cancel on request moves
+  /// `cl_ord_id` to the request's ClOrdID without adding a version.
+  std::vector<OrderVersion> versions;
+  /// M1.2. The request taken and not yet answered, if any.
+  std::optional<OpenRequest> request;
 
   friend bool operator==(const BookOrder &, const BookOrder &) = default;
+};
+
+/// The OrdStatus a report about `order` carries (M1.2): Pending Cancel or
+/// Pending Replace while an acknowledged request is open -- whatever the
+/// base status, even Filled (FIX 4.4 Vol 4, B.1.c) -- and the base status
+/// otherwise.
+[[nodiscard]] OrdStatus wire_status(const BookOrder &order) noexcept;
+
+/// What the broker answers when it refuses a client's request: the facts an
+/// OrderCancelReject (35=9) carries. No ExecID: it is not an ExecutionReport.
+struct RequestRefusal {
+  std::string order_id;
+  RequestKind kind{RequestKind::cancel};
+  std::string cl_ord_id;      ///< 11: the request's
+  std::string orig_cl_ord_id; ///< 41: the order's current ClOrdID
+  OrdStatus ord_status{};     ///< 39: after the request is withdrawn
+
+  friend bool operator==(const RequestRefusal &, const RequestRefusal &) = default;
 };
 
 /// The whole book, in the order the orders were opened.
@@ -232,6 +289,30 @@ public:
   /// New | PartiallyFilled -> Expired; as cancel.
   [[nodiscard]] std::expected<ExecutionReport, LedgerError> expire(const std::string &order_id,
                                                                   std::string exec_id);
+  // --- Client requests (M1.2). The order's terms change only on Replaced;
+  // until then every report, trades included, carries the terms in force.
+
+  /// Takes a request: the order must be New or PartiallyFilled with none
+  /// open. Nothing is reported.
+  [[nodiscard]] std::expected<void, LedgerError> open_request(const std::string &order_id, OpenRequest request);
+  /// Reports the open request as pending: 150=6/39=6 or 150=E/39=E, with
+  /// ClOrdID the request's and OrigClOrdID the order's.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> acknowledge_request(const std::string &order_id,
+                                                                               std::string exec_id);
+  /// Cancels the order as requested: Canceled, LeavesQty 0, executions kept.
+  /// Needs an open cancel request and something left to cancel.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> accept_cancel(const std::string &order_id,
+                                                                         std::string exec_id);
+  /// Replaces the order's terms with the request's: the new OrderQty is the
+  /// requested total, or CumQty if that is more (FIX 4.4 Vol 4, C.3.c);
+  /// LeavesQty follows; the price is the request's. Executions and AvgPx are
+  /// kept. Needs an open replace request and something left working.
+  [[nodiscard]] std::expected<ExecutionReport, LedgerError> accept_replace(const std::string &order_id,
+                                                                          std::string exec_id);
+  /// Withdraws the open request and says what the refusal reports. The
+  /// order's terms and ClOrdID are as before the request.
+  [[nodiscard]] std::expected<RequestRefusal, LedgerError> refuse_request(const std::string &order_id);
+
   [[nodiscard]] BookSnapshot book() const;
 
 private:

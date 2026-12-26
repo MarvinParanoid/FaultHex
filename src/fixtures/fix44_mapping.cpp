@@ -270,6 +270,8 @@ std::optional<WireStatus> wire_status(model::ExecType type, model::OrdStatus sta
     case model::OrdStatus::Rejected:
     case model::OrdStatus::Canceled:
     case model::OrdStatus::Expired:
+    case model::OrdStatus::PendingCancel:
+    case model::OrdStatus::PendingReplace:
       return std::nullopt;
     }
     return std::nullopt;
@@ -288,6 +290,60 @@ std::optional<WireStatus> wire_status(model::ExecType type, model::OrdStatus sta
       return WireStatus{FIX::ExecType_EXPIRED, FIX::OrdStatus_EXPIRED};
     }
     return std::nullopt;
+  case model::ExecType::PendingCancel:
+  case model::ExecType::PendingReplace:
+  case model::ExecType::Replaced:
+    // Sent by the scenario broker only (outbound_status); a client of this
+    // fixture models none of them, so it reads none of them.
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+/// What the scenario broker may send (M1.2): the table above, and the
+/// reports that answer a client's request. Kept apart so the demo client,
+/// which reads with the table above, accepts nothing it does not model.
+///
+///   Pending Cancel   150=6 39=6
+///   Pending Replace  150=E 39=E
+///   Replaced         150=5 39=0|1|2 (the status under the new terms)
+///   Trade            150=F 39=6|E while a request is pending, even when the
+///                    trade fills the order (FIX 4.4 Vol 4, B.1.c)
+std::optional<WireStatus> outbound_status(model::ExecType type, model::OrdStatus status) noexcept {
+  if (const auto plain = wire_status(type, status)) {
+    return plain;
+  }
+  switch (type) {
+  case model::ExecType::PendingCancel:
+    if (status == model::OrdStatus::PendingCancel) {
+      return WireStatus{FIX::ExecType_PENDING_CANCEL, FIX::OrdStatus_PENDING_CANCEL};
+    }
+    return std::nullopt;
+  case model::ExecType::PendingReplace:
+    if (status == model::OrdStatus::PendingReplace) {
+      return WireStatus{FIX::ExecType_PENDING_REPLACE, FIX::OrdStatus_PENDING_REPLACE};
+    }
+    return std::nullopt;
+  case model::ExecType::Replaced:
+    switch (status) {
+    case model::OrdStatus::New:             return WireStatus{FIX::ExecType_REPLACED, FIX::OrdStatus_NEW};
+    case model::OrdStatus::PartiallyFilled: return WireStatus{FIX::ExecType_REPLACED, FIX::OrdStatus_PARTIALLY_FILLED};
+    case model::OrdStatus::Filled:          return WireStatus{FIX::ExecType_REPLACED, FIX::OrdStatus_FILLED};
+    default:                                return std::nullopt;
+    }
+  case model::ExecType::Trade:
+    if (status == model::OrdStatus::PendingCancel) {
+      return WireStatus{FIX::ExecType_TRADE, FIX::OrdStatus_PENDING_CANCEL};
+    }
+    if (status == model::OrdStatus::PendingReplace) {
+      return WireStatus{FIX::ExecType_TRADE, FIX::OrdStatus_PENDING_REPLACE};
+    }
+    return std::nullopt;
+  case model::ExecType::New:
+  case model::ExecType::Rejected:
+  case model::ExecType::Canceled:
+  case model::ExecType::Expired:
+    return std::nullopt;
   }
   return std::nullopt;
 }
@@ -295,7 +351,7 @@ std::optional<WireStatus> wire_status(model::ExecType type, model::OrdStatus sta
 } // namespace
 
 std::expected<FIX44::ExecutionReport, std::string> to_fix(const model::ExecutionReport &report) {
-  const auto status = wire_status(report.exec_type, report.ord_status);
+  const auto status = outbound_status(report.exec_type, report.ord_status);
   if (!status) {
     return bad(std::format(
         "ExecType {} with OrdStatus {} has no FIX 4.4 mapping", model::to_string(report.exec_type),
@@ -321,6 +377,9 @@ std::expected<FIX44::ExecutionReport, std::string> to_fix(const model::Execution
   message.setField(FIX::FIELD::AvgPx, report.avg_px6 ? report.avg_px6->to_string() : report.avg_px.to_string());
 
   message.set(FIX::ClOrdID(report.cl_ord_id));
+  if (report.orig_cl_ord_id) {
+    message.set(FIX::OrigClOrdID(*report.orig_cl_ord_id));
+  }
   message.set(FIX::Symbol(report.symbol));
   message.setField(FIX::FIELD::OrderQty, std::to_string(report.order_qty));
   message.set(FIX::TransactTime(FIX::UtcTimeStamp::now()));

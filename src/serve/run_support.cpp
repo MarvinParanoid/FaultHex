@@ -91,6 +91,10 @@ json to_json(const model::ExecutionReport &r, TextNotes &text) {
   if (!r.text.empty()) {
     out["text"] = r.text;
   }
+  // M1.2: only on a report that answers a client's request.
+  if (r.orig_cl_ord_id) {
+    out["orig_cl_ord_id"] = text.put("reports.orig_cl_ord_id", *r.orig_cl_ord_id);
+  }
   return out;
 }
 

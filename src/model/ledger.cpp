@@ -57,6 +57,17 @@ bool same_execution(const ExecutionReport &a, const ExecutionReport &b) noexcept
 
 } // namespace
 
+std::string_view to_string(RequestKind kind) noexcept {
+  return kind == RequestKind::cancel ? "cancel" : "replace";
+}
+
+OrdStatus wire_status(const BookOrder &order) noexcept {
+  if (order.request && order.request->acknowledged) {
+    return order.request->kind == RequestKind::cancel ? OrdStatus::PendingCancel : OrdStatus::PendingReplace;
+  }
+  return order.status;
+}
+
 std::string_view to_string(ClientMode mode) noexcept {
   switch (mode) {
   case ClientMode::Healthy: return "healthy";
@@ -327,7 +338,7 @@ ExecutionReport report_of(const BookOrder &order, std::string exec_id, ExecType 
       .cl_ord_id = order.cl_ord_id,
       .exec_id = std::move(exec_id),
       .exec_type = type,
-      .ord_status = order.status,
+      .ord_status = wire_status(order),
       .order_qty = order.order_qty,
       .last_qty = std::nullopt,
       .last_px = std::nullopt,
@@ -341,6 +352,7 @@ ExecutionReport report_of(const BookOrder &order, std::string exec_id, ExecType 
       .price = order.price,
       .ord_rej_reason = std::nullopt,
       .text = {},
+      .orig_cl_ord_id = std::nullopt,
   };
 }
 
@@ -411,6 +423,11 @@ std::expected<void, LedgerError> BrokerLedger::open(const NewOrder &order, std::
       .status = OrdStatus::PendingNew,
       .executions = 0,
       .exec_ids = {},
+      .versions = {OrderVersion{.cl_ord_id = order.cl_ord_id,
+                                .order_qty = order.order_qty,
+                                .price = order.price,
+                                .exec_id = {}}},
+      .request = std::nullopt,
   });
   return {};
 }
@@ -521,6 +538,13 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::close_open(const std::
   if (current.status != OrdStatus::New && current.status != OrdStatus::PartiallyFilled) {
     return not_from(current, canceling ? "cancel" : "expire");
   }
+  if (current.request) {
+    // A client's request is answered first (M1.2): a venue cancel or an
+    // expiry over it would leave the request without its answer.
+    return fail(LedgerErrorKind::invalid_transition,
+                std::format("{} has an open {} request; it is answered before the order can be {}", current.order_id,
+                            to_string(current.request->kind), canceling ? "canceled" : "expired"));
+  }
   BookOrder next = current;
   next.status = canceling ? OrdStatus::Canceled : OrdStatus::Expired;
   next.leaves_qty = 0; // what was executed stays executed, at the same AvgPx
@@ -537,6 +561,149 @@ std::expected<ExecutionReport, LedgerError> BrokerLedger::cancel(const std::stri
 std::expected<ExecutionReport, LedgerError> BrokerLedger::expire(const std::string &order_id,
                                                                 std::string exec_id) {
   return close_open(order_id, std::move(exec_id), ExecType::Expired, {});
+}
+
+std::expected<void, LedgerError> BrokerLedger::open_request(const std::string &order_id, OpenRequest request) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  BookOrder &current = **order;
+  if (current.status != OrdStatus::New && current.status != OrdStatus::PartiallyFilled) {
+    return not_from(current, std::format("take a {} request for", to_string(request.kind)));
+  }
+  if (current.request) {
+    return fail(LedgerErrorKind::invalid_transition,
+                std::format("{} already has an open {} request", current.order_id, to_string(current.request->kind)));
+  }
+  if (request.cl_ord_id.empty()) {
+    return fail(LedgerErrorKind::unsupported_order, "a request needs its own ClOrdID");
+  }
+  if (request.kind == RequestKind::replace && (request.order_qty <= 0 || request.order_qty > kMaxAverageQty)) {
+    return fail(LedgerErrorKind::quantity_out_of_bounds,
+                std::format("replace quantity {} is outside 1..{}", request.order_qty, kMaxAverageQty));
+  }
+  request.acknowledged = false;
+  current.request = std::move(request);
+  return {};
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::acknowledge_request(const std::string &order_id,
+                                                                             std::string exec_id) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  if (!current.request || current.request->acknowledged) {
+    return fail(LedgerErrorKind::invalid_transition,
+                std::format("{} has no unacknowledged request to report as pending", current.order_id));
+  }
+  if (is_terminal(current.status)) {
+    // A filled order's request is refused as too late, not acknowledged.
+    return not_from(current, "acknowledge a request for");
+  }
+  BookOrder next = current;
+  next.request->acknowledged = true;
+  const bool cancel = next.request->kind == RequestKind::cancel;
+  auto report = report_of(next, std::move(exec_id), cancel ? ExecType::PendingCancel : ExecType::PendingReplace);
+  report.cl_ord_id = next.request->cl_ord_id;
+  report.orig_cl_ord_id = current.cl_ord_id;
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::accept_cancel(const std::string &order_id,
+                                                                       std::string exec_id) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  if (!current.request || current.request->kind != RequestKind::cancel) {
+    return fail(LedgerErrorKind::invalid_transition, std::format("{} has no open cancel request", current.order_id));
+  }
+  if (current.status != OrdStatus::New && current.status != OrdStatus::PartiallyFilled) {
+    // Filled during Pending Cancel: there is nothing left to cancel; the
+    // request can only be refused as too late (FIX 4.4 Vol 4, B.1.c).
+    return not_from(current, "cancel");
+  }
+  BookOrder next = current;
+  next.status = OrdStatus::Canceled;
+  next.leaves_qty = 0; // what was executed stays executed, at the same AvgPx
+  next.cl_ord_id = current.request->cl_ord_id;
+  next.request.reset();
+  auto report = report_of(next, std::move(exec_id), ExecType::Canceled);
+  report.orig_cl_ord_id = current.cl_ord_id;
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<ExecutionReport, LedgerError> BrokerLedger::accept_replace(const std::string &order_id,
+                                                                        std::string exec_id) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  if (issued_.contains(exec_id)) {
+    return fail(LedgerErrorKind::conflicting_execution, std::format("{} already issued", exec_id));
+  }
+  BookOrder &current = **order;
+  if (!current.request || current.request->kind != RequestKind::replace) {
+    return fail(LedgerErrorKind::invalid_transition, std::format("{} has no open replace request", current.order_id));
+  }
+  if (current.status != OrdStatus::New && current.status != OrdStatus::PartiallyFilled) {
+    return not_from(current, "replace");
+  }
+  const auto &request = *current.request;
+  if (current.ord_type == OrdType::Limit && (!request.price || request.price->scaled() <= 0)) {
+    return fail(LedgerErrorKind::invalid_transition, "a limit order is replaced only with a positive limit price");
+  }
+  BookOrder next = current;
+  // OrderQty on a replace is the new total, executed quantity included. A
+  // total below what is already executed stops the order where it is: the
+  // order is then filled at CumQty (FIX 4.4 Vol 4, C.3.c).
+  next.order_qty = std::max(request.order_qty, current.cum_qty);
+  next.leaves_qty = next.order_qty - current.cum_qty;
+  next.price = current.ord_type == OrdType::Limit ? request.price : std::nullopt;
+  next.cl_ord_id = request.cl_ord_id;
+  next.status = next.leaves_qty == 0  ? OrdStatus::Filled
+                : current.cum_qty == 0 ? OrdStatus::New
+                                       : OrdStatus::PartiallyFilled;
+  next.versions.push_back(
+      OrderVersion{.cl_ord_id = request.cl_ord_id, .order_qty = next.order_qty, .price = next.price, .exec_id = exec_id});
+  next.request.reset();
+  auto report = report_of(next, std::move(exec_id), ExecType::Replaced);
+  report.orig_cl_ord_id = current.cl_ord_id;
+  return commit(current, std::move(next), std::move(report));
+}
+
+std::expected<RequestRefusal, LedgerError> BrokerLedger::refuse_request(const std::string &order_id) {
+  const std::lock_guard lock(mutex_);
+  const auto order = book_order(order_id);
+  if (!order) {
+    return std::unexpected(order.error());
+  }
+  BookOrder &current = **order;
+  if (!current.request) {
+    return fail(LedgerErrorKind::invalid_transition, std::format("{} has no open request to refuse", current.order_id));
+  }
+  RequestRefusal refusal{.order_id = current.order_id,
+                         .kind = current.request->kind,
+                         .cl_ord_id = current.request->cl_ord_id,
+                         .orig_cl_ord_id = current.cl_ord_id,
+                         .ord_status = current.status};
+  current.request.reset();
+  refusal.ord_status = wire_status(current);
+  return refusal;
 }
 
 BookSnapshot BrokerLedger::book() const {
