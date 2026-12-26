@@ -566,6 +566,10 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
   auto record = read_session_message(message, SessionMessageRecord::Direction::outbound, type);
   const auto test_req_id = field_if_set(message, FIX::FIELD::TestReqID);
   bool reject = false;
+  // A Logon refusal is announced here, on the Logout that carries it, rather
+  // than where it is decided: the decision is recorded by then, and a run that
+  // ends on the announcement stops an engine whose last act was this Logout.
+  std::optional<std::size_t> refused;
   {
   const std::lock_guard lock(mutex_);
   if (type == FIX::MsgType_Logout) {
@@ -573,6 +577,7 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
     if (run_session_policy_) {
       if (policy_logout_pending_) {
         policy_logout_pending_ = false; // the policy's own refusal, already recorded
+        refused = sequence_.decisions.size();
       } else if (!logged_on_ && !logout_requested_) {
         // A Logout before any session is logged on, that nobody here asked
         // for: the FIX engine refused a Logon before the application saw it.
@@ -585,6 +590,7 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
                                                     .next_expected_msg_seq_num = std::nullopt,
                                                     .expected_incoming = std::nullopt,
                                                     .next_outgoing = std::nullopt});
+        refused = sequence_.decisions.size();
       }
     }
   } else if (type == FIX::MsgType_Reject) {
@@ -611,6 +617,9 @@ void BrokerEngine::toAdmin(FIX::Message &message, const FIX::SessionID &) {
   }
   if (reject) {
     emit(InboundKind::session_message, 0);
+  }
+  if (refused) {
+    emit(InboundKind::logon_refused, *refused);
   }
 }
 

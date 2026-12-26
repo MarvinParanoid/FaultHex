@@ -295,19 +295,28 @@ void ScenarioRun::session(fixtures::BrokerEngine &engine) {
   enter(State::waiting_logon);
   say("Waiting for FIX Logon");
 
-  // The first Logon, or its refusal. Events are taken in order; anything
-  // else that arrives first (a refused Logon is followed by nothing the run
-  // can use) is left for after.
+  // The first Logon, or its refusal: both are recorded facts (the logon
+  // counter, the first decision), read after every event and at the
+  // deadline, never "logged on now" (W-2). A refusal wakes the run with
+  // logon_refused (F-M42); the policy refuses every later Logon of the run,
+  // so nothing can be established after it. Anything else that arrives
+  // first is left for after.
   const auto logon_deadline = Clock::now() + config.timeouts.logon;
-  for (;;) {
-    if (engine.counters().logons > 0) {
-      break;
-    }
+  const auto refused_first = [&] {
     if (const auto first = engine.first_logon_decision(); first && !first->accepted) {
       logon_decision_ = first;
       logon_decision_id_ = note("logon_rejected", decision_json(*first, text_));
       termination_ = Termination::logon_rejected;
-      say(std::format("Logon rejected: {}", first->reason));
+      say(std::format("Logon rejected: {}", text_.put("session.sequence.detail", first->detail, kMaxDetailText)));
+      return true;
+    }
+    return false;
+  };
+  for (;;) {
+    if (engine.counters().logons > 0) {
+      break;
+    }
+    if (refused_first()) {
       return;
     }
     const auto waited = queue_.wait_next(logon_deadline, options_.stop_requested);
@@ -318,6 +327,9 @@ void ScenarioRun::session(fixtures::BrokerEngine &engine) {
     if (waited.woke == EventQueue::Woke::deadline) {
       if (engine.counters().logons > 0) {
         break;
+      }
+      if (refused_first()) {
+        return;
       }
       note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()}});
       termination_ = Termination::logon_timeout;
@@ -458,6 +470,7 @@ void ScenarioRun::run_scripts(fixtures::BrokerEngine &engine) {
         break;
       case InboundKind::session_message: drain_session(engine); break;
       case InboundKind::logon:           break; // a later Logon: its orders are not the run's
+      case InboundKind::logon_refused:   break; // a later Logon refused: the run's session stands
       case InboundKind::session_ended:
         if (event.inbound.index == 1) {
           // The run's session is over. Whatever is still open is interrupted.

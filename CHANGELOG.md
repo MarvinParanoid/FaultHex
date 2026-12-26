@@ -45,6 +45,14 @@ Not part of 0.2.0-alpha.1.
 - Reports carry the order's own Side. The `new-then-fill` profile still
   accepts Buy only and refuses a Sell as before (`unsupported_side`).
 
+### Fixed
+
+- **A refused Logon ends a `scenario` run at once.** The run used to wait out
+  `timeouts_seconds.logon` and then report `logon_timeout` ("No Logon before
+  the logon timeout") although the Logon had been refused, with the reason in
+  `session.sequence`. It now ends with `logon_rejected` and the reason, as the
+  other profiles did. The refusal's Logout is still sent first.
+
 ## [0.2.0-alpha.1] - Unreleased
 
 Prerelease. Not yet published; the date is set when it is.

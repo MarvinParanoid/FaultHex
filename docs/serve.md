@@ -413,7 +413,17 @@ SequenceReset are sent, and nothing of the session is accepted. The run ends
 at once with termination `logon_rejected` and result **ERROR**, and the
 terminal says `Logon rejected: <reason>`. The FIX session was never
 established (`session_ended_by: never_established`), so nothing can have
-been executed. `session-only` behaves the same: the hold never starts.
+been executed. Every profile behaves the same: in `session-only` the hold
+never starts, in `scenario` no script runs and the broker's book stays empty.
+
+A refused Logon is not the same as no Logon. `logon_timeout` means the run
+saw no Logon decision at all within `timeouts_seconds.logon`: nobody
+connected, a connection sent nothing, it closed before logging on, or
+QuickFIX dropped it for unknown CompIDs (below). `logon_rejected` means a
+Logon arrived and was refused; the run does not wait out the logon timeout
+after it. A Logon that was accepted stays accepted, even if the connection
+drops at once and a later Logon is refused: that run ends as a session that
+was lost, not as a refused one.
 
 ### Reset semantics
 
@@ -869,6 +879,7 @@ Eight behaviours changed on purpose. C5–C8 come with the sequence policy:
 | `logon_timeout` although the initiator connected | CompIDs or BeginString differ from the configuration: QuickFIX drops a Logon for an unknown session before the broker hears of it. See `quickfix/log/GLOBAL.event.current.log` |
 | `logon_rejected`, `MsgSeqNum N does not match the expected 1` | the initiator's store continues from an earlier session. Clear it, or reset on Logon (`ResetOnLogon=Y`, or `141=Y` with `34=1`). `summary.json` → `session.sequence` has the numbers |
 | `logon_rejected`, `ResetSeqNumFlag=Y requires MsgSeqNum 1` | the initiator sends the reset flag but keeps its old MsgSeqNum; a reset Logon must carry `34=1` |
+| `logon_rejected`, `next_expected_mismatch`, `NextExpectedMsgSeqNum 2 does not match the broker's next MsgSeqNum 1` | the initiator's Logon carries `789` one above the broker's next outgoing number. On a fresh session that number is 1. Some initiators send 2 there when told to send NextExpectedMsgSeqNum; that is the initiator's setting to check |
 | `logon_rejected`, `rejected_by_fix_engine`, `MsgSeqNum too low` | the Logon's MsgSeqNum is below the expected one (on a fresh store: 0). QuickFIX refused it before the broker saw it |
 | `unconfirmed_order_origin` | the initiator marked its first order as a possible duplicate or resend (`43=Y` or `97=Y`). Send a fresh order without either flag |
 | a warning that an order arrived after the run's session had ended | the initiator logged on again after its session ended and sent an order. That order is not the run's; start a new run |

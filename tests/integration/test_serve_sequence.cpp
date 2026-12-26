@@ -857,3 +857,122 @@ TEST_CASE("sequence: the broker engine itself refuses to accept an order whose o
     CHECK(engine.snapshot().order_accepted);
   }
 }
+
+// ---------------------------------------------------------------------------
+// F-M42: the scenario profile and a refused first Logon
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char *kAckFill = R"({
+  "schema": "faulthex.scenario/1",
+  "name": "ack-and-fill",
+  "orders": [ { "id": "o1", "match": { "qty": "100" }, "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } } ] } ],
+  "end": { "after_last_step_ms": 200 }
+})";
+
+/// A scenario run whose logon timeout is long against everything else, so
+/// that a run ended by the refusal is told apart from one that waited it out.
+constexpr Timeouts kLongLogon{.logon = 30, .order = 20, .logout = 20, .hold = 0, .scenario = 5};
+
+} // namespace
+
+TEST_CASE("F-M42: a scenario run ends at once when its first Logon is refused",
+          "[serve][scenario][sequence][f-m42]") {
+  const auto refused = [](int first_seq, std::optional<int> next_expected, std::string_view wire_text,
+                          std::string_view reason, std::string_view decided_by) {
+    ServeRun run(kLongLogon, std::nullopt, {}, {}, std::string{kAckFill});
+    const auto started = Clock::now();
+    RawInitiator raw(run.port(), first_seq);
+    raw.logon(false, next_expected);
+    // The protocol's Logout is still sent, with the reason, before the run stops.
+    check_refused_on_the_wire(raw, wire_text);
+    const auto &outcome = run.finish();
+    const auto elapsed = Clock::now() - started;
+    INFO(outcome.summary);
+    // Ended by the refusal, not by the 30 s logon timeout. The bound is half
+    // the timeout: the event is what is checked below, not the clock.
+    CHECK(elapsed < 15s);
+    CHECK(outcome.simulator == Status::error);
+    CHECK(outcome.termination == Termination::logon_rejected);
+    CHECK(has_event(run.out(), "logon_rejected"));
+    CHECK_FALSE(has_event(run.out(), "logon_timeout"));
+    CHECK_FALSE(has_event(run.out(), "session_established"));
+    CHECK(run.printed("Logon rejected"));
+    CHECK_FALSE(run.printed("No Logon before the logon timeout"));
+    const auto seq = sequence_of(run);
+    CHECK(seq.at("decision") == "rejected");
+    CHECK(seq.at("reason") == reason);
+    CHECK(seq.at("decided_by") == decided_by);
+    // Nothing of the scenario ran and nothing was booked.
+    const auto summary = summary_of(run);
+    CHECK(summary.at("scenario").at("scripts_completed") == 0);
+    CHECK(summary.at("session").at("counters").at("app_messages_in") == 0);
+    CHECK(read_json(run.out() / "broker_state.json").at("orders").empty());
+    check_artifacts_agree(outcome, run.out());
+  };
+  SECTION("NextExpectedMsgSeqNum 2 on the broker's new store") {
+    refused(1, 2, "NextExpectedMsgSeqNum 2 does not match the broker's next MsgSeqNum 1", "next_expected_mismatch",
+            "sequence_policy");
+  }
+  SECTION("MsgSeqNum 5 without a reset") {
+    refused(5, std::nullopt, "MsgSeqNum 5 does not match the expected 1", "msg_seq_num_mismatch", "sequence_policy");
+  }
+  SECTION("MsgSeqNum 0, refused by the FIX engine before the broker sees it") {
+    refused(0, std::nullopt, "MsgSeqNum too low", "rejected_by_fix_engine", "fix_engine");
+  }
+}
+
+TEST_CASE("F-M42: a scenario run with no Logon still waits out the logon timeout",
+          "[serve][scenario][sequence][f-m42]") {
+  // A connection that never logs on, and one closed before any Logon: neither
+  // is a refusal.
+  ServeRun run(Timeouts{.logon = 2, .order = 20, .logout = 20, .hold = 0, .scenario = 5}, std::nullopt, {}, {},
+               std::string{kAckFill});
+  RawInitiator silent(run.port());
+  {
+    RawInitiator gone(run.port());
+    gone.drop();
+  }
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::logon_timeout);
+  CHECK(has_event(run.out(), "logon_timeout"));
+  CHECK_FALSE(has_event(run.out(), "logon_rejected"));
+  CHECK(run.printed("No Logon before the logon timeout"));
+  CHECK_FALSE(run.printed("Logon rejected"));
+  CHECK(sequence_of(run).at("decision") == "none");
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("F-M42: a scenario Logon followed at once by a disconnect is a session, not a refusal",
+          "[serve][scenario][sequence][f-m42][w-2]") {
+  // As the W-2 case of the legacy profiles: by the time the run looks, the
+  // run's Logon was accepted and its connection dropped, and a later Logon
+  // was refused. The accepted first Logon stands.
+  ServeRun run(kLongLogon, std::nullopt, "Waiting for FIX Logon", {}, std::string{kAckFill});
+  REQUIRE(run.wait_printed("Waiting for FIX Logon"));
+  {
+    RawInitiator raw(run.port());
+    raw.logon();
+    REQUIRE(raw.read_messages(1).find("\x01" "35=A\x01") != std::string::npos);
+    raw.drop();
+  }
+  auto [second, answer] = answered_reconnect(run.port(), false);
+  CHECK(answer.find("\x01" "35=5\x01") != std::string::npos);
+  run.release();
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  CHECK(outcome.simulator == Status::error);
+  CHECK(outcome.termination == Termination::connection_lost);
+  CHECK(run.printed("Session established"));
+  CHECK_FALSE(run.printed("Logon rejected"));
+  CHECK(has_event(run.out(), "session_established"));
+  CHECK_FALSE(has_event(run.out(), "logon_rejected"));
+  CHECK_FALSE(has_event(run.out(), "logon_timeout"));
+  const auto seq = sequence_of(run);
+  CHECK(seq.at("decision") == "accepted");
+  CHECK(seq.at("later_logons").at("rejected") == 1);
+  check_artifacts_agree(outcome, run.out());
+}

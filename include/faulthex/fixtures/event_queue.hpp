@@ -90,6 +90,7 @@ enum class InboundKind : std::uint8_t {
   replace_request,     ///< an OrderCancelReplaceRequest (35=G), by index
   unsupported_message, ///< another application message, answered by the FIX engine
   logon,               ///< a Logon was accepted
+  logon_refused,       ///< a Logon was refused, and the Logout saying so is being sent; by decision ordinal
   session_ended,       ///< a Logout or a disconnect ended a logged-on session
   session_message,     ///< a session-level record (a Reject above all), by index into the log
   test,                ///< typed test event; never produced by the engine
