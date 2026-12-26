@@ -23,6 +23,8 @@ add_executable(faulthex_unit_tests
   test_book.cpp
   test_report_check.cpp
   test_scenario.cpp
+  test_request_routing.cpp
+  test_book_requests.cpp
   test_session_evidence.cpp
 )
 faulthex_add_target_defaults(faulthex_unit_tests)

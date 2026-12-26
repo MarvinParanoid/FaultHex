@@ -34,6 +34,9 @@ struct OrderRefusal {
   /// 379 (business_reject): the ClOrdID of the refused order, if it had one.
   std::string business_reject_ref_id{};
   std::uint64_t ref_seq_num{};     ///< 45 (business_reject)
+  /// 372 (business_reject): the refused message's type; D unless a replace
+  /// request (G) is being refused (M1.2).
+  std::string ref_msg_type{"D"};
   int business_reject_reason{};    ///< 380 (business_reject)
   std::string text;          ///< 58: the broker's stable reason code, never text from the wire
 

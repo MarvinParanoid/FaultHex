@@ -261,7 +261,8 @@ std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusa
     report.set(FIX::TransactTime(FIX::UtcTimeStamp::now()));
     message = report;
   } else {
-    FIX44::BusinessMessageReject reject(FIX::RefMsgType(FIX::MsgType_NewOrderSingle),
+    FIX44::BusinessMessageReject reject(FIX::RefMsgType(refusal.ref_msg_type.empty() ? std::string{FIX::MsgType_NewOrderSingle}
+                                                                                     : refusal.ref_msg_type),
                                         FIX::BusinessRejectReason(refusal.business_reject_reason));
     reject.setField(FIX::FIELD::RefSeqNum, std::to_string(refusal.ref_seq_num));
     if (!refusal.business_reject_ref_id.empty()) {
@@ -885,7 +886,14 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
                            .order_id = field_if_set(message, FIX::FIELD::OrderID),
                            .seq_num = seq_num_of(message),
                            .poss_dup = flag_set(message.getHeader(), FIX::FIELD::PossDupFlag),
-                           .session_ordinal = 0};
+                           .session_ordinal = 0,
+                           .poss_resend = flag_set(message.getHeader(), FIX::FIELD::PossResend),
+                           .side = field_if_set(message, FIX::FIELD::Side),
+                           .symbol = field_if_set(message, FIX::FIELD::Symbol),
+                           .order_qty = field_if_set(message, FIX::FIELD::OrderQty),
+                           .price = field_if_set(message, FIX::FIELD::Price),
+                           .ord_type = field_if_set(message, FIX::FIELD::OrdType),
+                           .body = body_of(message)};
     std::size_t index = 0;
     {
       const std::lock_guard lock(mutex_);

@@ -12,6 +12,7 @@ add_library(faulthex_serve STATIC
   run_support.cpp
   runner.cpp
   scenario.cpp
+  request_routing.cpp
   scenario_run.cpp
   report_check.cpp
   sha256.cpp

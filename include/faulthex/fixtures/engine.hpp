@@ -186,6 +186,15 @@ struct InboundRequest {
   std::uint64_t seq_num{};
   bool poss_dup{};
   std::size_t session_ordinal{};
+  // M1.2: what routing reads, as received. In memory only.
+  bool poss_resend{};                   ///< 97=Y in the header
+  std::optional<std::string> side;      ///< 54
+  std::optional<std::string> symbol;    ///< 55
+  std::optional<std::string> order_qty; ///< 38
+  std::optional<std::string> price;     ///< 44
+  std::optional<std::string> ord_type;  ///< 40
+  /// The whole body, for telling a repeated delivery from a reused ClOrdID.
+  OrderBody body;
 };
 
 /// An OrderCancelReject (35=9) to send.
