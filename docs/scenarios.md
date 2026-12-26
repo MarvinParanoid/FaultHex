@@ -251,8 +251,8 @@ stops the script there, and the run ends FAIL, exit code 1:
 Simulator result: PASS
 Client expectations: FAIL
   Script 'o1', step 2: expected OrderCancelRequest within 10000 ms
-  Observed: a replace request at 812 ms, qty 100, limit_px 101.00
-  Why: expected a OrderCancelRequest, received a OrderCancelReplaceRequest (request differs)
+  Observed: a replace request at 1053 ms, qty 100, limit_px 101.00
+  Why: expected an OrderCancelRequest, received an OrderCancelReplaceRequest (request differs)
   Order then: status PartiallyFilled, cum 40, leaves 60
   Broker answered: OrderCancelReject, CxlRejReason 2 (scenario_expectation_mismatch), handed_to_session
   Details: summary.json client_expectations, events.jsonl
