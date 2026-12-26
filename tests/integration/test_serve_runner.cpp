@@ -1249,7 +1249,7 @@ TEST_CASE("serve session-only: a Reject from the initiator is recorded", "[serve
   reject.setField(FIX::FIELD::SessionRejectReason, "99");
   raw.send(reject, "3");
   (void)raw.read_for(std::chrono::seconds(5));
-  (void)run.finish();
+  const auto &outcome = run.finish();
   const auto summary = read_json(run.out() / "summary.json");
   const auto &rejects = summary.at("session").at("session_rejects");
   CHECK(rejects.at("inbound") == 1);
@@ -1257,6 +1257,14 @@ TEST_CASE("serve session-only: a Reject from the initiator is recorded", "[serve
   REQUIRE(rejects.at("events").size() == 1);
   CHECK(rejects.at("events")[0].at("direction") == "inbound");
   CHECK(rejects.at("events")[0].at("session_reject_reason") == 99);
+  // F-M43: it is not a BusinessMessageReject, and no warning says it is.
+  const auto &bmrs = summary.at("session").at("business_message_rejects");
+  CHECK(bmrs.at("inbound") == 0);
+  CHECK(bmrs.at("outbound") == 0);
+  CHECK(bmrs.at("events").empty());
+  CHECK(std::ranges::none_of(outcome.warnings, [](const std::string &w) {
+    return w.find("BusinessMessageReject") != std::string::npos;
+  }));
 }
 
 // ---------------------------------------------------------------------------

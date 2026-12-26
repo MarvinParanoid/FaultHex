@@ -375,6 +375,14 @@ TEST_CASE("scenario: Session Rejects and then a valid order in the same run",
   }
   CHECK(out_660 == 2);
   CHECK(in_99 == 1);
+  // F-M43: a Session Reject is not a BusinessMessageReject, in either direction.
+  const auto &bmrs = summary.at("session").at("business_message_rejects");
+  CHECK(bmrs.at("inbound") == 0);
+  CHECK(bmrs.at("outbound") == 0);
+  CHECK(bmrs.at("events").empty());
+  CHECK(std::ranges::none_of(outcome.warnings, [](const std::string &w) {
+    return w.find("BusinessMessageReject") != std::string::npos;
+  }));
 
   // SR-14: events.jsonl records the same Rejects.
   const auto events = read_events(run.out() / "events.jsonl");
