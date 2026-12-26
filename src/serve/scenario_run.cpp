@@ -197,7 +197,7 @@ private:
   [[nodiscard]] json summary(const ServeOutcome &outcome, const fixtures::EngineCounters &counters,
                              const model::BookSnapshot &book) const;
   [[nodiscard]] json manifest() const;
-  [[nodiscard]] std::vector<std::string> warnings(Status status) const;
+  [[nodiscard]] std::vector<std::string> warnings(Status status, const fixtures::EngineCounters &counters) const;
 
   const ServeOptions &options_;
   const Scenario &scenario_;
@@ -1193,7 +1193,7 @@ json ScenarioRun::manifest() const {
               {"dictionary", std::filesystem::path{build.fix44_dictionary}.filename().string()}};
 }
 
-std::vector<std::string> ScenarioRun::warnings(Status status) const {
+std::vector<std::string> ScenarioRun::warnings(Status status, const fixtures::EngineCounters &counters) const {
   std::vector<std::string> out;
   if (unmatched_count_ > 0) {
     out.push_back(std::format("{} order(s) matched no free script and were rejected (summary.json: unmatched_orders)",
@@ -1218,6 +1218,9 @@ std::vector<std::string> ScenarioRun::warnings(Status status) const {
   }
   for (const auto &line : session_evidence_.engine_refusals()) {
     out.push_back(std::format("{}; the scenario never saw it (summary.json: session.session_rejects)", line));
+  }
+  if (auto line = session_evidence_.client_business_rejects(counters)) {
+    out.push_back(std::move(*line));
   }
   if (termination_ == Termination::connection_lost && status == Status::pass) {
     out.emplace_back("the session ended without a Logout after the scenario completed");
@@ -1308,6 +1311,7 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
         {"sequence", sequence_json(sequence_, counters, logon_decision_id_, text_)},
         {"counters", to_json(counters)},
         {"session_rejects", session_evidence_.rejects_json(counters)},
+        {"business_message_rejects", session_evidence_.business_rejects_json(counters)},
         {"session_messages", session_evidence_.messages_json()}}},
       {"broker_state", "broker_state.json"},
       {"orders_in_book", book.orders.size()},
@@ -1413,7 +1417,7 @@ ServeOutcome ScenarioRun::execute() {
   if (!internal_error_.empty() && outcome.simulator == Status::error) {
     outcome.summary = std::format("serve: {}", internal_error_);
   }
-  outcome.warnings = warnings(outcome.simulator);
+  outcome.warnings = warnings(outcome.simulator, counters);
 
   std::error_code ec;
   for (const char *name : {"wire.c2b.fix", "wire.b2c.fix"}) {

@@ -1659,3 +1659,68 @@ TEST_CASE("serve: a Filled handed to a session that has ended is submission_unco
   CHECK(std::ranges::any_of(events, [](const json &e) { return e.at("type") == "report_not_sent"; }));
   CHECK(std::ranges::count_if(events, [](const json &e) { return e.at("type") == "report_sent"; }) == 1);
 }
+
+TEST_CASE("F-M43: in new-then-fill a BusinessMessageReject from the initiator is still a FAIL, now explained",
+          "[serve][runner][f-m43]") {
+  ServeRun run({});
+  RawInitiator raw(run.port());
+  raw.logon();
+  REQUIRE(raw.read_messages(1).find("\x01" "35=A\x01") != std::string::npos);
+  raw.send(test::synthetic_order("SYN-ORD-BMR", "SYNX", "100"), "D");
+  REQUIRE(raw.read_messages(3).find("\x01" "39=2\x01") != std::string::npos); // Logon, New, Filled
+  std::string filled;
+  for (const auto &message : raw.messages()) {
+    if (RawInitiator::field(message, 39) == "2") {
+      filled = message;
+    }
+  }
+  // An application message the profile does not support: the broker answers
+  // it with a BusinessMessageReject of its own, which is not the client's.
+  FIX::Message status_request;
+  status_request.setField(FIX::FIELD::ClOrdID, "SYN-ORD-BMR");
+  status_request.setField(FIX::FIELD::Side, "1");
+  status_request.setField(FIX::FIELD::Symbol, "SYNX");
+  raw.send(status_request, "H");
+  REQUIRE(raw.read_messages(4).find("\x01" "35=j\x01") != std::string::npos);
+  // The client's own refusal of the Filled report.
+  FIX::Message bmr;
+  bmr.setField(FIX::FIELD::RefSeqNum, RawInitiator::field(filled, 34));
+  bmr.setField(FIX::FIELD::RefMsgType, "8");
+  bmr.setField(FIX::FIELD::BusinessRejectReason, "0");
+  bmr.setField(FIX::FIELD::Text, "PRIVATE-TEXT-58");
+  raw.send(bmr, "j");
+  raw.logout();
+  raw.read_for(10s, false);
+
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+  // The profile's own rule is unchanged: any reject is a FAIL.
+  CHECK(outcome.simulator == Status::fail);
+  const auto *rejected = find_check(outcome, "protocol.nothing_was_rejected");
+  REQUIRE(rejected != nullptr);
+  CHECK_FALSE(rejected->satisfied);
+  const auto summary = read_json(run.out() / "summary.json");
+  const auto &bmrs = summary.at("session").at("business_message_rejects");
+  CHECK(bmrs.at("inbound") == 1);
+  CHECK(bmrs.at("outbound") == 1);
+  REQUIRE(bmrs.at("events").size() == 2);
+  std::size_t inbound = 0;
+  for (const auto &item : bmrs.at("events")) {
+    if (item.at("direction") == "inbound") {
+      ++inbound;
+      CHECK(item.at("reference") == "confirmed");
+      CHECK(item.at("referenced").at("exec_id") == RawInitiator::field(filled, 17));
+    } else {
+      CHECK_FALSE(item.contains("reference")); // the broker's own refusal is not matched
+      CHECK(item.at("ref_msg_type") == "H");
+    }
+  }
+  CHECK(inbound == 1);
+  const auto warning = std::ranges::find_if(outcome.warnings, [](const std::string &w) {
+    return w.find("BusinessMessageReject") != std::string::npos;
+  });
+  REQUIRE(warning != outcome.warnings.end());
+  CHECK(warning->find("sent 1 BusinessMessageReject") != std::string::npos);
+  CHECK(warning->find("PRIVATE") == std::string::npos);
+  check_artifacts_agree(outcome, run.out());
+}

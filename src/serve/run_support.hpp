@@ -113,6 +113,12 @@ public:
   [[nodiscard]] std::vector<std::string> engine_refusals() const;
   /// Journal ids of the events behind engine_refusals().
   [[nodiscard]] std::vector<std::uint64_t> engine_refusal_events() const;
+  /// summary.json -> session.business_message_rejects (F-M43)
+  [[nodiscard]] json business_rejects_json(const fixtures::EngineCounters &counters) const;
+  /// The warning about BusinessMessageRejects the initiator sent, if it sent
+  /// any: how many, what the first refers to, and that the broker's result
+  /// does not cover the client's acceptance. Empty when there was none.
+  [[nodiscard]] std::optional<std::string> client_business_rejects(const fixtures::EngineCounters &counters) const;
 
 private:
   struct Kept {

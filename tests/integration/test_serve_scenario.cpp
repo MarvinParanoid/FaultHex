@@ -12,8 +12,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1019,6 +1022,189 @@ TEST_CASE("scenario: a Logout during a hold interrupts it", "[serve][scenario][m
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("scenario").at("outcome") == "not_completed");
   CHECK(script(summary, "o1").at("state") == "interrupted");
+}
+
+
+// ---------------------------------------------------------------------------
+// F-M43: BusinessMessageRejects the initiator sends
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The report the broker sent for `cl_ord_id` with ExecType `exec_type`.
+std::string raw_report(const RawInitiator &raw, std::string_view cl_ord_id, std::string_view exec_type) {
+  for (const auto &message : raw_reports(raw)) {
+    if (RawInitiator::field(message, 11) == cl_ord_id && RawInitiator::field(message, 150) == exec_type) {
+      return message;
+    }
+  }
+  FAIL("no report " << exec_type << " for " << cl_ord_id);
+  return {};
+}
+
+/// A BusinessMessageReject as an initiator's application would send it.
+/// Each reference field only when given; the Text is always there, to prove
+/// it is never copied.
+void send_bmr(RawInitiator &raw, std::optional<std::string> ref_seq_num, std::string ref_msg_type,
+              std::optional<std::string> ref_id) {
+  FIX::Message bmr;
+  if (ref_seq_num) {
+    bmr.setField(FIX::FIELD::RefSeqNum, *ref_seq_num);
+  }
+  bmr.setField(FIX::FIELD::RefMsgType, ref_msg_type);
+  bmr.setField(FIX::FIELD::BusinessRejectReason, "5");
+  if (ref_id) {
+    bmr.setField(FIX::FIELD::BusinessRejectRefID, *ref_id);
+  }
+  bmr.setField(FIX::FIELD::Text, "PRIVATE-TEXT-58 Conditionally Required Field Missing");
+  raw.send(bmr, "j");
+}
+
+std::string file_text(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+} // namespace
+
+TEST_CASE("F-M43: BusinessMessageRejects from the initiator are reported; the broker's result stands",
+          "[serve][scenario][m1.1][f-m43]") {
+  // Two orders. The initiator refuses reports of the second one, before and
+  // after the last report of the run, with references that agree, do not
+  // agree, or cannot be matched.
+  ServeRun run(Timeouts{.logon = 20, .order = 20, .logout = 20, .hold = 0, .scenario = 10}, std::nullopt, {}, {},
+               std::string{R"({
+  "schema": "faulthex.scenario/1",
+  "name": "two-orders",
+  "orders": [
+    { "id": "o1", "match": { "qty": "100" },
+      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" }, "after_ms": 300 } ] },
+    { "id": "o2", "match": { "qty": "50" },
+      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "101.00" }, "after_ms": 400 } ] }
+  ],
+  "end": { "after_last_step_ms": 1500 }
+})"});
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  raw.send(scenario_order("SYN-BMR-1", "1", "100"), "D");
+  raw.send(scenario_order("SYN-BMR-2", "1", "50"), "D");
+  (void)raw.read_messages(3); // Logon and both News
+  const auto new2 = raw_report(raw, "SYN-BMR-2", "0");
+  const auto new2_seq = RawInitiator::field(new2, 34);
+  // Before the last report: refers to o2's New, no 379.
+  send_bmr(raw, new2_seq, "8", std::nullopt);
+  (void)raw.read_messages(5); // both Filled
+  const auto fill1 = raw_report(raw, "SYN-BMR-1", "F");
+  const auto fill2 = raw_report(raw, "SYN-BMR-2", "F");
+  // After the last report, inside the end window:
+  send_bmr(raw, RawInitiator::field(fill2, 34), "8", RawInitiator::field(fill2, 17)); // confirmed, 379 = ExecID
+  send_bmr(raw, "999", "8", std::nullopt);                                            // nothing sent with 999
+  send_bmr(raw, new2_seq, "D", std::nullopt);                                         // the MsgType differs
+  send_bmr(raw, new2_seq, "8", std::string{"PRIVATE-REF-379"});                      // the 379 differs
+  (void)raw.read_for(std::chrono::seconds(8)); // the broker's Logout, answered
+  const auto &outcome = run.finish();
+  INFO(outcome.summary);
+
+  // The broker's result is what it was without them (owner decision F-M43).
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.termination == Termination::broker_initiated_logout);
+  CHECK(outcome.external_business == serve::ExternalBusiness::not_evaluated);
+  // One warning, about the client's refusals, naming the first one's report.
+  const auto warning = std::ranges::find_if(outcome.warnings, [](const std::string &w) {
+    return w.find("BusinessMessageReject") != std::string::npos;
+  });
+  REQUIRE(warning != outcome.warnings.end());
+  CHECK(std::ranges::count_if(outcome.warnings, [](const std::string &w) {
+          return w.find("BusinessMessageReject") != std::string::npos;
+        }) == 1);
+  CHECK(warning->find("sent 5 BusinessMessageReject") != std::string::npos);
+  CHECK(warning->find(std::format("ExecutionReport this broker sent with MsgSeqNum {} (ExecID {})", new2_seq,
+                                  RawInitiator::field(new2, 17)))
+        != std::string::npos);
+  CHECK(warning->find("accepted its reports is not established") != std::string::npos);
+
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("warnings") == json(outcome.warnings));
+  const auto &bmr = summary.at("session").at("business_message_rejects");
+  CHECK(bmr.at("inbound") == 5);
+  CHECK(bmr.at("outbound") == 0); // no refusal answered with a refusal
+  CHECK(bmr.at("recorded_inbound") == 5);
+  CHECK(bmr.at("inbound_references").at("confirmed") == 2);
+  CHECK(bmr.at("inbound_references").at("unknown") == 1);
+  CHECK(bmr.at("inbound_references").at("conflicting") == 2);
+  // A Session Reject is not a BusinessMessageReject, and none was exchanged.
+  CHECK(summary.at("session").at("session_rejects").at("inbound") == 0);
+  CHECK(summary.at("session").at("session_rejects").at("outbound") == 0);
+
+  const auto events = read_events(run.out() / "events.jsonl");
+  const auto &items = bmr.at("events");
+  REQUIRE(items.size() == 5);
+  for (const auto &item : items) {
+    CHECK(item.at("direction") == "inbound");
+    CHECK(item.at("correlation") == "ref_seq_num"); // the existing field keeps its meaning
+    // Each entry is the journal event of the same name.
+    REQUIRE(item.at("event_id").is_number());
+    const auto event = std::ranges::find_if(events, [&](const json &e) { return e.at("event_id") == item.at("event_id"); });
+    REQUIRE(event != events.end());
+    CHECK(event->at("type") == "business_message_reject");
+    CHECK(event->at("context").at("reference") == item.at("reference"));
+  }
+  const auto order2 = RawInitiator::field(new2, 37);
+  CHECK(items[0].at("reference") == "confirmed");
+  CHECK(items[0].at("reference_detail") == "ref_seq_num_and_ref_msg_type");
+  CHECK(items[0].at("referenced").at("exec_id") == RawInitiator::field(new2, 17));
+  CHECK(items[0].at("referenced").at("order_id") == order2); // o2, never o1
+  CHECK(items[1].at("reference") == "confirmed");
+  CHECK(items[1].at("reference_detail") == "ref_seq_num_ref_msg_type_and_business_reject_ref_id");
+  CHECK(items[1].at("referenced").at("exec_id") == RawInitiator::field(fill2, 17));
+  CHECK(items[1].at("referenced").at("order_id") == order2);
+  CHECK(items[2].at("reference") == "unknown");
+  CHECK(items[2].at("reference_detail") == "no_outbound_application_message_with_that_msg_seq_num");
+  CHECK_FALSE(items[2].contains("referenced"));
+  CHECK(items[3].at("reference") == "conflicting");
+  CHECK(items[3].at("reference_detail") == "ref_msg_type_differs");
+  CHECK_FALSE(items[3].contains("referenced"));
+  CHECK(items[4].at("reference") == "conflicting");
+  CHECK(items[4].at("reference_detail") == "business_reject_ref_id_differs");
+  CHECK(items[4].at("business_reject_ref_id_present") == true);
+  CHECK(order2 != RawInitiator::field(fill1, 37));
+
+  // The book is untouched: two orders, filled once each.
+  const auto state = read_json(run.out() / "broker_state.json");
+  REQUIRE(state.at("orders").size() == 2);
+  for (const auto &order : state.at("orders")) {
+    CHECK(order.at("status") == "Filled");
+    CHECK(order.at("leaves_qty") == 0);
+    CHECK(order.at("trades").size() == 1);
+  }
+  CHECK(summary.at("scenario").at("scripts_completed") == 2);
+
+  // Neither Text (58) nor BusinessRejectRefID (379) is copied anywhere.
+  for (const char *name : {"summary.json", "events.jsonl", "broker_state.json"}) {
+    const auto text = file_text(run.out() / name);
+    CAPTURE(name);
+    CHECK(text.find("PRIVATE-TEXT-58") == std::string::npos);
+    CHECK(text.find("PRIVATE-REF-379") == std::string::npos);
+  }
+  for (const auto &w : outcome.warnings) {
+    CHECK(w.find("PRIVATE") == std::string::npos);
+  }
+  check_artifacts_agree(outcome, run.out());
+}
+
+TEST_CASE("F-M43: a run without a BusinessMessageReject says nothing about one", "[serve][scenario][m1.1][f-m43]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, std::string{kS03});
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(scenario_order("SYN-NOBMR-1", "1", "100")));
+  REQUIRE(initiator->wait_app(3, kTimeout));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.simulator == Status::pass);
+  CHECK(outcome.warnings.empty());
+  const auto bmr = read_json(run.out() / "summary.json").at("session").at("business_message_rejects");
+  CHECK(bmr.at("inbound") == 0);
+  CHECK(bmr.at("events").empty());
 }
 
 } // namespace faulthex::test

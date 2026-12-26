@@ -336,6 +336,36 @@ missing order unexplained. A Reject is evidence that QuickFIX handed it to
 the session, not that it was delivered. A message refused before Logon, or
 one that cannot be parsed at all, leaves no such record.
 
+### BusinessMessageRejects from your initiator
+
+Your application may refuse a report with a BusinessMessageReject (`35=j`).
+Every run, in every profile, lists the BusinessMessageRejects of both
+directions in `summary.json` → `session.business_message_rejects`, and as
+`business_message_reject` events in `events.jsonl`: `RefSeqNum` (`45`),
+`RefMsgType` (`372`), `BusinessRejectReason` (`380`) with its FIX name,
+whether `BusinessRejectRefID` (`379`) and `Text` (`58`) were present. The
+values of `379` and `58` come from your application and are never copied.
+When your initiator sent any, the run's warnings say how many and what the
+first one refers to.
+
+For each one your initiator sent, `reference` says whether it could be tied
+to a message this broker sent:
+
+| `reference` | meaning |
+|---|---|
+| `confirmed` | `45` names an application message the broker handed to the same FIX session, its MsgType equals `372`, and `379`, if present, equals that message's ExecID, OrderID or ClOrdID. `referenced` gives the MsgType, MsgSeqNum and, for a report, its ExecID and OrderID |
+| `conflicting` | `45` names a message the broker sent, but `372` or `379` does not agree with it |
+| `unknown` | no `45`, no such message in this session, or the broker's record of what it sent no longer reaches that far (`reference_detail` says which) |
+
+`reference` is only about which message was meant. A BusinessMessageReject
+is your application's statement; it does not prove that the report was
+wrong, and the broker does not judge it. In `new-then-fill` and
+`session-only` any reject still makes the run a FAIL. In `scenario` it does
+not change the result: a PASS means the broker did what the scenario says,
+and the warning says that your application's acceptance of the reports is
+not established. `external_business` stays `not_evaluated`. A message that
+arrives after the run has closed its session is not seen.
+
 Cancel, replace, partial fills and multi-order workflows are not part of
 `new-then-fill`.
 

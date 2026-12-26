@@ -34,6 +34,13 @@ Not part of 0.2.0-alpha.1.
   engine sent or received, with its reason, tag and message, and an order
   the engine refused is named as such instead of looking like an order that
   never came. Additive; exit codes are unchanged.
+- **BusinessMessageRejects from the initiator are reported** in every serve
+  run: `summary.json` `session.business_message_rejects` lists each one, with
+  whether its RefSeqNum and RefMsgType tie it to a message the broker sent
+  (`confirmed`, `conflicting` or `unknown`), and the run's warnings name it.
+  Text and BusinessRejectRefID are never copied. A scenario's result and the
+  exit codes are unchanged; `new-then-fill` and `session-only` still FAIL on
+  any reject.
 
 ### Changed
 

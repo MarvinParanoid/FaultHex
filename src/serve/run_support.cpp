@@ -361,6 +361,21 @@ std::optional<std::string_view> msg_type_name(std::string_view type) noexcept {
   return found == kNames.end() ? std::nullopt : std::optional<std::string_view>{found->second};
 }
 
+namespace {
+
+std::string_view to_string(fixtures::SessionMessageRecord::Reference reference) noexcept {
+  using Reference = fixtures::SessionMessageRecord::Reference;
+  switch (reference) {
+  case Reference::not_applicable: return "not_applicable";
+  case Reference::confirmed:      return "confirmed";
+  case Reference::unknown:        return "unknown";
+  case Reference::conflicting:    return "conflicting";
+  }
+  return "unknown";
+}
+
+} // namespace
+
 json to_json(const fixtures::SessionMessageRecord &r) {
   const bool outbound = r.direction == fixtures::SessionMessageRecord::Direction::outbound;
   json out{{"ordinal", r.ordinal},
@@ -398,6 +413,21 @@ json to_json(const fixtures::SessionMessageRecord &r) {
     }
     if (bmr) {
       out["business_reject_ref_id_present"] = r.ref_id_present;
+    }
+    if (bmr && r.direction == fixtures::SessionMessageRecord::Direction::inbound
+        && r.reference != fixtures::SessionMessageRecord::Reference::not_applicable) {
+      out["reference"] = to_string(r.reference);
+      out["reference_detail"] = r.reference_detail;
+      if (r.reference == fixtures::SessionMessageRecord::Reference::confirmed) {
+        json referenced{{"msg_type", *r.ref_msg_type}, {"msg_seq_num", *r.ref_seq_num}};
+        if (r.referenced_exec_id) {
+          referenced["exec_id"] = *r.referenced_exec_id;
+        }
+        if (r.referenced_order_id) {
+          referenced["order_id"] = *r.referenced_order_id;
+        }
+        out["referenced"] = referenced;
+      }
     }
     out["correlation"] = r.ref_seq_num && r.ref_msg_type ? "ref_seq_num" : "none";
   }
@@ -482,6 +512,90 @@ json SessionEvidence::messages_json() const {
               {"meaning", "session-level messages (Logon, Logout, Heartbeat, TestRequest, ResendRequest, "
                           "SequenceReset, Reject) and BusinessMessageReject in both directions, one "
                           "event each in events.jsonl; counters stay exact when records are dropped"}};
+}
+
+json SessionEvidence::business_rejects_json(const fixtures::EngineCounters &counters) const {
+  using Direction = fixtures::SessionMessageRecord::Direction;
+  using Reference = fixtures::SessionMessageRecord::Reference;
+  json events = json::array();
+  std::size_t recorded_out = 0;
+  std::size_t recorded_in = 0;
+  std::map<std::string, std::size_t> references{{"confirmed", 0}, {"unknown", 0}, {"conflicting", 0}};
+  for (const auto &kept : rejects_) {
+    if (kept.record.msg_type != "j") {
+      continue;
+    }
+    const bool inbound = kept.record.direction == Direction::inbound;
+    (inbound ? recorded_in : recorded_out) += 1;
+    if (inbound && kept.record.reference != Reference::not_applicable) {
+      references[std::string{to_string(kept.record.reference)}] += 1;
+    }
+    auto entry = to_json(kept.record);
+    entry["event_id"] = kept.event_id != 0 ? json(kept.event_id) : json(nullptr);
+    events.push_back(std::move(entry));
+  }
+  return json{{"inbound", counters.business_rejects_received},
+              {"outbound", counters.business_rejects_sent},
+              {"recorded_inbound", recorded_in},
+              {"recorded_outbound", recorded_out},
+              {"records_dropped", dropped_},
+              {"inbound_references", references},
+              {"events", events},
+              {"meaning", "BusinessMessageReject (35=j) only. inbound: the initiator refused a message at the "
+                          "business level; reference says whether its RefSeqNum (45) and RefMsgType (372) name "
+                          "exactly one application message this broker handed to the same session (confirmed), "
+                          "name one that does not agree (conflicting), or cannot be matched (unknown). A "
+                          "BusinessMessageReject is the initiator's statement, not proof that the referenced "
+                          "message was wrong, and it does not change the broker's result. outbound: refusals this "
+                          "broker sent. Text (58) and BusinessRejectRefID (379) are never copied"}};
+}
+
+std::optional<std::string> SessionEvidence::client_business_rejects(const fixtures::EngineCounters &counters) const {
+  using Direction = fixtures::SessionMessageRecord::Direction;
+  using Reference = fixtures::SessionMessageRecord::Reference;
+  if (counters.business_rejects_received == 0) {
+    return std::nullopt;
+  }
+  std::string line = std::format("the initiator sent {} BusinessMessageReject(s) (35=j)",
+                                 counters.business_rejects_received);
+  const auto first = std::ranges::find_if(rejects_, [](const Kept &k) {
+    return k.record.msg_type == "j" && k.record.direction == Direction::inbound;
+  });
+  if (first == rejects_.end()) {
+    line += "; none of them was kept in the session record (summary.json: session.session_messages)";
+  } else {
+    const auto &r = first->record;
+    std::string reason;
+    if (r.reason) {
+      const auto text = business_reject_reason_text(*r.reason);
+      reason = std::format(", reason {} ({})", *r.reason, text ? *text : std::string_view{"unknown code"});
+    }
+    switch (r.reference) {
+    case Reference::confirmed: {
+      const auto name = msg_type_name(*r.ref_msg_type);
+      line += std::format("; the first refers to the {} this broker sent with MsgSeqNum {}{}{}",
+                          name ? std::string{*name} : std::format("MsgType {} message", *r.ref_msg_type),
+                          *r.ref_seq_num,
+                          r.referenced_exec_id ? std::format(" (ExecID {})", *r.referenced_exec_id) : std::string{},
+                          reason);
+      break;
+    }
+    case Reference::conflicting:
+      line += std::format("; the first names MsgSeqNum {}, which does not agree with what this broker sent there "
+                          "({}){}",
+                          r.ref_seq_num ? std::to_string(*r.ref_seq_num) : std::string{"?"}, r.reference_detail,
+                          reason);
+      break;
+    case Reference::unknown:
+    case Reference::not_applicable:
+      line += std::format("; the message the first refers to could not be determined ({}){}", r.reference_detail,
+                          reason);
+      break;
+    }
+  }
+  line += ". The broker's result covers what the broker did; that the initiator's application accepted its "
+          "reports is not established (summary.json: session.business_message_rejects)";
+  return line;
 }
 
 std::string describe_session_reject(const fixtures::SessionMessageRecord &r) {

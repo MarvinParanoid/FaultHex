@@ -140,8 +140,32 @@ struct SessionMessageRecord {
   std::optional<std::uint64_t> new_seq_no;   ///< 36
   std::optional<bool> gap_fill;              ///< 123
   std::vector<int> unreadable_fields;
+  // Inbound BusinessMessageReject (F-M43): the outbound application message
+  // its 45 and 372 name, matched in memory against what this engine handed
+  // to the same FIX session. Confirmed only when the MsgSeqNum names exactly
+  // one such message, the MsgType agrees, and a 379, if present, equals one
+  // of that message's identifiers. Anything less is unknown; a mismatch is
+  // conflicting. Never a guess.
+  enum class Reference : std::uint8_t { not_applicable, confirmed, unknown, conflicting };
+  Reference reference{Reference::not_applicable};
+  std::string reference_detail;                   ///< a fixed machine reason
+  std::optional<std::string> referenced_exec_id;  ///< confirmed only; issued by this broker
+  std::optional<std::string> referenced_order_id; ///< confirmed only; issued by this broker
 
   friend bool operator==(const SessionMessageRecord &, const SessionMessageRecord &) = default;
+};
+
+/// An application message the broker's engine handed to its session, kept in
+/// memory only, so that an inbound BusinessMessageReject can be matched to it
+/// (F-M43). Identifiers as sent; never written anywhere. Bounded like the
+/// session message log.
+struct OutboundAppMessage {
+  std::size_t session_ordinal{}; ///< the accepted session it was sent in
+  std::uint64_t msg_seq_num{};
+  std::string msg_type;
+  std::string exec_id;   ///< 17, if the message carried it
+  std::string order_id;  ///< 37
+  std::string cl_ord_id; ///< 11, compared only, never written
 };
 
 /// The records kept, and how many did not fit. Counters stay exact either
@@ -440,6 +464,10 @@ private:
   /// ClOrdIDs of application messages the FIX engine is about to refuse with
   /// a BusinessMessageReject, by MsgSeqNum, so toApp can add 379.
   std::deque<std::pair<std::uint64_t, std::string>> refused_ref_ids_;
+  /// What was handed to the session, for matching inbound BusinessMessageRejects.
+  std::deque<OutboundAppMessage> outbound_app_;
+  std::size_t outbound_app_dropped_{};
+  void match_reference(SessionMessageRecord &record, const std::optional<std::string> &ref_id) const;
 };
 
 /// A started broker and the port it is listening on.

@@ -654,6 +654,15 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
     }
   }
 
+  // QuickFIX has filled in the MsgSeqNum by now (Session::sendRaw), so the
+  // record says exactly which number this message went out under.
+  OutboundAppMessage sent{.session_ordinal = 0,
+                          .msg_seq_num = seq_num_of(message),
+                          .msg_type = msg_type_of(message),
+                          .exec_id = field_if_set(message, FIX::FIELD::ExecID).value_or(""),
+                          .order_id = field_if_set(message, FIX::FIELD::OrderID).value_or(""),
+                          .cl_ord_id = field_if_set(message, FIX::FIELD::ClOrdID).value_or("")};
+
   const bool business_reject = msg_type_of(message) == FIX::MsgType_BusinessMessageReject;
   std::optional<std::uint64_t> ref_seq;
   if (business_reject && message.isSetField(FIX::FIELD::RefSeqNum)) {
@@ -664,6 +673,16 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
 
   const std::lock_guard lock(mutex_);
   counters_.app_messages_out += 1;
+  if (!poss_dup) {
+    // A retransmission goes out under the number it was first sent with,
+    // which is already recorded.
+    sent.session_ordinal = counters_.logons;
+    if (outbound_app_.size() == SessionMessageLog::kCapacity) {
+      outbound_app_.pop_front();
+      outbound_app_dropped_ += 1;
+    }
+    outbound_app_.push_back(std::move(sent));
+  }
   if (business_reject) {
     counters_.business_rejects_sent += 1;
     // A BusinessMessageReject QuickFIX built for a message it refused on our
@@ -688,6 +707,49 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
     resent_.push_back(std::move(record));
   }
   bump();
+}
+
+void BrokerEngine::match_reference(SessionMessageRecord &record, const std::optional<std::string> &ref_id) const {
+  using Reference = SessionMessageRecord::Reference;
+  const auto set = [&](Reference reference, std::string_view detail) {
+    record.reference = reference;
+    record.reference_detail = detail;
+  };
+  if (!record.ref_seq_num) {
+    set(Reference::unknown, "no_ref_seq_num");
+    return;
+  }
+  // Numbers start again in every session: only this session's messages.
+  const auto session = counters_.logons;
+  const auto found = std::ranges::find_if(outbound_app_, [&](const OutboundAppMessage &m) {
+    return m.session_ordinal == session && m.msg_seq_num == *record.ref_seq_num;
+  });
+  if (found == outbound_app_.end()) {
+    set(Reference::unknown, outbound_app_dropped_ > 0 ? "outbound_records_dropped"
+                                                      : "no_outbound_application_message_with_that_msg_seq_num");
+    return;
+  }
+  if (!record.ref_msg_type) {
+    set(Reference::unknown, "no_ref_msg_type");
+    return;
+  }
+  if (*record.ref_msg_type != found->msg_type) {
+    set(Reference::conflicting, "ref_msg_type_differs");
+    return;
+  }
+  const auto names = [&](const std::string &id) { return !id.empty() && id == *ref_id; };
+  if (ref_id && !names(found->exec_id) && !names(found->order_id) && !names(found->cl_ord_id)) {
+    set(Reference::conflicting, "business_reject_ref_id_differs");
+    return;
+  }
+  set(Reference::confirmed, ref_id ? "ref_seq_num_ref_msg_type_and_business_reject_ref_id"
+                                   : "ref_seq_num_and_ref_msg_type");
+  if (!found->exec_id.empty()) {
+    record.referenced_exec_id = found->exec_id;
+  }
+  if (!found->order_id.empty()) {
+    record.referenced_order_id = found->order_id;
+  }
 }
 
 std::vector<ResentMessage> BrokerEngine::resent() const {
@@ -842,12 +904,19 @@ void BrokerEngine::fromApp(const FIX::Message &message, const FIX::SessionID &id
     const bool business_reject = msg_type == FIX::MsgType_BusinessMessageReject;
     std::size_t unsupported_index = 0;
     {
+      std::optional<SessionMessageRecord> record;
+      std::optional<std::string> ref_id;
+      if (business_reject) {
+        record = read_session_message(message, SessionMessageRecord::Direction::inbound, msg_type);
+        ref_id = field_if_set(message, FIX::FIELD::BusinessRejectRefID);
+      }
       const std::lock_guard lock(mutex_);
       counters_.app_messages_in += 1;
       session_ = id;
       if (business_reject) {
         counters_.business_rejects_received += 1;
-        keep(read_session_message(message, SessionMessageRecord::Direction::inbound, msg_type));
+        match_reference(*record, ref_id);
+        keep(std::move(*record));
       } else {
         counters_.unsupported_messages_in += 1;
         unsupported_index = counters_.unsupported_messages_in;

@@ -210,7 +210,12 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
 - under `session`, the `session_rejects`: every session-level Reject the
   broker's FIX engine sent or received, with its reason, the tag and the
   message it refers to. When the engine refuses an incoming order before the
-  broker sees it, the run says so instead of reporting a missing order.
+  broker sees it, the run says so instead of reporting a missing order;
+- under `session`, the `business_message_rejects`: every BusinessMessageReject
+  your initiator sent, with whether it could be tied to a report the broker
+  sent (`reference`: `confirmed`, `conflicting` or `unknown`). Any of them
+  adds a warning; none changes the scenario's result. See
+  [serve.md](serve.md#businessmessagerejects-from-your-initiator).
 
 ## Limits of this version
 

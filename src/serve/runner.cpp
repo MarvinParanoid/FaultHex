@@ -228,7 +228,7 @@ private:
   bool hand_off(const fixtures::BrokerEngine &engine, HandOff result,
                 const std::expected<void, std::string> &sent, const std::string &exec_id,
                 std::string_view what, std::uint64_t &event_id, std::string &error);
-  [[nodiscard]] std::vector<std::string> warnings(Status status) const;
+  [[nodiscard]] std::vector<std::string> warnings(Status status, const fixtures::EngineCounters &counters) const;
 
   std::vector<Check> checks(const fixtures::EngineCounters &counters,
                             const model::BrokerSnapshot &ledger, bool journal_ok,
@@ -1085,6 +1085,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
         {"sequence", sequence_json(counters)},
         {"counters", to_json(counters)},
         {"session_rejects", session_evidence_.rejects_json(counters)},
+        {"business_message_rejects", session_evidence_.business_rejects_json(counters)},
         {"session_messages", session_evidence_.messages_json()}}},
       {"order", order},
       {"later_orders", seen_.later_orders},
@@ -1113,7 +1114,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
       {"checks", checks}};
 }
 
-std::vector<std::string> Run::warnings(Status status) const {
+std::vector<std::string> Run::warnings(Status status, const fixtures::EngineCounters &counters) const {
   std::vector<std::string> out;
   if (seen_.termination == Termination::connection_lost && status == Status::pass) {
     out.emplace_back(
@@ -1149,6 +1150,9 @@ std::vector<std::string> Run::warnings(Status status) const {
   }
   for (const auto &line : session_evidence_.engine_refusals()) {
     out.push_back(std::format("{}; the application never saw it (summary.json: session.session_rejects)", line));
+  }
+  if (auto line = session_evidence_.client_business_rejects(counters)) {
+    out.push_back(std::move(*line));
   }
   return out;
 }
@@ -1255,7 +1259,7 @@ ServeOutcome Run::execute() {
   if (!seen_.internal_error.empty() && outcome.simulator == Status::error) {
     outcome.summary = std::format("serve: {}", seen_.internal_error);
   }
-  outcome.warnings = warnings(outcome.simulator);
+  outcome.warnings = warnings(outcome.simulator, counters);
 
   // No relay ran, so nothing was written to the wire streams: removing the
   // two empty files keeps the artifacts from suggesting a wire capture.
