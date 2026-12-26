@@ -902,8 +902,8 @@ TEST_CASE("F-M42: a scenario run ends at once when its first Logon is refused",
     CHECK_FALSE(run.printed("No Logon before the logon timeout"));
     const auto seq = sequence_of(run);
     CHECK(seq.at("decision") == "rejected");
-    CHECK(seq.at("reason") == reason);
-    CHECK(seq.at("decided_by") == decided_by);
+    CHECK(seq.at("reason") == json(reason)); // json == string_view is ambiguous on MSVC (C2666)
+    CHECK(seq.at("decided_by") == json(decided_by));
     // Nothing of the scenario ran and nothing was booked.
     const auto summary = summary_of(run);
     CHECK(summary.at("scenario").at("scripts_completed") == 0);
