@@ -1,0 +1,15 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-client-cancel",
+  "description": "Buy 100: 40 @ 100.00, then the client cancels the rest. CumQty 40 stays executed; the Canceled report carries no trade.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"accept_cancel": {}}
+      ] }
+  ]
+}

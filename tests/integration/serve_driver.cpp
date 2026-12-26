@@ -26,7 +26,12 @@
 //       PossResend=Y: not executed, not refused, ERROR);
 //       scenario-partial-fill (M1.1: against the example scenario
 //       new-partial-filled.json, a Market Buy 100 answered with New, 40 @
-//       100.00 and 60 @ 101.00, AvgPx 100.600000; PASS).
+//       100.00 and 60 @ 101.00, AvgPx 100.600000; PASS);
+//       scenario-client-cancel (M1.2: against the example scenario
+//       partial-then-client-cancel.json, a Market Buy 100 answered with New
+//       and 40 @ 100.00; on the partial fill the initiator cancels the
+//       rest, and the broker answers Canceled, CumQty 40; PASS, with the
+//       client expectation met).
 //
 // It reads stdin to the end whatever happens, so serve never writes into a
 // closed pipe. The CLI's own exit code is checked by the caller.
@@ -568,6 +573,84 @@ int drive_scenario_partial_fill(const DriveArgs &args) {
   return checks.report();
 }
 
+/// scenario-client-cancel (M1.2): the example partial-then-client-cancel.json.
+/// The initiator reacts to the partial fill with an OrderCancelRequest, as a
+/// user's application would, and checks the Canceled report and the
+/// expectation the run recorded.
+int drive_scenario_client_cancel(const DriveArgs &args) {
+  Checks checks;
+  std::vector<std::string> transcript;
+  std::vector<FIX::Message> received;
+  if (const auto port = wait_listening(transcript, checks)) {
+    std::filesystem::create_directories(args.work);
+    SyntheticInitiator initiator(faulthex::test::InitiatorOptions{
+        .store = args.work / "store", .log = args.work / "log", .dictionary = args.dictionary, .port = *port});
+    initiator.start();
+    checks.expect(initiator.wait_logon(kWait), "the initiator logged on");
+    auto order = faulthex::test::synthetic_order("SYN-ORD-0401", "SYNX", "100");
+    order.removeField(FIX::FIELD::TimeInForce);
+    order.removeField(FIX::FIELD::ExecInst);
+    checks.expect(initiator.send(order), "the order was sent");
+    checks.expect(initiator.wait_app(2, kWait), "New and the partial fill arrived");
+    FIX::Message cancel;
+    cancel.getHeader().setField(FIX::FIELD::MsgType, "F");
+    cancel.setField(FIX::FIELD::OrigClOrdID, "SYN-ORD-0401");
+    cancel.setField(FIX::FIELD::ClOrdID, "SYN-ORD-0402");
+    cancel.setField(FIX::FIELD::Symbol, "SYNX");
+    cancel.setField(FIX::FIELD::Side, "1");
+    cancel.setField(FIX::FIELD::TransactTime, FIX::UtcTimeStampConvertor::convert(FIX::UtcTimeStamp::now(), 3));
+    cancel.setField(FIX::FIELD::OrderQty, "100");
+    checks.expect(initiator.send(cancel), "the cancel request was sent");
+    checks.expect(initiator.wait_app(3, kWait), "the Canceled report arrived");
+    while (next_line(transcript)) { // serve logs out when the scenario is done
+    }
+    received = initiator.received();
+    initiator.stop();
+  }
+  while (next_line(transcript)) {
+  }
+  checks.equal(received.size(), std::size_t{3}, "reports received");
+  if (received.size() == 3) {
+    const auto at = [&](std::size_t i, int tag) { return tag_text(received[i], tag); };
+    checks.equal(at(1, 150), std::string{"F"}, "report 1 150");
+    checks.equal(at(1, 14), std::string{"40"}, "report 1 14");
+    checks.equal(at(2, 35), std::string{"8"}, "report 2 35");
+    checks.equal(at(2, 150), std::string{"4"}, "report 2 150");
+    checks.equal(at(2, 39), std::string{"4"}, "report 2 39");
+    checks.equal(at(2, 11), std::string{"SYN-ORD-0402"}, "report 2 11");
+    checks.equal(at(2, 41), std::string{"SYN-ORD-0401"}, "report 2 41");
+    checks.equal(at(2, 14), std::string{"40"}, "report 2 14");
+    checks.equal(at(2, 151), std::string{"0"}, "report 2 151");
+    checks.equal(at(2, 32), std::string{"<absent>"}, "report 2 32");
+    checks.equal(at(2, 6), std::string{"100.000000"}, "report 2 6");
+  }
+  for (const char *line : {"Mode: serve", "Profile: scenario", "Simulator result: PASS", "Client expectations: PASS",
+                           "Result: PASS", "External business verdict: NOT EVALUATED"}) {
+    checks.expect(printed(transcript, line), std::format("printed '{}'", line));
+  }
+  const auto summary = read_summary(args.run, checks);
+  if (summary.is_object()) {
+    checks.equal(summary.at("status").get<std::string>(), std::string{"pass"}, "summary status");
+    checks.equal(summary.at("client_expectations").at("status").get<std::string>(), std::string{"pass"},
+                 "client_expectations status");
+    checks.equal(summary.at("client_expectations").at("listed").at(0).at("result").get<std::string>(),
+                 std::string{"met"}, "the expectation");
+    checks.equal(summary.at("scenario").at("outcome").get<std::string>(), std::string{"completed"},
+                 "broker scenario");
+  }
+  try {
+    std::ifstream in(args.run / "broker_state.json");
+    const auto state = json::parse(in);
+    checks.equal(state.at("orders").at(0).at("status").get<std::string>(), std::string{"Canceled"},
+                 "broker_state status");
+    checks.equal(state.at("orders").at(0).at("cl_ord_id").get<std::string>(), std::string{"SYN-ORD-0402"},
+                 "broker_state cl_ord_id");
+  } catch (const std::exception &e) {
+    checks.expect(false, std::format("broker_state.json readable: {}", e.what()));
+  }
+  return checks.report();
+}
+
 int drive(std::span<char *> raw) {
   const auto args = parse_drive(raw);
   if (!args) {
@@ -591,6 +674,9 @@ int drive(std::span<char *> raw) {
   }
   if (args->scenario == "scenario-partial-fill") {
     return drive_scenario_partial_fill(*args);
+  }
+  if (args->scenario == "scenario-client-cancel") {
+    return drive_scenario_client_cancel(*args);
   }
   const auto s = scenario(args->scenario);
   if (!s) {

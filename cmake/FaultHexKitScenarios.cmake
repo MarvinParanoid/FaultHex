@@ -15,6 +15,9 @@
 #   3. runs one scenario end to end: the extracted `faulthex serve` with the
 #      extracted scenario and dictionary, driven by the test initiator (an
 #      external client, as a user's would be), and checks the verdict;
+#   3b. runs the interactive example (M1.2) the same way: the test initiator
+#      cancels the order on the partial fill, and the run must PASS with the
+#      client expectation met;
 #   4. negative control: the same check as 1 on a copy of the kit without
 #      one required example must fail, naming the example.
 #
@@ -160,6 +163,23 @@ if(NOT status STREQUAL "pass" OR NOT scenario_sha STREQUAL file_sha)
   message(FATAL_ERROR "summary.json: status '${status}', scenario sha256 '${scenario_sha}' (the file's: ${file_sha})")
 endif()
 message(STATUS "extracted kit: ${FAULTHEX_SCENARIO_E2E_EXAMPLE} ran end to end: PASS, exit codes 0;0")
+
+# 3b. The interactive lifecycle (M1.2), from the archive: the initiator
+# reacts to the partial fill with a cancel request.
+set(run "${WORK}/cwd/interactive run")
+execute_process(
+  COMMAND "${faulthex}" serve --config "${config}" --scenario "${examples}/${FAULTHEX_SCENARIO_INTERACTIVE_E2E_EXAMPLE}"
+          --out "${run}"
+  COMMAND "${DRIVER}" drive --scenario scenario-client-cancel --run "${run}" --work "${WORK}/cwd/interactive initiator"
+          --dictionary "${dictionary}"
+  RESULTS_VARIABLE exit_codes OUTPUT_VARIABLE out ERROR_VARIABLE err
+  WORKING_DIRECTORY "${WORK}/cwd" TIMEOUT 180)
+if(NOT exit_codes STREQUAL "0;0" OR NOT out MATCHES "(^|\n)DRIVER PASS\r?(\n|$)")
+  message(STATUS "driver output:\n${out}")
+  message(STATUS "stderr:\n${err}")
+  message(FATAL_ERROR "the extracted kit's interactive run: expected exit codes 0;0 and DRIVER PASS, got ${exit_codes}")
+endif()
+message(STATUS "extracted kit: ${FAULTHEX_SCENARIO_INTERACTIVE_E2E_EXAMPLE} ran end to end: PASS, exit codes 0;0")
 
 # 4. Negative control: without one required example the check must fail.
 set(broken "${WORK}/without one example")

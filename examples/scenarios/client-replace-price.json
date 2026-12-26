@@ -1,0 +1,15 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "client-replace-price",
+  "description": "Limit buy 100 @ 100.00; the client must replace the price to 101.00 (quantity unchanged); the broker accepts and fills at the new limit.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100", "limit_px": "100.00" },
+      "steps": [
+        {"ack": {}},
+        {"expect": {"request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 10000}},
+        {"accept_replace": {}},
+        {"trade": {"qty": "rest", "px": "limit"}, "after_ms": 300}
+      ] }
+  ]
+}

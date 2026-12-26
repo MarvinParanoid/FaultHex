@@ -1,0 +1,15 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "client-cancel-rejected",
+  "description": "The client asks to cancel; the broker refuses (OrderCancelReject, broker option); the order stays working and is filled.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"reject_cancel": {"reason": "broker_option"}},
+        {"trade": {"qty": "rest", "px": "limit"}, "after_ms": 300}
+      ] }
+  ]
+}
