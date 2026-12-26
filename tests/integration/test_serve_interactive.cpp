@@ -766,4 +766,67 @@ TEST_CASE("interactive S31: two replaces, then a cancel of the latest version", 
   CHECK(versions.at(2).at("price") == "102.00");
 }
 
+
+// F-M49, item 7: order A's expectation fails (a proven mismatch); then the
+// connection is lost while B's window is open. The run cannot finish: the
+// result is ERROR, and A's FAIL fact is kept in client_expectations.
+TEST_CASE("interactive: a lost session after a proven mismatch is an ERROR that keeps the FAIL fact",
+          "[serve][interactive][m1.2][f-m49]") {
+  const std::string text = R"({ "schema": "faulthex.scenario/1", "name": "fail-then-error",
+    "orders": [
+      { "id": "a", "match": { "side": "buy", "qty": "100" }, "steps": [
+        { "ack": {} },
+        { "expect": { "request": "cancel", "within_ms": 10000 } },
+        { "accept_cancel": {} } ] },
+      { "id": "b", "match": { "side": "sell", "qty": "100" }, "steps": [
+        { "ack": {} },
+        { "expect": { "request": "cancel", "within_ms": 10000 } },
+        { "accept_cancel": {} } ] } ],
+    "end": { "after_last_step_ms": 200 } })";
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, text);
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-FE-A", "100", "100.00", "1")));
+  REQUIRE(initiator->send(limit_order("SYN-FE-B", "100", "100.00", "2")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-FE-A", "SYN-FE-A2", "100", "101.00", "1")));
+  REQUIRE(wait_answers(*initiator, 3));
+  REQUIRE(run.wait_printed("client expectation failed"));
+  initiator->stop(); // no Logout; B's window is still open
+  const auto &outcome = run.finish();
+  CHECK(outcome.status == Status::error);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "error");
+  CHECK_FALSE(summary.contains("failure")); // failure is given for FAIL only
+  CHECK(summary.at("client_expectations").at("status") == "fail");
+  CHECK(expectation(summary, 0).at("result") == "mismatch");
+  CHECK(expectation(summary, 1).at("result") == "not_evaluated");
+}
+
+// F-M49, item 5: after a replace whose quantity the expect does not pin, a
+// later numeric trade no longer fits the new terms. The scenario cannot be
+// executed as written: ERROR (not_applicable_after_replace), not FAIL.
+TEST_CASE("interactive: a step that no longer fits after an unpinned replace is an ERROR",
+          "[serve][interactive][m1.2][f-m49]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "replace", "within_ms": 10000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "90", "px": "limit" } },
+                               { "hold": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-NA-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-NA-A", "SYN-NA-B", "50", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:5/0"); // the trade of 90 is never sent
+  CHECK(outcome.status == Status::error);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("client_expectations").at("status") == "pass");
+  const auto detail = summary.at("scripts").at(0).at("detail").get<std::string>();
+  CHECK(detail.find("not_applicable_after_replace") != std::string::npos);
+}
+
 } // namespace faulthex::test
