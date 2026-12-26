@@ -670,4 +670,100 @@ TEST_CASE("interactive: without expect a cancel request is answered as in M1.1",
   CHECK_FALSE(summary.contains("failure"));
 }
 
+// UC06 / S24: a replace of the quantity after a partial fill. OrderQty is
+// the new total; the rest is filled at the new limit. AvgPx worked out here:
+// (40 x 100.00 + 110 x 101.00) / 150 = 15110 / 150 = 100.733333 (half up).
+TEST_CASE("interactive S24: a partial fill, then a replace of the total quantity", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" } },
+                               { "expect": { "request": "replace", "qty": "150", "limit_px": "101.00", "within_ms": 10000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" } })",
+                            R"({ "ord_type": "limit", "qty": "100", "limit_px": "100.00" })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-24-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-24-A", "SYN-24-B", "150", "101.00")));
+  REQUIRE(wait_answers(*initiator, 4));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:5/1 8:F/2");
+  CHECK(tag(ms[2], 38) == "150");
+  CHECK(tag(ms[2], 14) == "40");
+  CHECK(tag(ms[2], 151) == "110");
+  CHECK(tag(ms[2], 44) == "101.00");
+  CHECK(tag(ms[3], 32) == "110");
+  CHECK(tag(ms[3], 31) == "101.00");
+  CHECK(tag(ms[3], 14) == "150");
+  CHECK(tag(ms[3], 151) == "0");
+  CHECK(tag(ms[3], 6) == "100.733333");
+  CHECK(tag(ms[3], 11) == "SYN-24-B");
+  CHECK(outcome.status == Status::pass);
+}
+
+// Category 10: a total below what is already executed stops the order where
+// it is. FIX 4.4 Vol 4: the order is then filled at CumQty.
+TEST_CASE("interactive: a replace below CumQty fills the order", "[serve][interactive][m1.2]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "60", "px": "100.00" } },
+                               { "expect": { "request": "replace", "qty": "50", "within_ms": 10000 } },
+                               { "accept_replace": {} })",
+                            R"({ "ord_type": "limit", "qty": "100", "limit_px": "100.00" })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-BC-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-BC-A", "SYN-BC-B", "50", "100.00")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:5/2");
+  CHECK(tag(ms[2], 38) == "60");
+  CHECK(tag(ms[2], 14) == "60");
+  CHECK(tag(ms[2], 151) == "0");
+  CHECK(outcome.status == Status::pass);
+}
+
+// UC12 / S31: the ClOrdID chain A -> B -> C -> D. Each request names the
+// last accepted ClOrdID.
+TEST_CASE("interactive S31: two replaces, then a cancel of the latest version", "[serve][interactive][m1.2][f-m50]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "replace", "limit_px": "101.00", "within_ms": 5000 } },
+                               { "accept_replace": {} },
+                               { "expect": { "request": "replace", "limit_px": "102.00", "within_ms": 5000 } },
+                               { "accept_replace": {} },
+                               { "expect": { "request": "cancel", "within_ms": 5000 } },
+                               { "accept_cancel": {} })",
+                            R"({ "ord_type": "limit", "qty": "100" })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-31-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-31-A", "SYN-31-B", "100", "101.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(replace_of("SYN-31-B", "SYN-31-C", "100", "102.00")));
+  REQUIRE(wait_answers(*initiator, 3));
+  REQUIRE(initiator->send(cancel_of("SYN-31-C", "SYN-31-D")));
+  REQUIRE(wait_answers(*initiator, 4));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:5/0 8:5/0 8:4/4");
+  CHECK(tag(ms[1], 11) == "SYN-31-B");
+  CHECK(tag(ms[1], 41) == "SYN-31-A");
+  CHECK(tag(ms[2], 11) == "SYN-31-C");
+  CHECK(tag(ms[2], 41) == "SYN-31-B");
+  CHECK(tag(ms[2], 44) == "102.00");
+  CHECK(tag(ms[3], 11) == "SYN-31-D");
+  CHECK(tag(ms[3], 41) == "SYN-31-C");
+  CHECK(outcome.status == Status::pass);
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &versions = state.at("orders").at(0).at("versions");
+  REQUIRE(versions.size() == 3);
+  CHECK(versions.at(2).at("price") == "102.00");
+}
+
 } // namespace faulthex::test
