@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -101,7 +102,7 @@ TEST_CASE("each golden invalid scenario fails where the contract says", "[m1.1][
       {"X02-overfill.json", kError, "$.orders[0].steps[2].trade.qty"},
       {"X03-trade-after-cancel.json", kError, "$.orders[0].steps[2]"},
       {"X04-numbers-as-json-numbers.json", kError, "$.orders[0].match.qty"},
-      {"X05-unbounded-expect.json", kError, "$.orders[0].steps[1].expect"},
+      {"X05-unbounded-expect.json", kError, "$.orders[0].steps[1].expect.within_ms"}, // M1.2: expect exists; unbounded is the error
       {"X06-ambiguous-binding-warning.json", kWarning, "$.orders[1]"},
       {"X07-trade-before-ack.json", kError, "$.orders[0].steps[0]"},
       {"X08-duplicate-key.json", kError, "$.name"},
@@ -160,4 +161,95 @@ TEST_CASE("the size bound is enforced before parsing", "[m1.1][scenario]") {
   const auto r = parse_scenario(big);
   CHECK_FALSE(r.ok());
   CHECK(has(r, kError, "$"));
+}
+
+// M1.2: the interactive steps are checked before the run (O2). Each case is
+// one rule; the path says where the scenario is wrong.
+TEST_CASE("interactive steps: what the validator refuses", "[m1.2][scenario]") {
+  struct Case {
+    const char *name;
+    const char *steps;
+    Diagnostic::Severity severity;
+    const char *path;
+  };
+  const auto doc = [](std::string_view steps, std::string_view match = R"({"qty":"100"})") {
+    return std::format(R"({{"schema":"faulthex.scenario/1","name":"n","orders":[{{"id":"o1","match":{},"steps":[{}]}}]}})",
+                       match, steps);
+  };
+  const std::vector<Case> cases{
+      {"X09 expect without request", R"({"ack":{}},{"expect":{"within_ms":1000}},{"accept_cancel":{}})", kError,
+       "$.orders[0].steps[1].expect.request"},
+      {"X10 within_ms zero", R"({"ack":{}},{"expect":{"request":"cancel","within_ms":0}},{"accept_cancel":{}})", kError,
+       "$.orders[0].steps[1].expect.within_ms"},
+      {"X11 within_ms too long",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":600001}},{"accept_cancel":{}})", kError,
+       "$.orders[0].steps[1].expect.within_ms"},
+      {"X12 qty on a cancel expect",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000,"qty":"50"}},{"accept_cancel":{}})", kError,
+       "$.orders[0].steps[1].expect.qty"},
+      {"X13 answer without expect", R"({"ack":{}},{"pending_cancel":{}},{"accept_cancel":{}})", kError,
+       "$.orders[0].steps[1]"},
+      {"X14 answer of the other kind",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"accept_replace":{}})", kError,
+       "$.orders[0].steps[2]"},
+      {"X15 expect never answered", R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}})", kError,
+       "$.orders[0].steps"},
+      {"X16 two open expects",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"expect":{"request":"cancel","within_ms":1000}},{"accept_cancel":{}})",
+       kError, "$.orders[0].steps[2]"},
+      {"X17 pending twice",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"pending_cancel":{}},{"pending_cancel":{}},{"accept_cancel":{}})",
+       kError, "$.orders[0].steps[3]"},
+      {"X18 venue cancel over an open request",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"cancel":{}})", kError,
+       "$.orders[0].steps[2]"},
+      {"X19 trade after accept_cancel",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"accept_cancel":{}},{"trade":{"qty":"rest","px":"limit"}})",
+       kError, "$.orders[0].steps[3]"},
+      {"X20 refusal after a fill that is not too_late",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"pending_cancel":{}},{"trade":{"qty":"rest","px":"limit"}},{"reject_cancel":{"reason":"broker_option"}})",
+       kError, "$.orders[0].steps[4].reject_cancel.reason"},
+      {"X21 accept after the order filled",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"pending_cancel":{}},{"trade":{"qty":"rest","px":"limit"}},{"accept_cancel":{}})",
+       kError, "$.orders[0].steps[4]"},
+      {"X22 unknown refusal reason",
+       R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"reject_cancel":{"reason":"unknown_order"}},{"hold":{}})",
+       kError, "$.orders[0].steps[2].reject_cancel.reason"},
+      {"X23 numeric trade after an unpinned replace",
+       R"({"ack":{}},{"expect":{"request":"replace","within_ms":1000}},{"accept_replace":{}},{"trade":{"qty":"10","px":"limit"}},{"hold":{}})",
+       kWarning, "$.orders[0].steps[3].trade.qty"},
+      {"X24 trades above a pinned replace",
+       R"({"ack":{}},{"expect":{"request":"replace","within_ms":1000,"qty":"50"}},{"accept_replace":{}},{"trade":{"qty":"60","px":"limit"}},{"hold":{}})",
+       kError, "$.orders[0].steps[3].trade.qty"},
+  };
+  for (const auto &c : cases) {
+    const auto r = parse_scenario(doc(c.steps));
+    INFO(c.name << "\n" << dump(r));
+    CHECK(has(r, c.severity, c.path));
+    if (c.severity == kError) {
+      CHECK_FALSE(r.ok());
+    } else {
+      CHECK(r.ok());
+    }
+  }
+  // An expect on an IOC script, and a limit price on a market one.
+  const auto ioc = parse_scenario(doc(R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"accept_cancel":{}})",
+                                      R"({"qty":"100","tif":"ioc"})"));
+  INFO(dump(ioc));
+  CHECK(has(ioc, kError, "$.orders[0].steps[1]"));
+  const auto market = parse_scenario(
+      doc(R"({"ack":{}},{"expect":{"request":"replace","within_ms":1000,"qty":"80","limit_px":"10.00"}},{"accept_replace":{}},{"trade":{"qty":"rest","px":"10.00"}})",
+          R"({"qty":"100","ord_type":"market"})"));
+  INFO(dump(market));
+  CHECK(has(market, kError, "$.orders[0].steps[1].expect.limit_px"));
+}
+
+TEST_CASE("interactive steps: a pinned replace is walked before the run", "[m1.2][scenario]") {
+  // Pinned: the trade after the replace is checked against the new qty.
+  const auto pinned = parse_scenario(R"({"schema":"faulthex.scenario/1","name":"n","orders":[{"id":"o1",
+    "match":{"qty":"100","ord_type":"limit","limit_px":"100.00"},"steps":[{"ack":{}},
+    {"expect":{"request":"replace","within_ms":1000,"qty":"80","limit_px":"101.00"}},{"pending_replace":{}},
+    {"accept_replace":{}},{"trade":{"qty":"rest","px":"limit"}}]}]})");
+  INFO(dump(pinned));
+  CHECK(pinned.ok());
 }

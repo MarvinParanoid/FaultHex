@@ -42,7 +42,9 @@ const std::map<std::string, std::string, std::less<>> &aliases() {
       {"new", "ack"},           {"acknowledge", "ack"},      {"accept", "ack"},
       {"cancel_order", "cancel"}, {"time_in_force", "tif"},  {"ordtype", "ord_type"},
       {"type", "ord_type"},     {"script", "orders"},        {"scripts", "orders"},
-      {"timeout", "end"},       {"reason_code", "reason"},
+      {"timeout", "end"},       {"reason_code", "reason"},   {"replace", "expect"},
+      {"wait_for", "expect"},   {"timeout_ms", "within_ms"}, {"window_ms", "within_ms"},
+      {"price_px", "limit_px"}, {"type_of_request", "request"},
   };
   return table;
 }
@@ -50,13 +52,12 @@ const std::map<std::string, std::string, std::less<>> &aliases() {
 /// Keys and actions of later milestones: named, so the message can say they
 /// are not supported rather than unknown. No version is promised.
 bool future_feature(std::string_view key) {
-  constexpr std::array names{std::string_view{"expect"},          std::string_view{"repeat_report"},
-                             std::string_view{"duplicate_trade"}, std::string_view{"disconnect"},
-                             std::string_view{"suppress_report"}, std::string_view{"delay_report_ms"},
-                             std::string_view{"deviation"},       std::string_view{"on_cancel"},
-                             std::string_view{"on_replace"},      std::string_view{"on_status"},
-                             std::string_view{"pending_cancel"},  std::string_view{"pending_replace"},
-                             std::string_view{"replace"},         std::string_view{"restate"}};
+  constexpr std::array names{std::string_view{"repeat_report"},   std::string_view{"duplicate_trade"},
+                             std::string_view{"disconnect"},      std::string_view{"suppress_report"},
+                             std::string_view{"delay_report_ms"}, std::string_view{"deviation"},
+                             std::string_view{"on_cancel"},       std::string_view{"on_replace"},
+                             std::string_view{"on_status"},       std::string_view{"restate"},
+                             std::string_view{"required"}};
   return std::ranges::find(names, key) != names.end();
 }
 
@@ -296,7 +297,17 @@ constexpr std::array kRejectReasons{
     RejectReason{"other", 99},
 };
 
-constexpr std::initializer_list<std::string_view> kActions{"ack", "trade", "reject", "cancel", "expire", "hold"};
+constexpr std::initializer_list<std::string_view> kActions{
+    "ack",          "trade",          "reject",         "cancel",        "expire",        "hold",
+    "expect",       "pending_cancel", "pending_replace", "accept_cancel", "accept_replace", "reject_cancel",
+    "reject_replace"};
+
+struct CxlReason {
+  std::string_view name;
+  int code;
+};
+/// CxlRejReason (102) values a scenario may give a refusal (FIX 4.4).
+constexpr std::array kCxlReasons{CxlReason{"too_late", 0}, CxlReason{"broker_option", 2}, CxlReason{"other", 99}};
 constexpr std::initializer_list<std::string_view> kStepModifiers{"after_ms", "label"};
 
 /// One step: exactly one action, its arguments, its modifiers.
@@ -312,8 +323,10 @@ std::optional<Step> parse_step(Checker &c, const json &value, const std::string 
     if (std::ranges::find(kActions, std::string_view{key}) != kActions.end()) {
       actions.push_back(key);
     } else if (std::ranges::find(kStepModifiers, std::string_view{key}) == kStepModifiers.end()) {
-      std::initializer_list<std::string_view> known{"ack",    "trade", "reject",   "cancel",
-                                                     "expire", "hold",  "after_ms", "label"};
+      std::initializer_list<std::string_view> known{
+          "ack",           "trade",          "reject",        "cancel",        "expire",
+          "hold",          "expect",         "pending_cancel", "pending_replace", "accept_cancel",
+          "accept_replace", "reject_cancel", "reject_replace", "after_ms",      "label"};
       c.unknown_key(path, key, {}, known);
       broken = true;
     }
@@ -322,7 +335,8 @@ std::optional<Step> parse_step(Checker &c, const json &value, const std::string 
     if (actions.empty()) {
       if (!broken) {
         c.error(path, "a step needs exactly one action", {},
-                "one of 'ack', 'trade', 'reject', 'cancel', 'expire', 'hold'");
+                "one of 'ack', 'trade', 'reject', 'cancel', 'expire', 'hold', 'expect', 'pending_cancel', "
+                "'pending_replace', 'accept_cancel', 'accept_replace', 'reject_cancel', 'reject_replace'");
       }
     } else {
       c.error(path, std::format("a step has exactly one action; this one has {}", actions.size()), {},
@@ -337,6 +351,97 @@ std::optional<Step> parse_step(Checker &c, const json &value, const std::string 
   if (name == "ack" || name == "expire" || name == "hold") {
     step.action = name == "ack" ? Action::ack : name == "expire" ? Action::expire : Action::hold;
     ok = c.object(args, apath, {}, {}) && ok;
+  } else if (name == "pending_cancel" || name == "pending_replace" || name == "accept_cancel"
+             || name == "accept_replace") {
+    step.action = name == "pending_cancel"    ? Action::pending_cancel
+                  : name == "pending_replace" ? Action::pending_replace
+                  : name == "accept_cancel"   ? Action::accept_cancel
+                                              : Action::accept_replace;
+    ok = c.object(args, apath, {}, {}) && ok;
+  } else if (name == "expect") {
+    step.action = Action::expect;
+    if (c.object(args, apath, {"request", "within_ms"}, {"qty", "limit_px"})) {
+      if (args.contains("request")) {
+        if (const auto kind = choice<model::RequestKind>(c, args["request"], key_path(apath, "request"),
+                                                         {{"cancel", model::RequestKind::cancel},
+                                                          {"replace", model::RequestKind::replace}})) {
+          step.request = *kind;
+        } else {
+          ok = false;
+        }
+      } else {
+        ok = false;
+      }
+      if (args.contains("within_ms")) {
+        const json &w = args["within_ms"];
+        const auto wpath = key_path(apath, "within_ms");
+        if (!w.is_number_integer() || (w.is_number_unsigned() ? w.get<std::uint64_t>() > static_cast<std::uint64_t>(kMaxWithinMs)
+                                                              : (w.get<std::int64_t>() < kMinWithinMs
+                                                                 || w.get<std::int64_t>() > kMaxWithinMs))
+            || w.get<std::int64_t>() < kMinWithinMs) {
+          c.error(wpath, std::format("must be a whole number of milliseconds between {} and {}", kMinWithinMs, kMaxWithinMs),
+                  shown(w), "how long the client has to send the request, for example 10000");
+          ok = false;
+        } else {
+          step.within_ms = w.get<std::int64_t>();
+        }
+      } else {
+        ok = false;
+      }
+      const bool cancel = step.request == model::RequestKind::cancel;
+      if (args.contains("qty")) {
+        if (cancel && args.contains("request") && args["request"] == "cancel") {
+          c.error(key_path(apath, "qty"), "a cancel request is not checked for a quantity", {},
+                  "qty and limit_px belong to an expected replace");
+          ok = false;
+        } else if (const auto q = quantity(c, args["qty"], key_path(apath, "qty"))) {
+          step.expect_qty = *q;
+        } else {
+          ok = false;
+        }
+      }
+      if (args.contains("limit_px")) {
+        if (cancel && args.contains("request") && args["request"] == "cancel") {
+          c.error(key_path(apath, "limit_px"), "a cancel request is not checked for a price", {},
+                  "qty and limit_px belong to an expected replace");
+          ok = false;
+        } else if (const auto px = price(c, args["limit_px"], key_path(apath, "limit_px"))) {
+          step.expect_limit_px = *px;
+        } else {
+          ok = false;
+        }
+      }
+    } else {
+      ok = false;
+    }
+  } else if (name == "reject_cancel" || name == "reject_replace") {
+    step.action = name == "reject_cancel" ? Action::reject_cancel : Action::reject_replace;
+    if (c.object(args, apath, {}, {"reason", "text"})) {
+      if (args.contains("reason")) {
+        const json &r = args["reason"];
+        const auto found = r.is_string() ? std::ranges::find_if(kCxlReasons, [&](const CxlReason &x) {
+          return x.name == r.get<std::string>();
+        })
+                                         : kCxlReasons.end();
+        if (found == kCxlReasons.end()) {
+          c.error(key_path(apath, "reason"), "must be one of 'too_late', 'broker_option', 'other'", shown(r),
+                  "the CxlRejReason (102) of the OrderCancelReject: 0, 2 or 99");
+          ok = false;
+        } else {
+          step.cxl_reason = std::string{found->name};
+          step.cxl_rej_reason = found->code;
+        }
+      }
+      if (args.contains("text")) {
+        if (const auto text = bounded_string(c, args["text"], key_path(apath, "text"), kMaxTextLength, "text", false)) {
+          step.text = *text;
+        } else {
+          ok = false;
+        }
+      }
+    } else {
+      ok = false;
+    }
   } else if (name == "trade") {
     step.action = Action::trade;
     if (c.object(args, apath, {"qty", "px"}, {})) {
@@ -463,22 +568,57 @@ std::optional<Match> parse_match(Checker &c, const json &value, const std::strin
   return ok ? std::optional<Match>{m} : std::nullopt;
 }
 
-bool terminal(Action a) noexcept { return a == Action::reject || a == Action::cancel || a == Action::expire; }
+bool terminal(Action a) noexcept {
+  return a == Action::reject || a == Action::cancel || a == Action::expire || a == Action::accept_cancel;
+}
 
-/// The order-flow rules of schema/1 for one script (V3), and the TimeInForce
-/// rules when the script names its TIF.
+model::RequestKind kind_of_answer(Action a) noexcept {
+  return a == Action::pending_cancel || a == Action::accept_cancel || a == Action::reject_cancel
+             ? model::RequestKind::cancel
+             : model::RequestKind::replace;
+}
+
+/// The order-flow rules of schema/1 for one script (V3), the TimeInForce
+/// rules when the script names its TIF, and the request rules of M1.2:
+///
+///   * an answer (pending_*, accept_*, reject_*) follows an expect of its
+///     kind and comes before the next expect; at most one pending_* per
+///     request, before its accept or reject;
+///   * every expect is answered by exactly one accept_* or reject_*;
+///   * no expect while a request is still unanswered (one per order);
+///   * no cancel, expire or hold while a request is unanswered;
+///   * nothing is accepted once the trades have taken the whole quantity:
+///     the request can only be refused, as too late;
+///   * no expect on an order already ended.
 void check_sequence(Checker &c, const OrderScript &script, const std::string &path) {
   const auto &steps = script.steps;
   const auto spath = [&](std::size_t i) { return index_path(key_path(path, "steps"), i); };
   model::Quantity fixed_sum = 0;
-  bool exhausted = false; // a trade has (statically) taken the whole quantity
-  bool ended = false;     // a terminal step or hold has been seen
+  bool all_fixed = true;       // every trade so far had a numeric quantity
+  std::optional<model::Quantity> known_qty = script.match.qty;
+  bool exhausted = false;      // a trade has (statically) taken the whole quantity
+  bool ended = false;          // a terminal step or hold has been seen
+  std::optional<model::RequestKind> open;  // an expect not yet answered
+  bool reported = false;       // its pending_* was given
+  bool replaced_unpinned = false;
   for (std::size_t i = 0; i < steps.size(); ++i) {
     const auto &s = steps[i];
     const auto name = to_string(s.action);
-    if (ended || exhausted) {
-      c.error(spath(i), std::format("'{}' after the order already ended at an earlier step", name), {},
-              "a terminal step or hold must be last");
+    const bool closing_refusal = exhausted && !ended && open
+                              && (s.action == Action::reject_cancel || s.action == Action::reject_replace);
+    if ((ended || exhausted) && !closing_refusal) {
+      if (s.action == Action::expect) {
+        c.error(spath(i), "'expect' after the order already ended at an earlier step", {},
+                "a client can no longer cancel or replace an order that is filled, canceled or expired");
+      } else if (open && (s.action == Action::accept_cancel || s.action == Action::accept_replace)) {
+        c.error(spath(i), std::format("'{}' after the trades already filled the order", name), {},
+                std::format("nothing is left to {}; answer with {{\"reject_{}\": {{\"reason\": \"too_late\"}}}}",
+                            open == model::RequestKind::cancel ? "cancel" : "replace",
+                            open == model::RequestKind::cancel ? "cancel" : "replace"));
+      } else {
+        c.error(spath(i), std::format("'{}' after the order already ended at an earlier step", name), {},
+                "a terminal step or hold must be last");
+      }
       return;
     }
     if (i == 0 && s.action != Action::ack && s.action != Action::reject) {
@@ -496,18 +636,112 @@ void check_sequence(Checker &c, const OrderScript &script, const std::string &pa
               "cancel or expire");
       return;
     }
-    if (s.action == Action::trade) {
-      if (s.rest) {
-        exhausted = true;
-      } else {
-        fixed_sum += s.qty; // each <= 10^12, at most 32 steps: no overflow
-        if (script.match.qty && fixed_sum > *script.match.qty) {
-          c.error(key_path(spath(i), "trade.qty"),
-                  std::format("trades add up to {}, above the matched order qty {}", fixed_sum, *script.match.qty),
-                  {}, "lower the quantities or use \"rest\" for the last trade");
+    if ((s.action == Action::cancel || s.action == Action::expire || s.action == Action::hold) && open) {
+      c.error(spath(i), std::format("'{}' while the client's {} request is unanswered", name, model::to_string(*open)),
+              {}, std::format("answer it first with accept_{} or reject_{}", model::to_string(*open),
+                              model::to_string(*open)));
+      return;
+    }
+    switch (s.action) {
+    case Action::expect:
+      if (open) {
+        c.error(spath(i), std::format("'expect' while the {} request of an earlier expect is unanswered",
+                                      model::to_string(*open)),
+                {}, "FaultHex keeps one unresolved request per order; answer it with accept_* or reject_* first");
+        return;
+      }
+      if (s.expect_limit_px && script.match.ord_type == model::OrdType::Market) {
+        c.error(key_path(spath(i), "expect.limit_px"), "a limit price on a script that matches market orders", {},
+                "a market order is replaced without a price");
+        return;
+      }
+      if (script.match.tif == Tif::ioc || script.match.tif == Tif::fok) {
+        c.error(spath(i), std::format("'expect' on a script for {} orders", to_string(*script.match.tif)), {},
+                "an IOC or FOK order does not stay working long enough for a client's request");
+        return;
+      }
+      open = s.request;
+      reported = false;
+      break;
+    case Action::pending_cancel:
+    case Action::pending_replace:
+    case Action::accept_cancel:
+    case Action::accept_replace:
+    case Action::reject_cancel:
+    case Action::reject_replace: {
+      const auto kind = kind_of_answer(s.action);
+      if (!open) {
+        c.error(spath(i), std::format("'{}' with no expected request to answer", name), {},
+                std::format("put {{\"expect\": {{\"request\": \"{}\", \"within_ms\": ...}}}} before it",
+                            model::to_string(kind)));
+        return;
+      }
+      if (*open != kind) {
+        c.error(spath(i), std::format("'{}' answers a {} request; the expected request is a {}", name,
+                                      model::to_string(kind), model::to_string(*open)),
+                {}, std::format("use the {} answers: pending_{}, accept_{} or reject_{}", model::to_string(*open),
+                                model::to_string(*open), model::to_string(*open), model::to_string(*open)));
+        return;
+      }
+      const bool pending = s.action == Action::pending_cancel || s.action == Action::pending_replace;
+      if (pending) {
+        if (reported) {
+          c.error(spath(i), std::format("'{}' given twice for one request", name), {},
+                  "the request is reported as pending once");
           return;
         }
-        if (script.match.qty && fixed_sum == *script.match.qty) {
+        reported = true;
+        break;
+      }
+      if (exhausted) {
+        // closing_refusal: the only way to answer once the order is filled.
+        if (s.cxl_rej_reason && *s.cxl_rej_reason != 0) {
+          c.error(key_path(spath(i), std::format("{}.reason", name)),
+                  "the order is filled by now; the refusal is too_late", {}, "remove reason or write \"too_late\"");
+          return;
+        }
+        ended = true;
+      }
+      open.reset();
+      reported = false;
+      if (s.action == Action::accept_replace) {
+        // The expect that took this request: the last one before it.
+        const Step *taken = nullptr;
+        for (std::size_t k = i; k-- > 0;) {
+          if (steps[k].action == Action::expect) {
+            taken = &steps[k];
+            break;
+          }
+        }
+        if (taken != nullptr && taken->expect_qty && all_fixed) {
+          known_qty = std::max(*taken->expect_qty, fixed_sum);
+          exhausted = *known_qty == fixed_sum;
+        } else {
+          known_qty.reset();
+          replaced_unpinned = true;
+        }
+      }
+      break;
+    }
+    case Action::trade:
+      if (s.rest) {
+        exhausted = true;
+        all_fixed = false;
+      } else {
+        fixed_sum += s.qty; // each <= 10^12, at most 32 steps: no overflow
+        if (replaced_unpinned) {
+          c.warning(key_path(spath(i), "trade.qty"),
+                    "a numeric quantity after a replace whose quantity the expect does not pin; whether it fits the "
+                    "new terms is known only when the client's request arrives",
+                    "pin the quantity in the expect (\"qty\") or trade \"rest\"");
+        }
+        if (known_qty && all_fixed && fixed_sum > *known_qty) {
+          c.error(key_path(spath(i), "trade.qty"),
+                  std::format("trades add up to {}, above the order qty {}", fixed_sum, *known_qty), {},
+                  "lower the quantities or use \"rest\" for the last trade");
+          return;
+        }
+        if (known_qty && all_fixed && fixed_sum == *known_qty) {
           exhausted = true;
         }
       }
@@ -516,15 +750,28 @@ void check_sequence(Checker &c, const OrderScript &script, const std::string &pa
                 "a market order has no limit price; give a price");
         return;
       }
+      break;
+    case Action::ack:
+    case Action::reject:
+    case Action::cancel:
+    case Action::expire:
+    case Action::hold:
+      break;
     }
     if (terminal(s.action) || s.action == Action::hold) {
       ended = true;
     }
   }
+  if (open) {
+    c.error(key_path(path, "steps"),
+            std::format("the expected {} request is never answered", model::to_string(*open)), {},
+            std::format("end it with accept_{} or reject_{}", model::to_string(*open), model::to_string(*open)));
+    return;
+  }
   if (!ended && !exhausted) {
     c.error(key_path(path, "steps"),
             "the script can leave the order working with nothing left to do",
-            {}, "end it with hold, cancel or expire, or make the last trade \"rest\"");
+            {}, "end it with hold, cancel, expire or accept_cancel, or make the last trade \"rest\"");
     return;
   }
   if (const auto &tif = script.match.tif; tif == Tif::ioc || tif == Tif::fok) {
@@ -561,13 +808,13 @@ void check_timeouts(Checker &c, const Scenario &s, const ScenarioLimits &limits)
   for (std::size_t i = 0; i < s.orders.size(); ++i) {
     std::int64_t need = s.after_last_step_ms;
     for (const auto &step : s.orders[i].steps) {
-      need += step.after_ms; // <= 33 * 600000: no overflow
+      need += step.after_ms + step.within_ms; // <= 33 * 1200000: no overflow
     }
     const auto path = index_path("$.orders", i);
     if (need > budget_ms) {
       c.error(path,
-              std::format("needs at least {} ms after its order arrives (steps plus end.after_last_step_ms), more "
-                          "than timeouts_seconds.scenario = {} s",
+              std::format("needs at least {} ms after its order arrives (steps, expect windows and "
+                          "end.after_last_step_ms), more than timeouts_seconds.scenario = {} s",
                           need, *limits.scenario_timeout_seconds),
               {}, "raise timeouts_seconds.scenario or shorten the delays");
     } else if (budget_ms - need < std::max<std::int64_t>(1000, budget_ms / 10)) {
@@ -682,8 +929,20 @@ std::string_view to_string(Action action) noexcept {
   case Action::cancel: return "cancel";
   case Action::expire: return "expire";
   case Action::hold:   return "hold";
+  case Action::expect: return "expect";
+  case Action::pending_cancel:  return "pending_cancel";
+  case Action::pending_replace: return "pending_replace";
+  case Action::accept_cancel:   return "accept_cancel";
+  case Action::accept_replace:  return "accept_replace";
+  case Action::reject_cancel:   return "reject_cancel";
+  case Action::reject_replace:  return "reject_replace";
   }
   return "unknown";
+}
+
+bool answers_request(Action action) noexcept {
+  return action == Action::pending_cancel || action == Action::pending_replace || action == Action::accept_cancel
+      || action == Action::accept_replace || action == Action::reject_cancel || action == Action::reject_replace;
 }
 
 std::string_view to_string(Tif tif) noexcept {
@@ -973,9 +1232,24 @@ std::string normalized_json(const Scenario &s) {
       case Action::cancel:
         if (!st.text.empty()) args["text"] = st.text;
         break;
+      case Action::expect:
+        args["request"] = model::to_string(st.request);
+        args["within_ms"] = st.within_ms;
+        if (st.expect_qty) args["qty"] = std::to_string(*st.expect_qty);
+        if (st.expect_limit_px) args["limit_px"] = st.expect_limit_px->to_string();
+        break;
+      case Action::reject_cancel:
+      case Action::reject_replace:
+        if (st.cxl_rej_reason) args["reason"] = st.cxl_reason;
+        if (!st.text.empty()) args["text"] = st.text;
+        break;
       case Action::ack:
       case Action::expire:
       case Action::hold:
+      case Action::pending_cancel:
+      case Action::pending_replace:
+      case Action::accept_cancel:
+      case Action::accept_replace:
         break;
       }
       json step{{std::string{to_string(st.action)}, args}, {"after_ms", st.after_ms}};
@@ -1004,13 +1278,14 @@ std::string normalized_json(const Scenario &s) {
 model::Quantity step_qty(const Step &step, model::Quantity leaves) noexcept { return step.rest ? leaves : step.qty; }
 
 std::optional<model::Price> step_px(const Step &step, const model::NewOrder &order) noexcept {
+  return step_px(step, order.ord_type == model::OrdType::Limit ? order.price : std::nullopt);
+}
+
+std::optional<model::Price> step_px(const Step &step, std::optional<model::Price> limit) noexcept {
   if (!step.at_limit) {
     return step.px;
   }
-  if (order.ord_type != model::OrdType::Limit || !order.price) {
-    return std::nullopt;
-  }
-  return order.price;
+  return limit;
 }
 
 Applicability evaluate(const OrderScript &script, const model::NewOrder &order) {
@@ -1060,19 +1335,67 @@ Applicability evaluate(const OrderScript &script, const model::NewOrder &order) 
     return not_applicable("quantity_out_of_range",
                           std::format("OrderQty {} is outside 1..{}", order.order_qty, kMaxScenarioQty));
   }
+  return walk_steps(script, 0,
+                    WalkState{.side = order.side,
+                              .ord_type = order.ord_type,
+                              .limit = order.ord_type == model::OrdType::Limit ? order.price : std::nullopt,
+                              .order_qty = order.order_qty,
+                              .cum = 0,
+                              .cost = 0},
+                    *tif);
+}
+
+Applicability walk_steps(const OrderScript &script, std::size_t from, WalkState state, Tif tif) {
+  Applicability out;
+  const auto not_applicable = [&](std::string code, std::string detail) {
+    out.kind = Applicability::Kind::not_applicable;
+    out.code = std::move(code);
+    out.detail = std::move(detail);
+    return out;
+  };
+  const auto side_name = [](model::Side s) { return s == model::Side::Buy ? std::string{"buy"} : std::string{"sell"}; };
   // Walk the script over this order with the ledger's own arithmetic, so a
   // step that could not be executed is found before the first one is.
-  model::Quantity leaves = order.order_qty;
-  model::Quantity cum = 0;
-  model::Notional cost = 0;
+  model::Quantity leaves = state.order_qty - state.cum;
   std::size_t trades = 0;
   const auto &steps = script.steps;
-  for (std::size_t i = 0; i < steps.size(); ++i) {
+  for (std::size_t i = from; i < steps.size(); ++i) {
     const auto &s = steps[i];
-    if (leaves == 0 && s.action != Action::ack && s.action != Action::reject) {
+    const bool refusal = s.action == Action::reject_cancel || s.action == Action::reject_replace;
+    if (leaves == 0 && s.action != Action::ack && s.action != Action::reject && !refusal) {
       return not_applicable("order_filled_before_step",
                             std::format("step {} ({}) comes after the trades already filled all {}", i,
-                                        to_string(s.action), order.order_qty));
+                                        to_string(s.action), state.order_qty));
+    }
+    if (refusal && leaves == 0 && s.cxl_rej_reason && *s.cxl_rej_reason != 0) {
+      return not_applicable("refusal_reason_after_fill",
+                            std::format("step {} refuses with '{}', but the order is filled by then: the refusal "
+                                        "is too_late",
+                                        i, s.cxl_reason));
+    }
+    if (s.action == Action::accept_cancel) {
+      return out; // the order ends here, with something left to cancel
+    }
+    if (s.action == Action::accept_replace) {
+      // The new terms are the client's. Pinned by the expect, the walk goes
+      // on with them; otherwise the rest is checked when they are known.
+      const Step *taken = nullptr;
+      for (std::size_t k = i; k-- > 0;) {
+        if (steps[k].action == Action::expect) {
+          taken = &steps[k];
+          break;
+        }
+      }
+      const bool limit = state.ord_type == model::OrdType::Limit;
+      if (taken == nullptr || !taken->expect_qty || (limit && !taken->expect_limit_px)) {
+        return out;
+      }
+      state.order_qty = std::max(*taken->expect_qty, state.cum);
+      leaves = state.order_qty - state.cum;
+      if (limit) {
+        state.limit = taken->expect_limit_px;
+      }
+      continue;
     }
     if (s.action != Action::trade) {
       continue;
@@ -1083,32 +1406,32 @@ Applicability evaluate(const OrderScript &script, const model::NewOrder &order) 
     }
     if (q > leaves) {
       return not_applicable("quantity_exceeds_order",
-                            std::format("step {} trades {} with {} of {} left", i, q, leaves, order.order_qty));
+                            std::format("step {} trades {} with {} of {} left", i, q, leaves, state.order_qty));
     }
-    const auto px = step_px(s, order);
+    const auto px = step_px(s, state.limit);
     if (!px) {
       return not_applicable("no_limit_price", std::format("step {} trades at the limit, and the order has none", i));
     }
-    if (order.ord_type == model::OrdType::Limit && order.price) {
-      const bool violates = order.side == model::Side::Buy ? px->scaled() > order.price->scaled()
-                                                           : px->scaled() < order.price->scaled();
+    if (state.ord_type == model::OrdType::Limit && state.limit) {
+      const bool violates = state.side == model::Side::Buy ? px->scaled() > state.limit->scaled()
+                                                           : px->scaled() < state.limit->scaled();
       if (violates) {
         return not_applicable(
             "price_violates_limit",
             std::format("step {} trades at {}, {} the {} limit {}", i, px->to_string(),
-                        order.side == model::Side::Buy ? "above" : "below", side_name(order.side),
-                        order.price->to_string()));
+                        state.side == model::Side::Buy ? "above" : "below", side_name(state.side),
+                        state.limit->to_string()));
       }
     }
     const auto step_cost = model::notional(q, *px);
-    if (!step_cost || *step_cost > std::numeric_limits<model::Notional>::max() - cost) {
+    if (!step_cost || *step_cost > std::numeric_limits<model::Notional>::max() - state.cost) {
       return not_applicable("notional_out_of_range", std::format("step {}: the order's cost would leave the supported range", i));
     }
-    cost += *step_cost;
-    cum += q;
+    state.cost += *step_cost;
+    state.cum += q;
     leaves -= q;
     trades += 1;
-    if (!model::average_price_6(cost, cum)) {
+    if (!model::average_price_6(state.cost, state.cum)) {
       return not_applicable("average_price_out_of_range",
                             std::format("step {}: the average price would leave the supported range", i));
     }
@@ -1117,14 +1440,14 @@ Applicability evaluate(const OrderScript &script, const model::NewOrder &order) 
   if (leaves > 0 && last == Action::trade) {
     return not_applicable("order_left_working",
                           std::format("the trades leave {} of {} working with nothing left to do", leaves,
-                                      order.order_qty));
+                                      state.order_qty));
   }
-  if (*tif == Tif::ioc || *tif == Tif::fok) {
+  if (from == 0 && (tif == Tif::ioc || tif == Tif::fok)) {
     if (last == Action::hold) {
       return not_applicable("time_in_force_conflict",
-                            std::format("hold on an {} order, which cannot stay working", to_string(*tif)));
+                            std::format("hold on an {} order, which cannot stay working", to_string(tif)));
     }
-    if (*tif == Tif::fok && trades > 0 && !(trades == 1 && leaves == 0 && steps.size() == 2)) {
+    if (tif == Tif::fok && trades > 0 && !(trades == 1 && leaves == 0 && steps.size() == 2)) {
       return not_applicable("time_in_force_conflict",
                             "a FOK order is filled completely in one trade or not at all");
     }

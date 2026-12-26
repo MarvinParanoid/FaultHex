@@ -1,0 +1,17 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "trade-during-pending-cancel",
+  "description": "Market buy 100: 40 @ 100.00; the client cancels; the broker reports Pending Cancel, executes 20 @ 101.00, then cancels the remaining 40.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "ord_type": "market", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"pending_cancel": {}},
+        {"trade": {"qty": "20", "px": "101.00"}, "after_ms": 200},
+        {"accept_cancel": {}, "after_ms": 200}
+      ] }
+  ]
+}

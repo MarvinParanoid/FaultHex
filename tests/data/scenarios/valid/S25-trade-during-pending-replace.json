@@ -1,0 +1,18 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "trade-during-pending-replace",
+  "description": "Limit buy 100 @ 100.00: 40 @ 100.00; the client replaces to 150 @ 101.00; while the replace is pending 20 more execute under the old terms (@ 100.00); then the replace takes effect and the remaining 90 fill @ 101.00.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100", "limit_px": "100.00" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+        {"expect": {"request": "replace", "qty": "150", "limit_px": "101.00", "within_ms": 10000}},
+        {"pending_replace": {}},
+        {"trade": {"qty": "20", "px": "limit"}, "after_ms": 200},
+        {"accept_replace": {}, "after_ms": 200},
+        {"trade": {"qty": "rest", "px": "limit"}, "after_ms": 200}
+      ] }
+  ]
+}

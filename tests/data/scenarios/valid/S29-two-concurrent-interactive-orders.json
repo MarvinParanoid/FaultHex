@@ -1,0 +1,23 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "two-concurrent-interactive-orders",
+  "description": "Two independent orders: the buy must be canceled and the sell must be reduced to 30; each waits for its own request without blocking the other.",
+  "orders": [
+    { "id": "buy",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"expect": {"request": "cancel", "within_ms": 15000}},
+        {"accept_cancel": {}}
+      ] },
+    { "id": "sell",
+      "match": { "side": "sell", "ord_type": "limit", "qty": "50" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "10", "px": "limit"}, "after_ms": 200},
+        {"expect": {"request": "replace", "qty": "30", "within_ms": 15000}},
+        {"accept_replace": {}},
+        {"trade": {"qty": "rest", "px": "limit"}, "after_ms": 200}
+      ] }
+  ]
+}

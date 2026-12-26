@@ -1,0 +1,14 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "client-cancel-new",
+  "description": "Buy 100 is acknowledged; the client must cancel it within 10 s; the broker accepts the cancel.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"accept_cancel": {}}
+      ] }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "repeated-cancel",
+  "description": "Buy 100: 40 @ 100.00; the client cancels; Pending Cancel for 2 s, then Canceled. A second cancel while pending, or any cancel after Canceled, is refused automatically and consumes no step.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"pending_cancel": {}},
+        {"accept_cancel": {}, "after_ms": 2000}
+      ] }
+  ]
+}

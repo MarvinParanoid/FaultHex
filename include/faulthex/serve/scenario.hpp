@@ -15,6 +15,7 @@
 // Rules of the form are FaultHex's own where they go beyond FIX: "ack before
 // trade", for instance, is how schema/1 models an order, not a FIX rule.
 
+#include "faulthex/model/ledger.hpp"
 #include "faulthex/model/order.hpp"
 
 #include <cstddef>
@@ -44,8 +45,30 @@ inline constexpr std::size_t kMaxLabelLength = 64;
 inline constexpr std::size_t kMaxDescriptionLength = 1024;
 inline constexpr std::int64_t kDefaultAfterLastStepMs = 1000;
 
-enum class Action : std::uint8_t { ack, trade, reject, cancel, expire, hold };
+enum class Action : std::uint8_t {
+  ack,
+  trade,
+  reject,
+  cancel,
+  expire,
+  hold,
+  // M1.2: the interactive lifecycle. `expect` waits for the client's request;
+  // the others answer it.
+  expect,
+  pending_cancel,
+  pending_replace,
+  accept_cancel,
+  accept_replace,
+  reject_cancel,
+  reject_replace,
+};
 [[nodiscard]] std::string_view to_string(Action action) noexcept;
+/// Steps that answer the request an `expect` took.
+[[nodiscard]] bool answers_request(Action action) noexcept;
+
+/// Bounds of `expect.within_ms` (M1.2).
+inline constexpr std::int64_t kMinWithinMs = 1;
+inline constexpr std::int64_t kMaxWithinMs = 600'000;
 
 /// TimeInForce as schema/1 supports it. An order without tag 59 is Day.
 enum class Tif : std::uint8_t { day, gtc, ioc, fok };
@@ -64,8 +87,20 @@ struct Step {
   /// reject: OrdRejReason (103) and the name it was given by.
   int ord_rej_reason{99};
   std::string reason{"other"};
-  /// reject, cancel: Text (58), from the scenario; never from the wire.
+  /// reject, cancel, reject_cancel, reject_replace: Text (58), from the
+  /// scenario; never from the wire.
   std::string text;
+  /// expect (M1.2): the request awaited, the window, and what the request
+  /// must say. A pinned qty or limit_px is checked, never substituted: the
+  /// new terms of a replace always come from the client's message.
+  model::RequestKind request{model::RequestKind::cancel};
+  std::int64_t within_ms{};
+  std::optional<model::Quantity> expect_qty;
+  std::optional<model::Price> expect_limit_px;
+  /// reject_cancel, reject_replace (M1.2): CxlRejReason (102), by name;
+  /// absent means broker_option (2), or too_late (0) once the order is done.
+  std::optional<int> cxl_rej_reason;
+  std::string cxl_reason;
   std::int64_t after_ms{};
   std::string label;
   friend bool operator==(const Step &, const Step &) = default;
@@ -192,5 +227,22 @@ struct Applicability {
 /// The price a trade step executes at on `order`; nothing if it has no
 /// limit and the step asks for one.
 [[nodiscard]] std::optional<model::Price> step_px(const Step &step, const model::NewOrder &order) noexcept;
+/// The same against a limit in force (M1.2: after a replace, the new one).
+[[nodiscard]] std::optional<model::Price> step_px(const Step &step, std::optional<model::Price> limit) noexcept;
+
+/// An order's terms and progress as a script is walked over it (M1.2).
+struct WalkState {
+  model::Side side{model::Side::Buy};
+  model::OrdType ord_type{model::OrdType::Limit};
+  std::optional<model::Price> limit;
+  model::Quantity order_qty{};
+  model::Quantity cum{};
+  model::Notional cost{};
+};
+/// Whether steps [from, end) of `script` can be executed from `state`, with
+/// the same rules as evaluate(). After a replace whose new terms the expect
+/// did not pin, the walk stops there; the runner walks the rest again once
+/// the client's terms are accepted.
+[[nodiscard]] Applicability walk_steps(const OrderScript &script, std::size_t from, WalkState state, Tif tif);
 
 } // namespace faulthex::serve

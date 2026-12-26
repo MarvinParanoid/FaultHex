@@ -1,0 +1,16 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-replace-qty",
+  "description": "Limit buy 100 @ 100.00: 40 @ 100.00; the client replaces to a total of 150 @ 101.00; the broker accepts and fills the remaining 110 @ 101.00.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100", "limit_px": "100.00" },
+      "steps": [
+        {"ack": {}},
+        {"trade": {"qty": "40", "px": "100.00"}, "after_ms": 200},
+        {"expect": {"request": "replace", "qty": "150", "limit_px": "101.00", "within_ms": 10000}},
+        {"accept_replace": {}},
+        {"trade": {"qty": "rest", "px": "limit"}, "after_ms": 300}
+      ] }
+  ]
+}
