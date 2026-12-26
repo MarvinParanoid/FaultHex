@@ -104,6 +104,26 @@ TEST_CASE("prices are exact decimals and never floats", "[model][price]") {
 // BrokerLedger
 // ---------------------------------------------------------------------------
 
+// F-M32: the wire form of a price may carry zeros beyond the model's scale;
+// the value is the same, exactly. Anything else beyond it is refused.
+TEST_CASE("a wire price may carry zeros beyond two decimals, and nothing else", "[model][price][f-m32]") {
+  CHECK(Price::parse_wire("100")->scaled() == 10000);
+  CHECK(Price::parse_wire("100.0")->scaled() == 10000);
+  CHECK(Price::parse_wire("100.0000")->scaled() == 10000);
+  CHECK(Price::parse_wire("100.1200")->scaled() == 10012);
+  CHECK(Price::parse_wire("100.010000")->scaled() == 10001);
+  CHECK(Price::parse_wire("0.070")->scaled() == 7);
+  CHECK_FALSE(Price::parse_wire("100.1250").has_value());
+  CHECK_FALSE(Price::parse_wire("100.001").has_value());
+  CHECK_FALSE(Price::parse_wire("100.").has_value());
+  CHECK_FALSE(Price::parse_wire("100.00x0").has_value());
+  CHECK_FALSE(Price::parse_wire("-100.00").has_value());
+  CHECK_FALSE(Price::parse_wire("100.0000000000000000").has_value()); // 16 decimals: beyond the length bound
+  CHECK(Price::parse_wire("100.000000000000000")->scaled() == 10000); // 15: within it
+  // The scenario file keeps the strict form: two decimals at most.
+  CHECK_FALSE(Price::parse("100.0000").has_value());
+}
+
 TEST_CASE("the broker accepts exactly its one synthetic order", "[model][broker]") {
   BrokerLedger broker;
 

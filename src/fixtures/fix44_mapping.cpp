@@ -225,7 +225,8 @@ std::expected<model::NewOrder, OrderReadError> from_fix_order(const FIX::Message
   // the order in hand -- not a parse failure that loses the order.
   if (message.isSetField(FIX::FIELD::Price)) {
     const auto text_price = message.getField(FIX::FIELD::Price);
-    const auto limit = model::Price::parse(text_price);
+    // F-M32: trailing zeros beyond two decimals are the same price.
+    const auto limit = model::Price::parse_wire(text_price);
     if (!limit) {
       return order_error(fix_decimal(text_price) ? Kind::unsupported_value : Kind::malformed_value,
                          FIX::FIELD::Price, text_price,

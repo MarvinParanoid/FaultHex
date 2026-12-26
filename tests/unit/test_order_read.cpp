@@ -128,6 +128,36 @@ TEST_CASE("a zero or negative quantity is read, for the profile to refuse",
   CHECK(read->order_qty == sample.second);
 }
 
+// F-M32: a price written with more decimals than the model's two is the same
+// price when the extra digits are zeros, and is accepted as exactly that
+// value; a non-zero digit beyond the second is refused, never rounded.
+TEST_CASE("a price with trailing zeros beyond two decimals is the same price", "[serve][mapping][f-m32]") {
+  struct Sample {
+    const char *text;
+    long long scaled; ///< -1: refused as unsupported_price
+  };
+  const auto s = GENERATE(Sample{"100", 10000}, Sample{"100.0", 10000}, Sample{"100.00", 10000},
+                          Sample{"100.0000", 10000}, Sample{"100.1200", 10012}, Sample{"100.010000", 10001},
+                          Sample{"100.1250", -1}, Sample{"100.001", -1}, Sample{"100.0000000000000001", -1});
+  CAPTURE(s.text);
+  auto message = order();
+  message.setField(FIX::FIELD::OrdType, "2");
+  message.setField(FIX::FIELD::Price, s.text);
+  const auto read = from_fix_order(message);
+  if (s.scaled < 0) {
+    REQUIRE_FALSE(read.has_value());
+    CHECK(read.error().kind == Kind::unsupported_value);
+    CHECK(read.error().tag == FIX::FIELD::Price);
+    const auto violation = faulthex::serve::check_unreadable(read.error());
+    REQUIRE(violation.has_value());
+    CHECK(violation->code == "unsupported_price");
+  } else {
+    REQUIRE(read.has_value());
+    REQUIRE(read->price.has_value());
+    CHECK(read->price->scaled() == s.scaled);
+  }
+}
+
 TEST_CASE("an internal conversion failure is not a profile violation", "[serve][mapping][p1.1]") {
   const OrderReadError internal{.kind = Kind::internal, .tag = 0, .value = {}, .detail = "failed"};
   CHECK_FALSE(faulthex::serve::check_unreadable(internal).has_value());

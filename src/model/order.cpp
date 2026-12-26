@@ -59,6 +59,31 @@ std::expected<Price, std::string> Price::parse(std::string_view text) {
   return Price::from_scaled(*whole * kScale + scaled_fraction);
 }
 
+std::expected<Price, std::string> Price::parse_wire(std::string_view text) {
+  const auto dot = text.find('.');
+  if (dot == std::string_view::npos) {
+    return parse(text);
+  }
+  const std::string_view fraction = text.substr(dot + 1);
+  if (fraction.size() <= 2) {
+    return parse(text);
+  }
+  if (fraction.size() > kMaxWireFractionDigits) {
+    return std::unexpected(std::format("price '{}': more than {} fractional digits", text, kMaxWireFractionDigits));
+  }
+  // Every digit beyond the second must be a zero: the value is then exactly
+  // the two-decimal one, and nothing is rounded away.
+  for (const char c : fraction.substr(2)) {
+    if (c < '0' || c > '9') {
+      return std::unexpected(std::format("price '{}': non-digit '{}'", text, c));
+    }
+    if (c != '0') {
+      return std::unexpected(std::format("price '{}': more precision than two decimal places", text));
+    }
+  }
+  return parse(text.substr(0, dot + 3));
+}
+
 std::optional<Notional> notional(std::int64_t qty, Price price) noexcept {
   const std::int64_t px = price.scaled();
   if (qty < 0 || px < 0) {

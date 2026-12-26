@@ -178,3 +178,18 @@ TEST_CASE("identity: compared on the bytes as received, whatever the artifacts s
   CHECK(compare(with_account(long_a), with_account(long_b)).kind == Correspondence::content_differs);
   CHECK(compare(with_account("SYN-\xEF\xBF\xBD"), with_account("SYN-\xE9")).kind == Correspondence::content_differs);
 }
+
+// F-M32: the price reader accepts "100.0000" as 100.00, but whether a later
+// order repeats an earlier one is still decided on the text as received. The
+// same ClOrdID with the price written another way is a different message, so
+// it is not a repeat: numeric equality does not change the fingerprint.
+TEST_CASE("identity: a price written with more zeros is not a repeat", "[p1.1.1][identity][f-m32]") {
+  auto earlier = order();
+  auto later = order();
+  earlier.fields.push_back({"44", "100.00"});
+  later.fields.push_back({"44", "100.0000"});
+  const auto c = compare(earlier, later);
+  CHECK(c.kind == Correspondence::content_differs);
+  CHECK(c.differing_fields == std::vector<std::string>{"44"});
+  CHECK(decide(c.kind, true) == LaterDecision::refuse_as_second_order);
+}

@@ -9,6 +9,7 @@
 // QuickFIX, Asio or anything from `wire`. Everything here is owned by value, so
 // a snapshot handed to another thread cannot alias live state.
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -38,6 +39,13 @@ public:
   /// Parses plain decimal text, at most two fractional digits. Rejects
   /// anything else rather than rounding it silently.
   [[nodiscard]] static std::expected<Price, std::string> parse(std::string_view text);
+  /// A price as it may arrive on the wire (F-M32): like parse(), but the
+  /// fraction may run past two digits as long as every digit beyond the
+  /// second is zero ("100.0000" is 100.00, "100.1250" is refused). The value
+  /// is never rounded. At most kMaxWireFractionDigits fractional digits.
+  /// Scenario files and configuration keep the strict form of parse().
+  [[nodiscard]] static std::expected<Price, std::string> parse_wire(std::string_view text);
+  static constexpr std::size_t kMaxWireFractionDigits = 15;
 
   [[nodiscard]] std::string to_string() const;
   [[nodiscard]] constexpr std::int64_t scaled() const noexcept { return scaled_; }

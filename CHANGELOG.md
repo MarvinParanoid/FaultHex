@@ -59,6 +59,12 @@ Not part of 0.2.0-alpha.1.
   the logon timeout") although the Logon had been refused, with the reason in
   `session.sequence`. It now ends with `logon_rejected` and the reason, as the
   other profiles did. The refusal's Logout is still sent first.
+- **A price with zeros beyond two decimals is accepted as that price.** An
+  order with `Price` `100.0000` used to be refused as `unsupported_price`,
+  like `100.125`; initiators that format prices to four decimals (QuickFIX/Go,
+  QuickFIX/n) could place no limit order. It is now read as exactly `100.00`.
+  A non-zero digit beyond the second is still refused and never rounded.
+  Scenario files and the configuration keep the strict two-decimal form.
 
 ## [0.2.0-alpha.1] - Unreleased
 

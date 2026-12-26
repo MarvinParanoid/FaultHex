@@ -71,8 +71,16 @@ unchanged, for a session-level resend, after `Filled` as before it.
 
 ## `AvgPx` and rounding
 
-Prices have two decimal places. Each ledger keeps the **exact** cost of what
-it executed:
+Prices have two decimal places. A price received in an order or a replace
+request may be written with more decimals when every digit beyond the second
+is zero: `100.0000` is read as `100.00`, `100.1200` as `100.12`. A non-zero
+digit beyond the second (`100.125`, `100.001`) is refused, never rounded; so is
+a fraction longer than 15 digits. Scenario files and the configuration keep
+the strict form, at most two decimals. Whether a later order repeats an
+earlier one is still decided on the text as received, so the same ClOrdID with
+`100.00` and then `100.0000` is not a repeat.
+
+Each ledger keeps the **exact** cost of what it executed:
 
 ```
 executed_cost = Σ LastQty × LastPx        (in hundredths, int64)
