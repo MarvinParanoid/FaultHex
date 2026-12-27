@@ -35,6 +35,8 @@ A negative test names the verdict **and** its reason:
 | The order does not match the scenario, `"unmatched_orders": "end_run"` | ERROR, `ended_by_policy` |
 | No Logon in time | ERROR, `logon_timeout` |
 | A Logon that does not begin a new session | ERROR, `logon_rejected` |
+| The client does not send the cancel or replace an `expect` step waits for, or sends another request | FAIL, `client_expectation` |
+| The connection is lost while an `expect` step waits | ERROR, `connection_lost` |
 
 A missing binary, a crash, a damaged or incomplete `summary.json`, or a process
 the helper had to stop is never an expected outcome.

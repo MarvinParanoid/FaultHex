@@ -9,7 +9,7 @@ from decimal import Decimal
 from asyncfix import AsyncFIXClient, ConnectionState, FIXMessage, FMsg, FTag, Journaler
 from asyncfix.protocol import FIXProtocol44
 
-FILLED, CANCELED, REJECTED = "2", "4", "8"
+NEW, FILLED, CANCELED, REJECTED = "0", "2", "4", "8"
 TRADE = "F"
 
 
@@ -43,6 +43,26 @@ class Trader(AsyncFIXClient):
         await self.send_msg(FIXMessage(FMsg.NEWORDERSINGLE, {
             FTag.ClOrdID: order_id, FTag.Symbol: symbol, FTag.Side: "1", FTag.TransactTime: now,
             FTag.OrderQty: str(quantity), FTag.OrdType: "1"}))
+
+    async def replace(self, orig_id, order_id, symbol, quantity: Decimal):
+        """Asks the broker to change the quantity of a market order."""
+        now = datetime.now(timezone.utc).strftime("%Y%m%d-%H:%M:%S.%f")[:-3]
+        await self.send_msg(FIXMessage(FMsg.ORDERCANCELREPLACEREQUEST, {
+            FTag.OrigClOrdID: orig_id, FTag.ClOrdID: order_id, FTag.HandlInst: "1", FTag.Symbol: symbol,
+            FTag.Side: "1", FTag.TransactTime: now, FTag.OrderQty: str(quantity), FTag.OrdType: "1"}))
+
+    async def drop(self):
+        """Closes the connection without a Logout, as a crash or a network failure would."""
+        await self.disconnect(ConnectionState.DISCONNECTED_BROKEN_CONN)
+
+    async def wait_status(self, order_id, status, timeout=5) -> Order:
+        """The order once it has the status, or as it is after the timeout."""
+        async with self._changed:
+            try:
+                await asyncio.wait_for(self._changed.wait_for(lambda: self._orders[order_id].status == status), timeout)
+            except asyncio.TimeoutError:
+                pass
+        return self._orders[order_id]
 
     async def wait_done(self, order_id, timeout=5) -> Order:
         """The order once nothing more can happen to it, or as it is after the timeout."""

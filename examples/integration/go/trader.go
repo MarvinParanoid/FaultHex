@@ -13,6 +13,7 @@ import (
 	"github.com/quickfixgo/field"
 	"github.com/quickfixgo/fix44/executionreport"
 	"github.com/quickfixgo/fix44/newordersingle"
+	"github.com/quickfixgo/fix44/ordercancelreplacerequest"
 	"github.com/quickfixgo/quickfix"
 	"github.com/shopspring/decimal"
 )
@@ -79,6 +80,34 @@ func (t *Trader) Buy(id, symbol string, quantity decimal.Decimal) error {
 	m.SetSymbol(symbol)
 	m.SetOrderQty(quantity, -quantity.Exponent())
 	return quickfix.SendToTarget(m, t.session)
+}
+
+// Replace asks the broker to change the quantity of a market order.
+func (t *Trader) Replace(orig, id, symbol string, quantity decimal.Decimal) error {
+	m := ordercancelreplacerequest.New(field.NewOrigClOrdID(orig), field.NewClOrdID(id), field.NewSide(enum.Side_BUY),
+		field.NewTransactTime(time.Now().UTC()), field.NewOrdType(enum.OrdType_MARKET))
+	m.SetHandlInst(enum.HandlInst_AUTOMATED_EXECUTION_ORDER_PRIVATE_NO_BROKER_INTERVENTION)
+	m.SetSymbol(symbol)
+	m.SetOrderQty(quantity, -quantity.Exponent())
+	return quickfix.SendToTarget(m, t.session)
+}
+
+// WaitStatus returns the order once it has the status, or as it is after the timeout.
+func (t *Trader) WaitStatus(id string, status enum.OrdStatus, timeout time.Duration) Order {
+	deadline := time.After(timeout)
+	for {
+		t.mu.Lock()
+		order, changed := t.orders[id], t.changed
+		t.mu.Unlock()
+		if order.Status == status {
+			return order
+		}
+		select {
+		case <-changed:
+		case <-deadline:
+			return order
+		}
+	}
 }
 
 // WaitDone returns the order once it is done, or as it is after the timeout.

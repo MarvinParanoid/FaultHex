@@ -1,0 +1,16 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "cancel-expected",
+  "description": "The broker acknowledges the order and waits up to a second for the application to cancel it.",
+  "orders": [
+    { "id": "o1",
+      "match": { "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "expect": { "request": "cancel", "within_ms": 1000 } },
+        { "accept_cancel": {} }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 200 }
+}
