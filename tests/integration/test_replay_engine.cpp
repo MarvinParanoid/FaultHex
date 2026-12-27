@@ -42,6 +42,15 @@ TEST_CASE("M1.3 T16: a replay after the outbound record has dropped its source",
   CHECK(replay->session_ordinal == source->session_ordinal);
   CHECK(replay->msg_seq_num == source->msg_seq_num + kMore + 1);
   CHECK(fx.broker().retained_mismatch(*source->retained, *issued) == "");
+  // R-2 refuses what is not the report first sent: another ExecID or
+  // quantity, or a handle under which nothing is retained.
+  auto other = *issued;
+  other.exec_id = "TRADE-M13-OTHER";
+  CHECK_FALSE(fx.broker().retained_mismatch(*source->retained, other).empty());
+  other = *issued;
+  other.last_qty = model::Quantity{41};
+  CHECK_FALSE(fx.broker().retained_mismatch(*source->retained, other).empty());
+  CHECK(fx.broker().retained_mismatch(*source->retained + 1, *issued) == "no message is retained under that handle");
   CHECK(fx.broker().retained_messages() == 1); // repeats and the replay keep nothing new
   // Trade reports only: the fill, the observed send, kMore repeats, the replay.
   REQUIRE(fx.client().wait_reports(kMore + 3, kEventTimeout));
