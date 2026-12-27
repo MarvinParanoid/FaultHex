@@ -125,7 +125,8 @@ json arrivals_json(const fixtures::ArrivalObservation &a) {
 std::vector<std::string> explain_no_session(Termination termination, const SessionConfig &session,
                                             const Endpoint &endpoint, const fixtures::ArrivalObservation &arrivals,
                                             const std::optional<fixtures::LogonDecision> &decision, TextNotes &text) {
-  if (termination != Termination::logon_timeout && termination != Termination::logon_rejected) {
+  if (termination != Termination::logon_timeout && termination != Termination::logon_rejected
+      && termination != Termination::interrupted) {
     return {};
   }
   std::vector<std::string> out;
@@ -141,7 +142,9 @@ std::vector<std::string> explain_no_session(Termination termination, const Sessi
                               text.put("session.sequence.detail", decision->detail, kMaxDetailText)));
     return out;
   }
-  out.emplace_back(kNoSessionBeforeTimeout);
+  out.emplace_back(termination == Termination::logon_timeout
+                       ? kNoSessionBeforeTimeout
+                       : "No FIX session was established before the run was interrupted.");
   out.push_back(expected);
   if (arrivals.for_no_session > 0) {
     std::string differ;

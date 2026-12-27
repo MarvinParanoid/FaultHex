@@ -62,7 +62,7 @@ struct Opened {
 
 /// What is known when the run ended without a session: what the broker
 /// expected, and what it saw. A guess is worded as something to check.
-/// Empty unless `termination` is logon_timeout or logon_rejected.
+/// Empty if a Logon was not what the run was waiting for when it ended.
 [[nodiscard]] std::vector<std::string> explain_no_session(Termination termination, const SessionConfig &session,
                                                           const Endpoint &endpoint,
                                                           const fixtures::ArrivalObservation &arrivals,

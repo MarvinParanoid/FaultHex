@@ -1935,9 +1935,11 @@ std::vector<std::string> ScenarioRun::diagnosis(Status status) const {
   if (status != Status::error || !listening_) {
     return out; // a run that never listened: its summary is the whole story
   }
-  if (out = explain_no_session(termination_, options_.config.session, endpoint_, arrivals_, logon_decision_, text_);
-      !out.empty()) {
-    return out;
+  if (logon_id_ == 0) {
+    out = explain_no_session(termination_, options_.config.session, endpoint_, arrivals_, logon_decision_, text_);
+    if (!out.empty()) {
+      return out;
+    }
   }
   explain_unmatched(out);
   explain_open_scripts(out);

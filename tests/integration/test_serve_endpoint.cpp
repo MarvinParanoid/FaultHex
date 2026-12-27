@@ -400,6 +400,27 @@ TEST_CASE("a Logon timeout says what was expected and what arrived, never the va
   CHECK_FALSE(has(own_artifacts(run.out()) + text, "secret"));
 }
 
+TEST_CASE("a run interrupted before its session explains itself like a timeout", "[serve][endpoint][diagnosis][m1.2]") {
+  // What a test harness sees whose client gave up first.
+  const bool scenario = GENERATE(false, true);
+  ServeRun run(Timeouts{}, std::uint16_t{0}, {}, {}, scenario ? std::optional<std::string>{kAckFill} : std::nullopt);
+  {
+    RawInitiator raw(run.port());
+    FIX::Message logon;
+    logon.setField(FIX::FIELD::EncryptMethod, "0");
+    logon.setField(FIX::FIELD::HeartBtInt, "7");
+    raw.send(logon, "A", {{FIX::FIELD::SenderCompID, "SOMEBODY"}});
+    (void)raw.read_for(5s); // the engine refuses it by closing the connection
+  }
+  run.request_stop();
+  const auto &outcome = run.finish();
+  CHECK(outcome.termination == Termination::interrupted);
+  const auto text = diagnosis_of(outcome, run.out());
+  INFO(text);
+  CHECK(has(text, "No FIX session was established before the run was interrupted."));
+  CHECK(has(text, "not the expected SenderCompID (49)"));
+}
+
 // ---------------------------------------------------------------------------
 // Orders and requests
 // ---------------------------------------------------------------------------

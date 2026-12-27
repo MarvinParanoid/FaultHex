@@ -1266,7 +1266,7 @@ ServeOutcome Run::execute() {
   if (!seen_.internal_error.empty() && outcome.simulator == Status::error) {
     outcome.summary = std::format("serve: {}", seen_.internal_error);
   }
-  if (outcome.simulator == Status::error) {
+  if (outcome.simulator == Status::error && seen_.listening && seen_.logon_id == 0) {
     outcome.diagnosis = explain_no_session(seen_.termination, config.session, seen_.endpoint, seen_.arrivals,
                                            sequence_.decisions.empty() ? std::nullopt
                                                                        : std::optional{sequence_.decisions.front()},
