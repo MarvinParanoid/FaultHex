@@ -811,6 +811,10 @@ If your test fails first, end the process with SIGTERM or Ctrl+C: it then writes
 its evidence, with termination `interrupted`. A process that is killed writes no
 `summary.json`.
 
+FaultHex does not watch the process that started it. If your test is killed, the
+broker runs until its own time limits, or until the connection breaks, which is at
+once if the FIX client lived in the test process.
+
 ## Two verdicts
 
 **Simulator result** is about FaultHex. PASS means that the broker listened,

@@ -460,8 +460,10 @@ What the scenario decides for a valid request about one of its orders:
 **An OrderCancelReject is not a FAIL by itself.** A refused second request
 while one is pending (CxlRejReason 3), a request on a finished order
 (CxlRejReason 0), a `reject_*` step and a request the scenario does not handle
-leave the verdict as it was; the last adds a warning and is listed in
-`summary.json` under `unexpected`. A refusal fails the run only when it
+leave the verdict as it was. All of them except the `reject_*` step also add a
+warning and are listed in `summary.json` under `unexpected`, unless an `expect`
+of that order is still open or to come. For a second request the warning says
+that an earlier one was still unresolved. A refusal fails the run only when it
 answers the request an open or next `expect` was waiting for: a wrong,
 premature or unusable request (stale OrigClOrdID, wrong Side or Symbol,
 unusable quantity or price) about that order.
@@ -621,10 +623,11 @@ A scenario run reports, as every serve run does:
   lost connection, a report not sent); FAIL when the broker's own book
   broke an invariant.
 - **Client expectations** (only with `expect`): FAIL when your application
-  did not send a request the scenario expects, or sent another one; the
-  overall **Result** is then FAIL even though the simulator passed. ERROR
-  wins over FAIL: when the run could not finish, the result is ERROR, and
-  a failed expectation stays recorded in `client_expectations`.
+  sent another request than the scenario expects, or the broker received
+  none in the window; the overall **Result** is then FAIL even though the
+  simulator passed. ERROR wins over FAIL: when the run could not finish, the
+  result is ERROR, and a failed expectation stays recorded in
+  `client_expectations`.
 
 FAIL means a violation was proven: by the broker, or by your application.
 ERROR means the run could not establish a verdict. Exit codes: 0 PASS,
@@ -641,19 +644,31 @@ the helpers report it:
 | Situation | Result | Reason | What it says about your client |
 |---|---|---|---|
 | the expected request came in time | PASS | how the run ended, e.g. `initiator_logout` | it sent the request; not how it booked the answer |
-| no request in a window watched to its end | FAIL | `client_expectation` (`not_received`) | it did not send it |
+| no request in a window watched to its end | FAIL | `client_expectation` (`not_received`) | the broker received none; whether your client sent one is not known |
 | the other kind, other terms, or a request the broker must refuse | FAIL | `client_expectation` (`mismatch`) | it sent the wrong request |
 | the request came before the report it should react to | FAIL | `client_expectation` (`premature`) | it did not wait for the report |
 | connection lost while an `expect` waits | ERROR | `connection_lost` | nothing: the window was not watched to its end |
 | the client logged out while an `expect` waits | ERROR | `initiator_logout` | nothing, as above |
 | the scenario refuses the replace (`reject_replace`) | PASS | how the run ended | the refusal was the script; check that your client kept the old terms |
-| a second request while one is pending | refused (CxlRejReason 3); the verdict does not change | | a warning; the first request goes on |
+| a second request while one is pending | refused (CxlRejReason 3); the verdict does not change | | it sent a second request before the first was resolved; the first goes on. A warning, unless another `expect` of the order is still to come |
 | the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; the lines under `What happened:` (`diagnosis`) name the field, `unmatched_orders` has every candidate |
 | a report could not be handed to the session | ERROR | `report_not_sent` | nothing about your client |
 | a request after the end-of-run window | not part of the verdict | | with `await_initiator` it is answered and recorded; with `"logout": "broker"` it may be neither |
 
 ERROR outranks FAIL: an expectation can fail for a missing request only when
 the broker watched its whole window, and no higher-ranking error happened.
+
+**Not received is not the same as not sent.** FaultHex sees what reaches its
+broker, not what your client did:
+
+- **The broker received none** (`not_received`). Your client may not have sent
+  the request, may have sent it after the window, or the FIX engine may have
+  refused it before the broker saw it (`session` → `session_rejects`). Your
+  client's own log says which.
+- **The broker received it and refused it.** The request and the reason are in
+  `summary.json` under `requests`, when the scenario has an `expect`, and your
+  client got an OrderCancelReject, or a BusinessMessageReject for a limit
+  replace without Price.
 
 A PASS says the broker did its part and your client sent the requests the
 scenario expects. **It does not prove that your client received, processed or

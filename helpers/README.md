@@ -40,7 +40,7 @@ A negative test names the verdict **and** its reason:
 | The order does not match the scenario, `"unmatched_orders": "end_run"` | ERROR, `ended_by_policy` |
 | No Logon in time | ERROR, `logon_timeout` |
 | A Logon that does not begin a new session | ERROR, `logon_rejected` |
-| The client does not send the cancel or replace an `expect` step waits for, or sends another request | FAIL, `client_expectation` |
+| The broker does not receive the cancel or replace an `expect` step waits for, or receives another request | FAIL, `client_expectation` |
 | The connection is lost while an `expect` step waits | ERROR, `connection_lost` |
 
 A missing binary, a crash, a damaged or incomplete `summary.json`, or a process
@@ -189,10 +189,13 @@ steps:
 - One broker takes one FIX session. Start several brokers for several sessions.
 - A port you gave is never replaced by another. The helper starts FaultHex once and
   never repeats a run.
-- If the test process is killed, no cleanup runs and the broker is not stopped at
-  once: before a Logon it ends at the Logon timeout (20 seconds unless you set
-  another), after it when the connection breaks. A failed assertion, an exception
-  or a panic does stop it.
+- If the test process is killed, or `go test -timeout` ends it, no cleanup runs
+  and the broker ends by itself: before a Logon at the Logon timeout (20 seconds
+  unless you set another); after it at once if the FIX client ran in the test
+  process, because its connection breaks. A client that is a process of its own
+  keeps the session up, and the broker then ends within the scenario and Logout
+  timeouts, plus a few seconds if the client does not answer the Logout. A failed
+  assertion, an exception or a panic does stop the broker.
 - On Windows a broker that has to be stopped is killed, so its `summary.json`
   is missing. The helpers' tests run on Linux; Windows has not been tested yet.
 

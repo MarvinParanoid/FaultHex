@@ -318,7 +318,7 @@ quantity: see [scenarios.md](scenarios.md#examples). The reference is
 | Exit | Verdict | Meaning for `serve` |
 |---|---|---|
 | 0 | PASS | the broker did its whole part, and your client sent every request the scenario expects |
-| 1 | FAIL | a rule was broken, with proof. In a scenario: your client did not send an expected cancel or replace in time, or sent another request (`client_expectation`); or a rule of the broker's own book broke |
+| 1 | FAIL | a rule was broken, with proof. In a scenario: the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or a rule of the broker's own book broke |
 | 2 | ERROR | no verdict: the scenario did not finish, or evidence is missing. A lost connection or a Logout while the broker waits for a request is an ERROR too |
 | 64 | usage | the command line, a file or the output directory is unusable; nothing ran |
 
@@ -371,7 +371,7 @@ synthetic data only.
 | The order is rejected with `no_matching_script` | quantity, side, type, symbol, price or TimeInForce differs from the scenario's `match`, or the script has already taken an order | the lines under `What happened:` name the field: see [step 6](#6-read-the-result). Correct the client or the scenario |
 | The run waits long after a wrong order | by default the broker rejects the order and goes on waiting for the right one | set `"unmatched_orders": "end_run"` in the scenario |
 | The order is rejected with `unsupported_price` | the price has more than two decimals that are not zero: `100.005` is refused; `100.0000` is the same as `100.00` | send prices with at most two significant decimals. FIX engines often have a setting or a parameter for the scale |
-| FAIL, `client_expectation` | your client did not send the cancel or replace the scenario expects in time, sent another one, or sent it before the report it should react to | the lines under `Client expectations:` name the step, what was expected and what came; see [Test your client's cancel behaviour](#test-your-clients-cancel-behaviour) |
+| FAIL, `client_expectation` | the broker did not receive the cancel or replace the scenario expects in time, received another one, or received it before the report it should react to | the lines under `Client expectations:` name the step, what was expected and what came; see [Test your client's cancel behaviour](#test-your-clients-cancel-behaviour) |
 | Your client gets a session Reject (`35=3`) | the message fails the FIX 4.4 dictionary: a missing required field such as `TransactTime`, or an undefined value | the reason is in `Text` and in `quickfix/log/` |
 | `Duplicate SessionID` in parallel Go tests | QuickFIX/Go keeps one registry of sessions per process | give each parallel test its own `Initiator` CompID |
 | PASS, but your application's position is wrong | PASS does not cover your application | assert its status, quantity and average price in the test; compare AvgPx at six decimals ([how](scenarios.md#comparing-prices-and-averages)) |

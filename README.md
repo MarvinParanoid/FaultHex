@@ -219,7 +219,7 @@ books 80 instead of 40, and the run ends with FAIL, as it should.
 | Exit | Verdict | `serve` with a scenario |
 |---|---|---|
 | 0 | PASS | the broker did every step of the scenario, and your client sent every request the scenario expects |
-| 1 | FAIL | your client did not send an expected cancel or replace in time, or sent another request (`client_expectation`); or the broker's own book broke a rule |
+| 1 | FAIL | the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or the broker's own book broke a rule |
 | 2 | ERROR | the scenario did not finish: an unexpected order, no Logon, a timeout, a lost connection or a Logout while the broker waited for a request |
 | 64 | usage | the command line, a file or the output directory is unusable; nothing ran |
 
