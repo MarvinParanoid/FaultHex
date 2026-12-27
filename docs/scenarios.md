@@ -427,6 +427,10 @@ answered nor recorded. If your test sends a request after the last scripted
 step and waits for the answer, use `"logout": "await_initiator"` and log out
 when you have it.
 
+`"after_last_step_ms": 0` does not promise the opposite, that such a request
+stays unanswered: one that the broker was already handling when the window
+closed can still get its answer. Do not build a test on either outcome.
+
 ### How requests are answered
 
 Every request is routed before the scenario sees it. The first rule that
