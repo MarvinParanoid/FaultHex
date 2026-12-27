@@ -335,6 +335,37 @@ TEST_CASE("write_json reports a failure instead of leaving a partial file", "[jo
   REQUIRE(journal.finish().has_value());
 }
 
+TEST_CASE("publish_json never replaces a file and never shows a partial one", "[journal][m1.2]") {
+  const Scratch scratch;
+  const auto directory = scratch.path() / "run";
+  Journal journal(directory);
+  REQUIRE_FALSE(journal.failed());
+  const nlohmann::json document{{"port", 1234}};
+
+  SECTION("a new file lands complete, with nothing left beside it") {
+    REQUIRE(journal.publish_json("ready.json", document).has_value());
+    CHECK(nlohmann::json::parse(read_file(directory / "ready.json")) == document);
+    CHECK_FALSE(std::filesystem::exists(directory / "ready.json.partial"));
+  }
+  SECTION("a file already there is kept, and the call fails") {
+    std::ofstream(directory / "ready.json") << "somebody else's";
+    const auto result = journal.publish_json("ready.json", document);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("ready.json"));
+    CHECK(read_file(directory / "ready.json") == "somebody else's");
+    CHECK_FALSE(std::filesystem::exists(directory / "ready.json.partial"));
+  }
+  SECTION("a second publication is refused too") {
+    REQUIRE(journal.publish_json("ready.json", document).has_value());
+    REQUIRE_FALSE(journal.publish_json("ready.json", nlohmann::json{{"port", 1}}).has_value());
+    CHECK(nlohmann::json::parse(read_file(directory / "ready.json")) == document);
+  }
+  SECTION("a place that cannot be written is reported") {
+    REQUIRE_FALSE(journal.publish_json("missing/ready.json", document).has_value());
+  }
+  REQUIRE(journal.finish().has_value());
+}
+
 TEST_CASE("finish is idempotent and keeps its verdict", "[journal]") {
   const Scratch scratch;
 

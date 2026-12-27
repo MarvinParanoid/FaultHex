@@ -14,6 +14,16 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace faulthex::trace {
 namespace {
 
@@ -253,10 +263,59 @@ Span Journal::append_wire(Stream stream, std::string_view bytes) noexcept {
   return span;
 }
 
+namespace {
+
+/// Gives `from` the name `to` unless something already has that name. One step
+/// for any reader: the whole file under its final name, or nothing.
+std::error_code rename_if_absent(const std::filesystem::path &from, const std::filesystem::path &to) {
+#ifdef _WIN32
+  // Without MOVEFILE_REPLACE_EXISTING an existing target is an error.
+  if (::MoveFileExW(from.c_str(), to.c_str(), 0) == 0) {
+    return {static_cast<int>(::GetLastError()), std::system_category()};
+  }
+  return {};
+#else
+  // rename() would replace the target; link() refuses to.
+  std::error_code ec;
+  std::filesystem::create_hard_link(from, to, ec);
+  if (!ec) {
+    std::error_code ignored; // a leftover second name does no harm
+    std::filesystem::remove(from, ignored);
+    return {};
+  }
+  if (ec != std::errc::operation_not_permitted && ec != std::errc::operation_not_supported
+      && ec != std::errc::function_not_supported) {
+    return ec;
+  }
+  // A file system without hard links. The run owns its directory, so nothing
+  // of the run can take the name between the check and the rename.
+  std::error_code status;
+  if (std::filesystem::exists(std::filesystem::symlink_status(to, status))) {
+    return std::make_error_code(std::errc::file_exists);
+  }
+  std::filesystem::rename(from, to, ec);
+  return ec;
+#endif
+}
+
+std::error_code replace(const std::filesystem::path &from, const std::filesystem::path &to) {
+  std::error_code ec;
+  std::filesystem::rename(from, to, ec);
+  return ec;
+}
+
+/// Temp-and-rename: a reader never sees a half-written file, and a run that
+/// dies mid-write leaves no file that looks complete.
 std::expected<void, std::string>
-Journal::write_json(std::string_view filename, const nlohmann::json &document) {
-  const auto final_path = impl_->directory / filename;
-  const auto temporary = impl_->directory / std::format("{}.partial", filename);
+write_whole(const std::filesystem::path &final_path, const nlohmann::json &document,
+            std::error_code (*give_name)(const std::filesystem::path &, const std::filesystem::path &)) {
+  auto temporary = final_path;
+  temporary += ".partial";
+  const auto failed = [&](std::string why) -> std::expected<void, std::string> {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    return std::unexpected(std::move(why));
+  };
   try {
     {
       std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
@@ -264,29 +323,30 @@ Journal::write_json(std::string_view filename, const nlohmann::json &document) {
         return std::unexpected(std::format("cannot open {}", temporary.string()));
       }
       file << document.dump(2) << '\n';
-      file.flush();
+      file.close();
       if (!file.good()) {
-        file.close();
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        return std::unexpected(std::format("writing {} failed", temporary.string()));
+        return failed(std::format("writing {} failed", temporary.string()));
       }
     }
-    // Temp-and-rename: a reader never sees a half-written summary, and a run
-    // that dies mid-write leaves no file that looks complete.
-    std::error_code ec;
-    std::filesystem::rename(temporary, final_path, ec);
-    if (ec) {
-      return std::unexpected(
-          std::format("cannot rename {} to {}: {}", temporary.string(), final_path.string(),
-                      ec.message()));
+    if (const auto ec = give_name(temporary, final_path); ec) {
+      return failed(std::format("cannot rename {} to {}: {}", temporary.string(), final_path.string(), ec.message()));
     }
   } catch (const std::exception &e) {
-    std::error_code ignored;
-    std::filesystem::remove(temporary, ignored);
-    return std::unexpected(std::format("writing {} failed: {}", final_path.string(), e.what()));
+    return failed(std::format("writing {} failed: {}", final_path.string(), e.what()));
   }
   return {};
+}
+
+} // namespace
+
+std::expected<void, std::string>
+Journal::write_json(std::string_view filename, const nlohmann::json &document) {
+  return write_whole(impl_->directory / filename, document, replace);
+}
+
+std::expected<void, std::string>
+Journal::publish_json(std::string_view filename, const nlohmann::json &document) {
+  return write_whole(impl_->directory / filename, document, rename_if_absent);
 }
 
 void Journal::fail(std::string reason) noexcept {

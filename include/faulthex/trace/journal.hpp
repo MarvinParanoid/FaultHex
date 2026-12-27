@@ -111,6 +111,12 @@ public:
   [[nodiscard]] std::expected<void, std::string>
   write_json(std::string_view filename, const nlohmann::json &document);
 
+  /// The same for a file others are waiting for while the run goes on: it
+  /// appears whole or not at all, and an existing file of that name is never
+  /// replaced -- that is a failure, and the file is left as it was.
+  [[nodiscard]] std::expected<void, std::string>
+  publish_json(std::string_view filename, const nlohmann::json &document);
+
   [[nodiscard]] bool failed() const noexcept;
   /// Why the journal failed, or empty. Reading this is how an experiment
   /// refuses to report a result it cannot evidence.
