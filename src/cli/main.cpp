@@ -98,8 +98,9 @@ constexpr std::string_view kServeUsage =
     "  faulthex serve --config FILE --out DIR\n"
     "  faulthex serve --config FILE --scenario FILE --out DIR\n"
     "\n"
-    "Listens on 127.0.0.1 at the configured port and waits for the configured\n"
-    "initiator to log on. Three profiles:\n"
+    "Listens on 127.0.0.1 at the configured port, or, if session.listen_port is\n"
+    "0, on any free one, and waits for the configured initiator to log on.\n"
+    "Three profiles:\n"
     "  new-then-fill  the first NewOrderSingle the profile accepts is answered\n"
     "                 with an ExecutionReport New and an ExecutionReport Filled\n"
     "                 at the profile's price, and the run waits for the\n"
@@ -129,6 +130,9 @@ constexpr std::string_view kServeUsage =
     "                 is not empty, or is in use by another run.\n"
     "\n"
     "Artifacts written to --out:\n"
+    "  ready.json     written once the broker listens: the address, the port and\n"
+    "                 the CompIDs. It stays after the run; it does not say that\n"
+    "                 the process still lives.\n"
     "  config.json    the configuration as understood (normalized)\n"
     "  manifest.json  what was run, against which pinned dependencies\n"
     "  events.jsonl   every evidence event, in order, with ids\n"
@@ -137,6 +141,10 @@ constexpr std::string_view kServeUsage =
     "  scenario.json  scenario profile: the scenario as understood (normalized)\n"
     "  broker_state.json  scenario profile: every order's final state\n"
     "  quickfix/      the acceptor's own store and logs\n"
+    "\n"
+    "Readiness: the line 'Listening: 127.0.0.1:PORT' is printed once, after\n"
+    "ready.json. From then on the initiator can connect; no Logon has happened\n"
+    "yet.\n"
     "\n"
     "Verdicts:\n"
     "  Simulator result          PASS / FAIL / ERROR, about the simulator\n"
@@ -425,7 +433,7 @@ int run_scenario_command(const std::vector<std::string_view> &args) {
   }
   const auto usage = [](std::string_view message) {
     std::println(stderr, "faulthex scenario: {}", message);
-    std::print(stderr, "{}", kScenarioUsage);
+    std::println(stderr, "Usage: faulthex scenario validate FILE [--config FILE]");
     return faulthex::to_int(ExitCode::usage);
   };
   if (args.size() < 2 || args[1] != "validate") {
@@ -492,7 +500,7 @@ int run_serve(const std::vector<std::string_view> &args) {
   const auto parsed = parse_serve(args);
   if (!parsed) {
     std::println(stderr, "faulthex serve: {}", parsed.error().message);
-    std::print(stderr, "{}", kServeUsage);
+    std::println(stderr, "See 'faulthex serve --help'.");
     return faulthex::to_int(ExitCode::usage);
   }
   const auto config = faulthex::serve::load_config(parsed->config);
@@ -569,18 +577,28 @@ int run_serve(const std::vector<std::string_view> &args) {
   for (const auto &warning : outcome.warnings) {
     line(std::format("Warning: {}", warning));
   }
-  line(std::format("Simulator result: {}", upper_name(outcome.simulator)));
-  // M1.2: only a scenario with expect steps has client expectations.
+  // M1.2: only a scenario with expect steps has client expectations. A failed
+  // one is explained under its own heading; anything else here.
   const auto expectations = std::ranges::find_if(
       outcome.checks, [](const faulthex::experiment::Check &c) { return c.id == "client.expectations_met"; });
+  const auto diagnose = [&] {
+    for (const auto &text : outcome.diagnosis) {
+      line(std::format("  {}", text));
+    }
+  };
+  if (!outcome.diagnosis.empty() && (expectations == outcome.checks.end() || expectations->satisfied)) {
+    line("What happened:");
+    diagnose();
+  }
+  line(std::format("Simulator result: {}", upper_name(outcome.simulator)));
   if (expectations != outcome.checks.end()) {
     line(std::format("Client expectations: {}", expectations->satisfied
                                                     ? (outcome.status == faulthex::experiment::Status::pass
                                                            ? "PASS"
                                                            : "NOT EVALUATED")
                                                     : "FAIL"));
-    for (const auto &text : outcome.diagnosis) {
-      line(std::format("  {}", text));
+    if (!expectations->satisfied) {
+      diagnose();
     }
     line(std::format("Result: {}", upper_name(outcome.status)));
   }
