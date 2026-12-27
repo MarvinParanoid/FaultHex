@@ -22,7 +22,6 @@ import math
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -41,10 +40,6 @@ class ScenarioError(AssertionError):
 class FaultHexError(Exception):
     """There is no trustworthy result: FaultHex did not start, crashed, did not
     end in time, or left missing or damaged evidence. Never an expected outcome."""
-
-
-class _PortTaken(FaultHexError):
-    pass
 
 
 class Reject:
@@ -69,8 +64,8 @@ class Result:
               "logon_timeout", ...), the kind of violation for FAIL
               ("broker_invariant", "client_expectation")
     summary   one sentence
-    details   which order did not match and why, or what is known about a missing
-              Logon; list of str
+    details   what happened, for an outcome other than PASS: FaultHex's own
+              diagnosis; list of str
     warnings  list of str
     rejects   every Session Reject and BusinessMessageReject FaultHex observed
     dir       the run's evidence
@@ -149,9 +144,9 @@ class Broker:
     def __init__(self, scenario, *, port=None, initiator="SIM_INITIATOR", broker_comp_id="SIM_BROKER",
                  binary=None, dir=None, name="run", ready_timeout=15, logon_timeout=20,
                  scenario_timeout=60, logout_timeout=10):
-        self.host, self.port, self.dir = "127.0.0.1", port, None
+        self.host, self.port, self.dir = "127.0.0.1", port or 0, None
         self.initiator, self.broker_comp_id = initiator, broker_comp_id
-        self._scenario, self._fixed, self._ready_timeout = os.fspath(scenario), port is not None, ready_timeout
+        self._scenario, self._ready_timeout = os.fspath(scenario), ready_timeout
         self._timeouts = {"logon": logon_timeout, "scenario": scenario_timeout, "logout": logout_timeout}
         self._binary, self._base, self._name = binary, dir or os.environ.get("FAULTHEX_RUNS"), name
         self._root = self._process = self._result = self._problem = self._stopped = None
@@ -205,13 +200,10 @@ class Broker:
             os.makedirs(self._base, exist_ok=True)
         name = re.sub(r"[^A-Za-z0-9_.-]+", "_", self._name)[:60]
         self._root = Path(tempfile.mkdtemp(prefix=f"faulthex-{name}-", dir=self._base)).resolve()
-        attempts = 1 if self._fixed else 5
-        for attempt in range(1, attempts + 1):
-            try:
-                return self._launch(binary, self._root / str(attempt))
-            except FaultHexError as e:
-                if attempt == attempts or not isinstance(e, _PortTaken):
-                    raise FaultHexError(f"{e}\nevidence: {self._root}") from None
+        try:
+            self._launch(binary)
+        except FaultHexError as e:
+            raise FaultHexError(f"{e}\nevidence: {self._root}") from None
 
     def close(self, failed=False):
         """Ends the run. It is wait().require_pass() for whatever the test did
@@ -298,8 +290,7 @@ class Broker:
             unsound = _unsound(s)
             rejects = [*_rejects("Session Reject", s["session"]["session_rejects"]),
                        *_rejects("BusinessMessageReject", s["session"]["business_message_rejects"])]
-            details = [*_explain_unmatched(s.get("unmatched_orders", {}).get("listed", [])), *s.get("diagnosis", [])]
-            summary, warnings = s["summary"], s["warnings"]
+            summary, details, warnings = s["summary"], s.get("diagnosis", []), s["warnings"]
         except (KeyError, TypeError, AttributeError) as e:
             raise FaultHexError(f"summary.json lacks what this helper needs ({e!r}); "
                                 "the FaultHex binary and the helper do not fit together") from None
@@ -310,30 +301,22 @@ class Broker:
             raise FaultHexError(f"PASS with unreliable evidence: {'; '.join(unsound)}")
         if verdict == "FAIL":
             reason = (s.get("failure") or {}).get("kind") or "broker_invariant"
-        if any(c["id"] == "serve.session_established" and not c["satisfied"] for c in s["checks"]):
-            details += self._explain_no_logon(reason)
         return Result(self, verdict, reason, summary, warnings, rejects, details, unsound)
 
-    # ---- the current command line: replaced when FaultHex offers listen_port 0 and ready.json ----
+    # ---- the beginning of a run ----
 
-    def _launch(self, binary, directory):
-        if not self._fixed:
-            # Another process may take this port before FaultHex binds it. Then
-            # FaultHex says so, and start() tries another one.
-            with socket.socket() as probe:
-                probe.bind((self.host, 0))
-                self.port = probe.getsockname()[1]
-        directory.mkdir()
-        self.dir = directory / "run"
-        config = directory / "serve.json"
+    def _launch(self, binary):
+        self.dir = self._root / "run"
+        config = self._root / "serve.json"
         config.write_text(json.dumps({
             "session": {"begin_string": "FIX.4.4", "sender_comp_id": self.broker_comp_id,
-                        "target_comp_id": self.initiator, "listen_port": self.port,
+                        "target_comp_id": self.initiator,
+                        "listen_port": self.port,  # 0: FaultHex takes any free port and names it
                         "allow_user_defined_fields": True, "check_latency": True},
             "profile": {"name": "scenario"},
             "timeouts_seconds": {k: math.ceil(v) for k, v in self._timeouts.items()},
         }, indent=2), encoding="utf-8")
-        with open(directory / "faulthex.txt", "wb") as output:  # a file, not a pipe: nobody has to drain it
+        with open(self._root / "faulthex.txt", "wb") as output:  # a file, not a pipe: nobody has to drain it
             try:
                 self._process = subprocess.Popen(
                     [binary, "serve", "--config", str(config), "--scenario", self._scenario, "--out", str(self.dir)],
@@ -348,56 +331,45 @@ class Broker:
             raise
 
     def _wait_ready(self):
-        """Waits for the line FaultHex prints after it has bound its port.
-        Neither a TCP connection nor a file's existence would prove the same:
-        the port may belong to somebody else."""
+        """Waits for the line this very process prints after it has bound its
+        port. Neither a TCP connection nor a file's existence would prove the
+        same: the port may belong to somebody else."""
         deadline = time.monotonic() + self._ready_timeout
         while True:
             ended = self._process.poll() is not None
             line = re.search(r"^Listening: (\S+):(\d+)\r?\n", self._output(), re.M)
             if line:
-                if (line[1], int(line[2])) != self.address:
-                    raise FaultHexError(f"FaultHex listens on {line[1]}:{line[2]}, not on {self.host}:{self.port}")
-                return
+                return self._take_endpoint(line[1], int(line[2]))
             if ended:
-                if self._port_was_taken():
-                    raise _PortTaken(f"the port is in use: {self.host}:{self.port}\n{self._output(tail=True)}")
-                raise FaultHexError(f"FaultHex ended before it listened (exit code {self._process.returncode}):\n"
-                                    f"{self._output(tail=True)}")
+                code, output = self._process.returncode, self._output(tail=True)
+                if not self.port and code == 64 and "session.listen_port" in output:
+                    raise FaultHexError("this FaultHex is older than this helper and cannot choose a free port: "
+                                        f"use a newer FaultHex, or give it a port with port=:\n{output}")
+                raise FaultHexError(f"FaultHex ended before it listened (exit code {code}):\n{output}")
             if time.monotonic() > deadline:
                 raise FaultHexError(f"FaultHex did not listen within {self._ready_timeout} s:\n{self._output(tail=True)}")
             time.sleep(0.005)
 
-    def _port_was_taken(self):
+    def _take_endpoint(self, host, port):
+        """Takes the port from the line, provided that ready.json names the same
+        run. An older FaultHex, which needs a given port, does not write it."""
+        asked, self.port = self.port, port
+        if host != self.host or not port or asked not in (0, port):
+            raise FaultHexError(f"FaultHex listens on {host}:{port}, not on {self.host}:{asked}")
         try:
-            events = (self.dir / "events.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return False
-        in_use = re.compile(r"errno\[(98|48|10048|10013)\]")  # Linux, macOS, Windows (two codes)
-        return any('"type":"listen_failed"' in e and in_use.search(e) for e in events)
-
-    def _explain_no_logon(self, reason):
-        """That no session was established is FaultHex's finding, and so is a refused
-        Logon; the rest is a hint from the FIX engine's log text, never an outcome."""
-        before = "the Logon timeout" if reason == "logon_timeout" else "the run ended"
-        lines = [f"No FIX session was established before {before}.",
-                 f"  expected from your client: FIX.4.4, SenderCompID {self.initiator}, TargetCompID {self.broker_comp_id}"]
-        if reason == "logon_rejected":
-            return [*lines, "  the broker refused the Logon: it does not begin a new session (MsgSeqNum 1, or ResetSeqNumFlag=Y);",
-                    "  events.jsonl, logon_rejected, has the numbers"]
-        try:
-            log = (self.dir / "quickfix/log/GLOBAL.event.current.log").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            log = ""
-        if "Session not found" in log:
-            return [*lines, "  possible session identifier mismatch: a client connected, and its Logon named no known session"]
-        if "Accepted connection" in log:
-            return [*lines, "  a client connected, but no Logon was accepted; check the FIX engines' logs"]
-        return [*lines, f"  check that your client connects to {self.host}:{self.port}, and its log"]
+            ready = json.loads((self.dir / "ready.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            if asked and isinstance(e, FileNotFoundError):
+                return
+            raise FaultHexError(f"FaultHex listens, but its ready.json is missing or damaged: {e}") from None
+        want = {"schema": "faulthex.ready/1", "address": host, "port": port,
+                "broker_comp_id": self.broker_comp_id, "initiator_comp_id": self.initiator}
+        if not isinstance(ready, dict) or any(ready.get(k) != v for k, v in want.items()):
+            raise FaultHexError(f"ready.json does not describe this run: {ready}, want {want}")
 
     def _output(self, tail=False):
         """The first 64 KiB of what FaultHex printed, or its last 4."""
-        with open(self.dir.parent / "faulthex.txt", "rb") as f:
+        with open(self._root / "faulthex.txt", "rb") as f:
             if tail:
                 f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
             return f.read(65536).decode("utf-8", "replace")
@@ -429,24 +401,6 @@ def _rejects(kind, section):
     for inbound, n in counted.items():  # counted by FaultHex, but not listed one by one
         found += [Reject(kind, inbound, "a message", "details not recorded")] * n
     return found
-
-
-def _explain_unmatched(orders):
-    """Compares each refused order with every script it could have matched. With
-    several scripts, none is presented as the intended one."""
-    lines = []
-    for order in orders[:5]:
-        candidates = order.get("candidates", [])
-        lines.append("An order did not match the scenario:" if len(candidates) == 1
-                     else f"An order matched none of the {len(candidates)} scripts:")
-        for c in candidates:
-            if not c.get("mismatches"):
-                lines.append(f"  script {c['script']}: {c['result'].replace('_', ' ')}")
-            lines += [f"  script {c['script']}: {m['name']} expected {m['expected']}, observed {m['observed']}"
-                      for m in c.get("mismatches", [])]
-    if len(orders) > 5:
-        lines.append(f"... and {len(orders) - 5} more unmatched orders in summary.json")
-    return lines
 
 
 def _find_binary(explicit):

@@ -1,7 +1,7 @@
 """faulthex.py without pytest's fixture.
 
 imitated process   everything that uses fake()
-pure functions     test_explain..., test_rejects...
+pure functions     test_rejects...
 the real FaultHex  test_real.py
 """
 import asyncio
@@ -38,9 +38,11 @@ def fake(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode, message", [
     ("exit-early", "(?s)ended before it listened.*something is wrong"),
-    ("wrong-endpoint", "listens on 127.0.0.1:1, not on"),
-    ("conflict-always", "the port is in use"),
-    ("not-a-conflict", "ended before it listened"),
+    ("no-file", "ready.json is missing or damaged"),
+    ("broken-file", "ready.json is missing or damaged"),
+    ("stale-file", "ready.json does not describe this run"),
+    ("foreign-file", "ready.json does not describe this run"),
+    ("old", "(?s)older than this helper.*port="),
     ("no-summary", "without summary.json"),
     ("damaged", "summary.json is damaged"),
     ("contradiction", "contradicts the status 'pass'"),
@@ -56,10 +58,21 @@ def test_infrastructure_problem_is_never_the_expected_error(fake, mode, message)
     assert len(fake.kept()) == 1
 
 
-def test_never_ready(fake):
+@pytest.mark.parametrize("mode", ["never-ready", "file-only"])
+def test_never_ready(fake, mode):
     with pytest.raises(FaultHexError, match="did not listen within"):
-        with fake("never-ready", ready_timeout=0.5):
+        with fake(mode, ready_timeout=0.5):
             pass
+
+
+def test_endpoint(fake):
+    with fake("pass") as broker:
+        assert broker.address == ("127.0.0.1", 40000)  # the one FaultHex names
+    for mode in ("pass", "old"):  # an older FaultHex works with a given port
+        with fake(mode, port=40002) as broker:
+            assert broker.port == 40002
+    with pytest.raises(FaultHexError, match="listens on 127.0.0.1:1, not on 127.0.0.1:40002"):
+        fake("wrong-endpoint", port=40002).start()
 
 
 @pytest.mark.parametrize("mode, why", [("error-incomplete", "evidence is incomplete"), ("error-journal", "disk full"),
@@ -151,12 +164,6 @@ def test_readiness(fake, mode):
     assert fake.kept() == []
 
 
-def test_port_conflict_is_retried(fake, tmp_path):
-    with fake(f"conflict-once {tmp_path / 'seen'}") as broker:
-        broker.wait().require_pass()
-    assert broker.dir.parent.name == "2"
-
-
 def test_named_directories_are_kept(fake, tmp_path, monkeypatch):
     for how in ("dir", "FAULTHEX_RUNS"):
         named = tmp_path / f"path with spaces {how}"
@@ -167,7 +174,7 @@ def test_named_directories_are_kept(fake, tmp_path, monkeypatch):
             broker = fake("pass")
         with broker:
             broker.wait().require_pass()
-        assert len(list(named.glob("*/1/run/summary.json"))) == 1
+        assert len(list(named.glob("*/run/summary.json"))) == 1
 
 
 def test_wait_in_an_event_loop(fake):
@@ -192,20 +199,6 @@ def test_explicit_binary_must_exist(fake, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(FaultHexError, match="set FAULTHEX_BIN"):
         fake("pass", binary=None).start()
-
-
-def test_explain_unmatched_names_no_intended_script():
-    quantity = {"name": "OrderQty", "expected": "100", "observed": "7"}
-    side = {"name": "Side", "expected": "1", "observed": "2"}
-    assert faulthex._explain_unmatched([
-        {"candidates": [{"script": "a", "result": "mismatch", "mismatches": [quantity]},
-                        {"script": "b", "result": "already_used", "mismatches": []}]},
-        {"candidates": [{"script": "a", "result": "mismatch", "mismatches": [side]}]},
-    ]) == ["An order matched none of the 2 scripts:",
-           "  script a: OrderQty expected 100, observed 7",
-           "  script b: already used",
-           "An order did not match the scenario:",
-           "  script a: Side expected 1, observed 2"]
 
 
 def test_rejects_beyond_the_list_are_counted():

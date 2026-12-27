@@ -52,7 +52,7 @@ def test_bad_scenario(scenario):
 
 def test_busy_fixed_port(scenario):
     with socket.create_server(("127.0.0.1", 0)) as other:
-        with pytest.raises(FaultHexError, match="the port is in use"):
+        with pytest.raises(FaultHexError, match="(?s)ended before it listened.*Another process has this port"):
             Broker(scenario, port=other.getsockname()[1], dir=scenario.parent).start()
 
 

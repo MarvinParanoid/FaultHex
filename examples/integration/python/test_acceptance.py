@@ -26,13 +26,13 @@ def test(faulthex):
     broker.wait().require_pass()
     assert order.filled == 50""", ["== 50", "FaultHex scenario: PASS"]),
     ("""
-    buy(broker, "7")""", ["FaultHex scenario: ERROR", "script o1: OrderQty expected 100, observed 7", "reason: ended_by_policy"]),
+    buy(broker, "7")""", ["FaultHex scenario: ERROR", "script o1: OrderQty (38) expected 100, observed 7", "reason: ended_by_policy"]),
     ("""
-    as_(broker, "SOMEBODY", "SIM_BROKER")""", ["TimeoutError", "possible session identifier mismatch"]),
+    as_(broker, "SOMEBODY", "SIM_BROKER")""", ["TimeoutError", "not the expected SenderCompID (49)"]),
     ("""
-    as_(broker, "SIM_INITIATOR", "SOMEBODY")""", ["TimeoutError", "possible session identifier mismatch"]),
+    as_(broker, "SIM_INITIATOR", "SOMEBODY")""", ["TimeoutError", "not the expected TargetCompID (56)"]),
     ("""
-    broker.wait().require_pass()""", ["No FIX session was established before the Logon timeout.", "check that your client connects"]),
+    broker.wait().require_pass()""", ["No FIX session was established before the Logon timeout.", "Check that the client connects"]),
 ], ids=["own assertion after a broker PASS", "forgotten wait", "wrong SenderCompID", "wrong TargetCompID", "no client"])
 def test_red(tmp_path, body, want):
     run_red(tmp_path, BEGIN, body, want)
@@ -52,7 +52,7 @@ def run_red(tmp_path, begin, body, want):
     print(done.stdout)
     for w in want:
         assert w in done.stdout
-    assert len(list(kept.glob("faulthex-*/1/run/summary.json"))) == 1
+    assert len(list(kept.glob("faulthex-*/run/summary.json"))) == 1
 
 
 EXPECT = """

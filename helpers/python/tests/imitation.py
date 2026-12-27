@@ -13,16 +13,22 @@ def main():
     out = Path(arg["--out"])
     out.mkdir(parents=True)
     mode, _, extra = Path(arg["--scenario"]).read_text().partition(" ")
-    port = json.loads(Path(arg["--config"]).read_text())["session"]["listen_port"]
+    session = json.loads(Path(arg["--config"]).read_text())["session"]
+    port = session["listen_port"]
+    if mode == "old" and not port:  # as before listen_port 0 and ready.json
+        print("faulthex serve: config.json: session.listen_port must be between 1 and 65535")
+        return 64
+    port = port or 40000  # nobody connects to it
     ready = f"Listening: 127.0.0.1:{port}\n"
 
     def say(text):
         sys.stdout.write(text)
         sys.stdout.flush()
 
-    def refuse(errno):
-        (out / "events.jsonl").write_text('{"type":"listen_failed","error":"bind errno[%s]"}\n' % errno)
-        return 2
+    def publish(**change):
+        (out / "ready.json").write_text(json.dumps({
+            "schema": "faulthex.ready/1", "address": "127.0.0.1", "port": port,
+            "broker_comp_id": session["sender_comp_id"], "initiator_comp_id": session["target_comp_id"], **change}))
 
     def finish(code, reason="initiator_logout", **change):
         s = {"status": ("pass", "fail", "error")[code], "summary": "imitated", "warnings": [],
@@ -41,13 +47,16 @@ def main():
     if mode == "wrong-endpoint":
         say("Listening: 127.0.0.1:1\n")
         time.sleep(60)
-    if mode == "conflict-once" and not os.path.exists(extra):
-        Path(extra).touch()
-        return refuse(98)
-    if mode == "conflict-always":
-        return refuse(98)
-    if mode == "not-a-conflict":
-        return refuse(99)
+    if mode == "broken-file":
+        (out / "ready.json").write_text('{"schema":"faulthex.re')
+    elif mode == "stale-file":
+        publish(port=40001)
+    elif mode == "foreign-file":
+        publish(initiator_comp_id="SOMEBODY_ELSE")
+    elif mode not in ("old", "no-file"):
+        publish()
+    if mode == "file-only":  # left by another run; this process says nothing
+        time.sleep(60)
     if mode == "crlf":
         ready = "FaultHex\r\nlog: Listening: 1.2.3.4:5\r\n" + ready.strip() + "\r\n"
     if mode == "split":
