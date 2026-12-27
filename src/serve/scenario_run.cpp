@@ -242,9 +242,14 @@ struct ScriptRun {
   std::optional<std::size_t> active;          ///< the expect whose window is open
   std::uint64_t expect_timer{};
   std::optional<HeldRequest> held;            ///< a request held for the next expect
-  /// When the hand-off of this script's latest report or OrderCancelReject
-  /// to the FIX engine began: the causal boundary of the next expect (F-M48).
-  std::optional<Clock::time_point> handoff_started;
+  /// The hand-off of this script's latest report or OrderCancelReject to
+  /// the FIX engine: the causal boundary of the next expect (F-M48). A
+  /// repeat_report never moves it (D-M13-05).
+  struct HandOffMark {
+    Clock::time_point started;       ///< when the hand-off began
+    std::optional<std::size_t> step; ///< the step that sent it; none for an answer to a request
+  };
+  std::optional<HandOffMark> handoff;
   std::vector<std::string> refused_cl_ord_ids; ///< requests about this order the broker refused
   std::vector<json> cancel_rejects;           ///< every OrderCancelReject about this order
   /// M1.3: by step, whether a repeat_report names it: only those steps keep
@@ -1093,7 +1098,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   }
 
   const bool before = engine.logged_on();
-  script.handoff_started = Clock::now();
+  script.handoff = ScriptRun::HandOffMark{.started = Clock::now(), .step = script.next};
   const auto sent = engine.send_report_observed(*report, script.referenced.at(script.next));
   record.hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
   if (sent) {
@@ -1385,7 +1390,7 @@ HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::opt
   }
   const bool before = engine.logged_on();
   if (script) {
-    scripts_[*script].handoff_started = Clock::now();
+    scripts_[*script].handoff = ScriptRun::HandOffMark{.started = Clock::now(), .step = step};
   }
   const auto sent = engine.send_cancel_reject_observed(reject, retain);
   const auto hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
@@ -1586,12 +1591,17 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
     for (std::size_t k = owner->next; at_point && k < target.step; ++k) {
       at_point = scenario_.orders[*script].steps[k].action == Action::repeat_report;
     }
-    const bool after_report = owner->handoff_started && at >= *owner->handoff_started;
+    const bool after_report = owner->handoff && at >= owner->handoff->started;
     if (at_point && after_report) {
       record.decision = "held";
       owner->held = request;
-      note("request_held", {{"script", scenario_.orders[*script].id}, {"step", target.step},
-                            {"request_event_id", record.event_id}});
+      json held{{"script", scenario_.orders[*script].id}, {"step", target.step},
+                {"request_event_id", record.event_id}};
+      if (has_repeats_) {
+        // M1.3: the step whose hand-off the request came after; a repeat is never it.
+        held["after_step"] = owner->handoff->step ? json(*owner->handoff->step) : json(nullptr);
+      }
+      note("request_held", held);
       classify_input("conformant", record.event_id, "held for the next expect");
       return;
     }

@@ -1004,9 +1004,38 @@ TEST_CASE("M1.3 F-M48: a cancel sent right after the trade, before its repeat, i
   CHECK(frame_difference(ms[1], ms[2], false) == "");
   INFO(outcome.summary);
   CHECK(outcome.status == Status::pass);
-  CHECK(events_of(run, "request_held").size() == 1);
+  const auto held = events_of(run, "request_held");
+  REQUIRE(held.size() == 1);
+  CHECK(held.at(0).at("context").at("after_step").get<std::size_t>() == 1);
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(text_of(summary.at("client_expectations").at("listed").at(0).at("result")) == "met");
+}
+
+// D-M13-05: a cancel sent after the repeat, before the expect opens, is held
+// against the trade's hand-off. The repeat must not become the boundary (NC-12a).
+TEST_CASE("M1.3 F-M48: a cancel sent after the repeat is held against the trade, not the repeat",
+          "[serve][replay][m1.3]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+                               { "repeat_report": { "step": "fill1" }, "after_ms": 100 },
+                               { "expect": { "request": "cancel", "within_ms": 5000 }, "after_ms": 1500 },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-M13-48-C", "100", "100.00")));
+  REQUIRE_ANSWERS(initiator, 3);
+  REQUIRE(initiator->send(cancel_of("SYN-M13-48-C", "SYN-M13-48-D")));
+  REQUIRE_ANSWERS(initiator, 4);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  REQUIRE(ms.size() == 4);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:F/1 8:4/4");
+  INFO(outcome.summary);
+  CHECK(outcome.status == Status::pass);
+  const auto held = events_of(run, "request_held");
+  REQUIRE(held.size() == 1);
+  CHECK(held.at(0).at("context").at("after_step").get<std::size_t>() == 1);
 }
 
 // Stage E: repeats of an ExecutionReport Rejected and of an Expired.

@@ -656,6 +656,11 @@ change):
   expired); it is the only step that may. It must come before a `hold`.
 - A repeat answers no request and moves no quantity: it does not count as the
   answer to an `expect`, and a request still open stays open.
+- A repeat does not move the causal point of an `expect` (see Causality
+  above): a request sent after the report a repeat copies is held, whether it
+  arrives before or after the repeat. With repeats in the scenario, the
+  `request_held` event names in `after_step` the step whose report the request
+  came after; that is never a repeat.
 - Repeats count towards the 32 steps of a script and towards the `scenario`
   timeout.
 
