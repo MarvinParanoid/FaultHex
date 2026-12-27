@@ -10,6 +10,22 @@ Not part of 0.2.0-alpha.1.
 
 ### Added
 
+- **`repeat_report` in `faulthex.scenario/1`.** A step that sends a report the
+  broker already sent in the run, again, as a new FIX message: the same
+  ExecutionReport or OrderCancelReject, every body field and TransactTime (60)
+  as first sent, a new MsgSeqNum and SendingTime, never PossDupFlag (43) or
+  OrigSendingTime (122), and PossResend (97) = Y only with
+  `"poss_resend": true`. It names an earlier step of the same order by its
+  label, may follow the order's end, and changes nothing in the broker's book.
+  The report is checked against the ledger and the copy first sent before it
+  leaves; a repeat that is not sent makes the run an ERROR. New evidence, only in
+  scenarios with repeats: events `report_repeated`, `repeat_not_sent` and
+  `repeat_unconfirmed`, `summary.json` → `repeats`, the check
+  `scenario.repeats_sent`, `broker_state.json` → `orders[].repeats`, and
+  `transmission` on a BusinessMessageReject or Session Reject that names one
+  message of the run. Two examples: `duplicate-partial-fill.json` and
+  `stale-cancel-reject-then-client-cancel.json`. Reference in
+  `docs/scenarios.md`, Repeating a report.
 - **`"listen_port": 0` in every `serve` profile** takes any free loopback port. A
   port taken between the choice and the bind is replaced by another, up to eight
   times, before the run is ready. A fixed port behaves as before.

@@ -88,6 +88,13 @@ another one, the run ends FAIL.
 | `trade-during-pending-replace.json` | fills 40, reports Pending Replace, fills 20 on the old terms, confirms the replace, fills the rest | a limit buy for 100; a replace after the fill | the trade on the old terms is booked |
 | `replace-rejected-order-continues.json` | fills part, refuses the replace, fills the rest on the old terms | a limit buy for 100; a replace after the fill | the old terms and the old ClOrdID stay in force |
 
+Two more send a report again ([Repeating a report](#repeating-a-report)):
+
+| File | The broker | Send | Check in your application |
+|---|---|---|---|
+| `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest | a limit buy for 100 at 100.00 | Filled 100, two executions, not 140 |
+| `stale-cancel-reject-then-client-cancel.json` | refuses a cancel, sends the refusal again while your replace is pending, confirms the replace, waits for a cancel | a limit buy, a cancel, a replace to 101.00, a cancel | your last cancel names the replace in OrigClOrdID (41) |
+
 The files' own `description` gives the quantities and prices.
 
 There is no example file for an expiry; the step is
@@ -163,6 +170,7 @@ completed; the first step counts from the order's arrival.
 | `{ "cancel": { "text": T } }`           | ExecType Canceled: an unsolicited cancel of the rest |
 | `{ "expire": {} }`                      | ExecType Expired                              |
 | `{ "hold": {} }`                        | none: the order stays working until the run ends |
+| `{ "repeat_report": { "step": L } }`    | the report of the step labelled L, again: [Repeating a report](#repeating-a-report) |
 
 - `qty` is a quantity or `"rest"` (what is left of the order). `px` is a
   price or `"limit"` (the order's limit price, for limit orders only).
@@ -178,7 +186,7 @@ The rules of a script, checked before anything runs:
 - an order is acknowledged once, by the first step, before any trade; a
   reject replaces the acknowledgement;
 - trades never add up to more than the matched `qty`;
-- nothing follows a reject, cancel or expire;
+- nothing follows a reject, cancel or expire, except `repeat_report`;
 - a script ends the order: with a fill of the rest, or with hold, cancel or
   expire;
 - the delays fit in the configured `scenario` timeout.
@@ -605,6 +613,205 @@ To check your application, compare its own figures with these: status,
 executions, and the ClOrdID it holds the order under. Your application has to
 expose those for the test to read; FaultHex cannot read them.
 
+## Repeating a report
+
+`repeat_report` sends a report the broker already sent, again, as a new FIX
+message: the same ExecutionReport or OrderCancelReject, under a new MsgSeqNum.
+The broker's book does not change. Use it to test that your application:
+
+- books a fill it receives twice once, by its ExecID;
+- keeps a Canceled or Filled order where it is when the report comes again;
+- does not take an old OrderCancelReject for the answer to a later request,
+  for example a replace that is pending when the old refusal arrives.
+
+Nothing here is a session-level retransmission (PossDupFlag 43=Y, answered by
+your FIX engine below your application). A repeat reaches your application's
+message handler as any other report does.
+
+### The step
+
+```json
+{ "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+{ "repeat_report": { "step": "fill1" }, "after_ms": 200 },
+{ "repeat_report": { "step": "fill1", "poss_resend": true }, "after_ms": 200 }
+```
+
+- `step`: the `label` of the step whose report is sent again.
+- `poss_resend`: `true` or `false`, optional, `false` by default. `true` sends
+  the repeat with PossResend (97) = Y.
+- `after_ms` and `label` as for any step.
+
+The rules, checked before anything runs (a scenario that breaks one is refused
+with exit code 64, and the message names the JSON path, the value and what to
+change):
+
+- `step` names an earlier step of the same order, by a label no other step of
+  that order carries. Labels that no repeat names may still repeat, as before.
+- That step sends a report of its own: `ack`, `trade`, `reject`, `cancel`,
+  `expire`, `pending_cancel`, `pending_replace`, `accept_cancel`,
+  `accept_replace`, `reject_cancel` or `reject_replace`. Not `expect`, `hold`
+  or another `repeat_report`: to send a report a third time, name the original
+  step again.
+- A repeat may come after the order has ended (filled, canceled, rejected or
+  expired); it is the only step that may. It must come before a `hold`.
+- A repeat answers no request and moves no quantity: it does not count as the
+  answer to an `expect`, and a request still open stays open.
+- Repeats count towards the 32 steps of a script and towards the `scenario`
+  timeout.
+
+### What is sent
+
+| Field | In the repeat |
+|---|---|
+| Every field of the body, each present or absent as in the first report: ClOrdID (11), OrigClOrdID (41), ExecID (17), OrderID (37), ExecType (150), OrdStatus (39), Side (54), Symbol (55), OrderQty (38), Price (44), CumQty (14), LeavesQty (151), AvgPx (6), LastQty (32), LastPx (31), TransactTime (60), OrdRejReason (103), Text (58); for an OrderCancelReject also CxlRejResponseTo (434) and CxlRejReason (102) | unchanged |
+| MsgSeqNum (34), SendingTime (52), BodyLength (9), CheckSum (10) | new |
+| PossDupFlag (43), OrigSendingTime (122) | never present |
+| PossResend (97) | `Y` with `"poss_resend": true`; absent otherwise |
+
+The broker keeps a copy of the message as it first handed it to the FIX
+session, and the repeat sends that copy. It is never rebuilt from the order as
+it stands at the time of the repeat: a fill reported under ClOrdID A keeps A
+after the order was replaced by B, and an OrderCancelReject keeps the OrdStatus
+it gave when it was first sent.
+
+**With or without PossResend.** In FIX 4.4, PossResend (97) = Y marks a message
+that may already have been sent under another MsgSeqNum, and asks the receiver
+to check its own records. The default, without 97, sends the report as a plain
+new message, the way a duplicate reaches a client when a report goes out twice.
+It models a duplicate your application may meet; FaultHex does not claim that a
+counterparty following the standard sends a repeat this way. Test both forms if
+your application treats them differently.
+
+### What FaultHex checks, and what you check
+
+Before a repeat leaves, FaultHex checks that its ledger still holds the report
+as first sent, that the kept copy is the message that report gives, and that
+the message QuickFIX is about to send is that copy under a new header. A repeat
+that fails one of these is not sent, and the run is an ERROR. After the hand-off
+it records the MsgSeqNum the repeat went out under, in the same FIX session as
+the first report, and later than it.
+
+FaultHex does not see what your application did with the repeat: whether it
+booked the fill once, left the Canceled order canceled, or kept the replace in
+force. Nothing in the artifacts says so either: an empty `unexpected` list
+means that the broker received nothing it did not expect, not that your
+application handled the repeat. Check your application's own state.
+
+### Artifacts
+
+Only a scenario with `repeat_report` writes these; a scenario without one
+writes what it wrote before.
+
+- `events.jsonl`: `report_repeated` for each repeat handed to the session, with
+  the step and its label, the source step, its label and action, the MsgType,
+  the ExecID (null for an OrderCancelReject), the MsgSeqNum of the repeat and of
+  the first report, `poss_resend`, the hand-off and the stages
+  `business_transition: none`, `report_constructed: reused`,
+  `pre_send: identity_checked`, `submission: handed_to_session`,
+  `delivery: not_observed`. A repeat that was not sent gives
+  `repeat_not_sent`; one handed over without the confirmation above gives
+  `repeat_unconfirmed`.
+- `summary.json` → `repeats`: `planned` (the `repeat_report` steps), `sent`,
+  `not_sent`, `unconfirmed` and `not_reached`; the four add up to `planned`.
+  `scripts[].steps[]` of a repeat has a `repeat` object with the same fields as
+  below. The check `scenario.repeats_sent` is listed with the other checks.
+- `broker_state.json` → `orders[].repeats`: one entry per `repeat_report` step,
+  in order, with its `state`. The order's `trades`, `reports`, `exec_ids`,
+  `executions`, `versions` and `cancel_rejects` are what they would be without
+  the repeats: a repeat is a transmission, not an event of the book.
+- A BusinessMessageReject from your application whose reference is confirmed,
+  or a Session Reject whose RefSeqNum (45) and RefMsgType (372) both name a
+  message of the run, gets `transmission`: `kind` (`original` or
+  `application_replay`), `script`, `step` and `event_id`. A repeat and its
+  source carry the same ExecID; only the MsgSeqNum tells them apart.
+
+An excerpt from `broker_state.json` after `duplicate-partial-fill.json`: two
+trades and three reports, as without the repeat, and the repeat of step 1 (the
+fill, MsgSeqNum 3) sent as MsgSeqNum 4 under the same ExecID:
+
+```json
+{
+  "status": "Filled",
+  "cum_qty": 100,
+  "executions": 2,
+  "trades": [
+    { "event_id": 11, "exec_id": "SIM-EXEC-20261227191933006-2", "px": "100.00", "qty": 40 },
+    { "event_id": 13, "exec_id": "SIM-EXEC-20261227191933006-3", "px": "100.00", "qty": 60 }
+  ],
+  "repeats": [
+    { "step": 2, "label": "", "state": "sent", "msg_type": "8",
+      "exec_id": "SIM-EXEC-20261227191933006-2", "poss_resend": false,
+      "msg_seq_num": 4, "event_id": 12,
+      "source_step": 1, "source_label": "fill1", "source_action": "trade",
+      "source_msg_seq_num": 3, "source_event_id": 11 }
+  ]
+}
+```
+
+### Verdicts
+
+- PASS also needs every repeat the run reached to be sent as above
+  (`scenario.repeats_sent`).
+- A repeat that was not sent or not confirmed, for example because the session
+  had ended, makes the run an ERROR, as an unsent report does.
+- An `expect` that fails before a repeat is due ends its script there: the run
+  is FAIL, and the repeat is `not_reached`. A FAIL is never turned into a PASS
+  or an ERROR by a repeat that was not reached.
+- A run that ends before a repeat it should have sent (an `on_unexpected:
+  end_run` policy, a timeout, a disconnect) is never a PASS.
+- A BusinessMessageReject of a repeat is a warning, as for any other report.
+
+### Examples
+
+| File | The broker | Send | Check in your application |
+|---|---|---|---|
+| `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest @ 100.00 | a limit buy for 100 at 100.00 | Filled 100, two executions, not 140 |
+| `stale-cancel-reject-then-client-cancel.json` | refuses your cancel; while your replace is Pending Replace, sends that refusal again; confirms the replace; waits for a cancel | a limit buy for 100 at 100.00 (X), a cancel (Y), a replace to 101.00 (W), then a cancel | the order is held under W at 101.00 after Replaced; your last cancel names W in OrigClOrdID (41). A cancel that names X fails the run |
+
+In a test with the pytest helper, `connect`, `buy` and `wait_done` standing for
+your application's own code, as in the [helper's
+example](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/python/README.md):
+
+```python
+import json
+from decimal import Decimal
+
+def test_a_repeated_fill_is_booked_once(faulthex):
+    broker = faulthex("scenarios/duplicate-partial-fill.json")
+    with connect(broker.host, broker.port, broker.initiator, broker.broker_comp_id) as app:
+        app.buy("A1", "SYNX", "100", limit="100.00")
+        order = app.wait_done("A1")
+
+    # Your application's books: the test.
+    assert order.cum_qty == Decimal("100")
+    assert order.executions == 2
+
+    result = broker.wait()
+    result.require_pass()
+    state = json.loads((result.dir / "broker_state.json").read_text(encoding="utf-8"))
+    assert [r["state"] for r in state["orders"][0]["repeats"]] == ["sent"]
+```
+
+Without a helper, after the process has ended
+([From a test, without a helper](serve.md#from-a-test-without-a-helper)):
+
+```python
+with open(f"{run}/broker_state.json") as file:
+    order = json.load(file)["orders"][0]
+assert order["status"] == "Filled" and order["executions"] == 2
+assert [r["state"] for r in order["repeats"]] == ["sent"]
+```
+
+### Limits
+
+- A repeat sends a report of the same order that the broker already sent in
+  this run. It cannot change a field, leave a report out, or send a report the
+  broker never sent.
+- Session-level faults (gaps, resends with 43=Y, sequence resets) are not part
+  of it.
+- Whether your application received the repeat is not observed: `sent` is a
+  hand-off to the FIX session.
+
 ## Other messages
 
 - In a scenario without `expect`, a cancel request (F) or a cancel/replace
@@ -657,6 +864,7 @@ the helpers report it:
 | a second request while one is pending | refused (CxlRejReason 3); the verdict does not change | | it sent a second request before the first was resolved; the first goes on. A warning, unless another `expect` of the order is still to come |
 | the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; the lines under `What happened:` (`diagnosis`) name the field, `unmatched_orders` has every candidate |
 | a report could not be handed to the session | ERROR | `report_not_sent` | nothing about your client |
+| a `repeat_report` the run reached was not sent, or not confirmed | ERROR | how the run ended | nothing about your client; `summary.json` → `repeats` and the check `scenario.repeats_sent` say which |
 | a request after the end-of-run window | not part of the verdict | | with `await_initiator` it is answered and recorded; with `"logout": "broker"` it may be neither |
 
 ERROR outranks FAIL: an expectation can fail for a missing request only when
@@ -719,7 +927,11 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
   your initiator sent, with whether it could be tied to a report the broker
   sent (`reference`: `confirmed`, `conflicting` or `unknown`). Any of them
   adds a warning; none changes the scenario's result. See
-  [serve.md](serve.md#businessmessagerejects-from-your-initiator).
+  [serve.md](serve.md#businessmessagerejects-from-your-initiator). In a
+  scenario with `repeat_report`, a confirmed one also names the
+  `transmission` it refers to;
+- `repeats`, only in a scenario with `repeat_report`: see
+  [Repeating a report](#repeating-a-report).
 
 ## One scenario, several clients
 
@@ -747,3 +959,5 @@ client:
 - Idempotency covers one run: a repeated request is recognised within the
   run that received it, not across runs or processes.
 - One initiator, one session, loopback only.
+- `repeat_report` repeats reports of the broker's own; no omitted reports,
+  changed fields or session-level faults.
