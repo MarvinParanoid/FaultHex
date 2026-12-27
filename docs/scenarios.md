@@ -21,10 +21,10 @@ faulthex scenario validate new-partial-filled.json --config serve-scenario.json
 faulthex serve --config serve-scenario.json --scenario new-partial-filled.json --out run1
 ```
 
-The examples are in `examples/scenarios/` in the sources and in
-`share/doc/faulthex/examples/scenarios/` in a kit. `serve-scenario.json` is
-a configuration for them; change `listen_port`, `sender_comp_id` and
-`target_comp_id` to what your initiator uses.
+`faulthex` stands for the program you [built](quickstart.md#1-get-the-program);
+from another directory, use its path and the files' paths. In an automated test
+a helper starts it for you: see
+[quickstart.md](quickstart.md#5-write-an-automated-test).
 
 The configuration of the scenario profile names the profile only, and has
 three timeouts:
@@ -47,6 +47,34 @@ reported with its JSON path, for example
 matched order qty 100`. Exit codes: 0 valid (warnings may be printed), 2 a
 file cannot be read, 64 invalid. `faulthex serve --scenario` runs the same
 validation before it listens.
+
+## Examples
+
+The examples are in `examples/scenarios/` in the sources and in
+`share/doc/faulthex/examples/scenarios/` in a kit. `serve-scenario.json` is
+a configuration for them; change `listen_port`, `sender_comp_id` and
+`target_comp_id` to what your initiator uses. Take the one closest to your case
+and change it.
+
+| File | The broker | Send | Check in your application |
+|---|---|---|---|
+| `market-buy-fill.json` | fills in full at 100.00 | a market buy | Filled, one execution |
+| `limit-sell-fill.json` | fills in full at the order's limit | a limit sell | Filled at your limit price, position reduced |
+| `new-partial-filled.json` | fills 40 @ 100.00, then the rest @ 101.00 | an order for 100 | Filled 100, average 100.6, two executions |
+| `partials-different-prices.json` | fills three times 100, at 100.00, 100.01 and 100.02 | an order for 300 | Filled 300, average 100.01, three executions |
+| `explicit-reject.json` | rejects the order, with a text | any order | Rejected, nothing booked, the text kept. The run is a PASS |
+| `partial-then-venue-cancel.json` | fills 40 @ 10.00, then cancels the rest by itself | a limit buy for 100 | Canceled with 40 booked, and no second execution |
+| `new-hold.json` | acknowledges and never fills | any order, then your Logout | the order stays open; what your application does about it |
+| `delayed-execution.json` | fills 5 seconds after the acknowledgement | any order | the state in between, your own timeouts |
+| `two-sequential-orders.json` | fills the first order, fills 10 of the second and leaves it open | two orders, the second for more than 10 | the two orders do not mix |
+| `cross-sequence.json` | fills four orders in full | buy 100, buy 100, sell 50, sell 150 | the position after each fill; 0 at the end |
+| `fast-ci.json` | fills in full at 100.00 and waits for your Logout | any buy, then your Logout | Filled, one execution. For automated clients: see [Short runs in CI](#short-runs-in-ci) |
+
+There is no example file for an expiry; the step is
+[`{ "expire": {} }`](#steps), in the place of `cancel`.
+
+Four more, already set up for automated tests, are in the repository with
+[complete Go and Python tests](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
 
 ## The file
 
@@ -161,13 +189,16 @@ expects, does not need the window. `fast-ci.json` is written for it:
   BusinessMessageReject included. A client that has something to say about the
   last report has to say it before it logs out.
 
-Keep the default window for a client that does not log out by itself, or when
-you want to see what arrives late. With `"logout": "broker"` and a window of
-0, the broker logs out right after its last report, and a late reject may go
-unseen.
+The three ways to end a run:
+
+| `end` | Use it for | Cost |
+|---|---|---|
+| default: a window of 1000 ms, then the broker logs out | a client that does not log out by itself, or when you want to see what arrives late | a second per run |
+| `fast-ci.json`: window 0, `await_initiator` | an automated client that logs out once it has its reports | a client that forgets to log out waits for `timeouts_seconds.logout` |
+| window 0, `"logout": "broker"` | **avoid it in tests.** The broker logs out right after its last report | a Reject or BusinessMessageReject your client sends about that report may come too late to be seen |
 
 How long a whole run takes also depends on the client: some FIX engines act on
-a one-second timer of their own.
+a one-second timer of their own, and then `fast-ci.json` saves less.
 
 ## What the broker computes
 

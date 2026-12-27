@@ -20,6 +20,9 @@ reports happens in your process, where FaultHex cannot see it, so `serve`
 judges **the simulator** and reports the business outcome as
 **NOT EVALUATED**. See [Two verdicts](#two-verdicts).
 
+To script partial fills, rejects or several orders for automated tests, start with
+[quickstart.md](quickstart.md) and [scenarios.md](scenarios.md) instead.
+
 > Synthetic, local and trusted only. `serve` listens on the loopback address
 > and nowhere else. Use made-up identifiers, accounts and parties: everything
 > exchanged is stored in the run directory. There is no authentication and no
@@ -30,7 +33,7 @@ judges **the simulator** and reports the business outcome as
 From a build:
 
 ```bash
-./build/gcc/src/faulthex serve \
+./build/user-release/src/faulthex serve \
   --config examples/serve/new-then-fill.json \
   --out runs/serve-001
 ```

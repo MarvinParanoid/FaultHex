@@ -1,293 +1,236 @@
 # FaultHex
 
-**A local laboratory for reproducible testing of FIX 4.4 integrations.**
-FaultHex breaks a FIX session on purpose, in a precisely specified way, and
-then checks whether the application on the other side got the right answer,
-with recorded evidence for whatever it concludes. It can also act as a
-simulated broker for a FIX initiator you run yourself.
+**A scriptable FIX 4.4 broker for integration testing trading applications.**
 
-> **Alpha: 0.2.0-alpha.1.** For experiments on your own machine with synthetic
-> data. Not production software: no stability guarantee, no supported upgrade
-> path, no security review. See [Current limitations](#current-limitations).
+Define execution scenarios in JSON. Connect your real FIX client over TCP.
+Verify how your application handles fills, partial fills, rejections and
+cancellations.
 
-## What FaultHex does
+[![ci](https://github.com/MarvinParanoid/FaultHex/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MarvinParanoid/FaultHex/actions/workflows/ci.yml)
+[![helpers](https://github.com/MarvinParanoid/FaultHex/actions/workflows/helpers.yml/badge.svg?branch=main)](https://github.com/MarvinParanoid/FaultHex/actions/workflows/helpers.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-The interesting failures in electronic trading live between the FIX session
-layer and the application above it. A fill is lost and recovered by the
-engine's resend: does the application count it once? The counterparty reports
-the same execution twice, as two distinct messages the engine cannot filter:
-does the application book the trade twice?
+> **Status: alpha.** There is no binary release yet: [build it from
+> source](#install), on Linux or Windows. FIX 4.4 only, loopback only, synthetic
+> data only. See [Limitations](#limitations).
 
-FaultHex makes such a failure happen on demand and tells apart "the message
-never arrived" from "the message arrived and the application mishandled it".
+**Start here:** [Install](#install) · [Quickstart](docs/quickstart.md) ·
+[Go tests](helpers/go/README.md) · [pytest](helpers/python/README.md) ·
+[Example scenarios](docs/scenarios.md#examples) · [What PASS means](#what-pass-means)
 
-- **Built-in experiments** (`faulthex demo`). FaultHex runs both sides: a
-  client FIX engine with its own ledger, a TCP relay that injects one fault on
-  a frame you describe, and a simulated broker. It then judges the client
-  against business invariants, such as "every execution is counted once" and
-  "both ledgers agree".
-- **External initiator mode** (`faulthex serve`). FaultHex runs only the
-  simulated broker on `127.0.0.1`. Your own FIX 4.4 initiator logs on, sends
-  one order and receives the reports. FaultHex judges its own side, the
-  broker, with evidence. What your application did with the reports stays in
-  your process: that business outcome is reported as **not evaluated**.
+## What can I test?
 
-Every run writes a journal of what happened at each stage, the raw bytes
-exchanged, and a `summary.json` whose verdict cites the events behind every
-check.
+Your application is the FIX initiator; FaultHex is the broker it trades with.
+It needs no change to your application beyond the host, port and CompIDs it
+connects to. A scenario can make the broker:
 
-```mermaid
-flowchart LR
-  subgraph demo["faulthex demo"]
-    C[client engine + ledger] <-->|TCP| R[relay, one-shot fault] <-->|TCP| B1[simulated broker + ledger]
-  end
-  subgraph serve["faulthex serve"]
-    Y[your FIX 4.4 initiator] <-->|TCP 127.0.0.1| B2[simulated broker + ledger]
-  end
-  R --> J[(journal, raw wire bytes, summary.json)]
-  B2 --> J
+- fill an order at once, or in parts at different prices, with delays;
+- reject it, with a reason and a text;
+- cancel the rest of a partly filled order, or let it expire;
+- acknowledge it and then leave it working;
+- handle several orders in one session, each in its own way.
+
+## A scenario
+
+A buy order for 100 is acknowledged, then filled in two parts:
+
+```json
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-filled",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" } },
+        { "trade": { "qty": "rest", "px": "101.00" } }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}
 ```
 
-## Minimal example
+You write no FIX fields. FaultHex works out the ids, statuses, CumQty, LeavesQty
+and AvgPx; the last report here says Filled, CumQty 100, AvgPx 100.600000. The
+last two settings suit automated tests: end the run at an order the scenario
+does not expect, and as soon as the client logs out.
 
-From an extracted kit (see [Installation](#installation--building)):
+## A test
+
+With the Go helper; the [pytest one](helpers/python/README.md) works the same
+way. `connect`, `Buy`, `WaitDone` and `Close` stand for **your application's own
+code**:
+
+```go
+func TestPartialFills(t *testing.T) {
+	broker := faulthex.Start(t, "testdata/partial-then-filled.json")
+	app := connect(t, broker) // to broker.Host, broker.Port, with its CompIDs
+	app.Buy("A1", "SYNX", dec("100"))
+	order := app.WaitDone("A1", 5*time.Second)
+
+	// What your application made of the reports. Only your test can check this.
+	if order.Status != Filled || !order.CumQty.Equal(dec("100")) ||
+		!order.AvgPx.Equal(dec("100.6")) || order.Executions != 2 {
+		t.Errorf("order %+v", order)
+	}
+
+	app.Close()                    // logs out, which ends the scenario
+	broker.Wait(t).RequirePass(t)  // the broker's side went as scripted
+}
+```
+
+The helper finds the program, picks a free port, starts and stops the broker,
+and keeps the evidence of a failed test. Complete projects to copy from:
+[QuickFIX/Go](examples/integration/go) and [asyncfix](examples/integration/python).
+
+## Install
+
+There is nothing to download yet, so the first step is a build. On Linux you need
+Git, CMake ≥ 3.25, Ninja, and GCC ≥ 14 or Clang ≥ 19:
 
 ```bash
-faulthex-0.2.0-alpha.1/bin/faulthex demo baseline --out runs/baseline
-faulthex-0.2.0-alpha.1/bin/faulthex demo duplicate --client buggy --out runs/buggy
+git clone https://github.com/MarvinParanoid/FaultHex.git
+cd FaultHex
+cmake --preset user-release
+cmake --build --preset user-release
+export FAULTHEX_BIN="$PWD/build/user-release/src/faulthex"
 ```
 
-## Expected result
+If your default compiler is older, as on Ubuntu 24.04, install `g++-14` and run
+`export CC=gcc-14 CXX=g++-14` before the first `cmake`. The first `cmake`
+downloads the pinned dependencies. For Windows, see the
+[quickstart](docs/quickstart.md#windows-powershell).
 
-The baseline passes:
+Check that it works; no FIX client is needed for this:
 
-```
-faulthex 0.2.0-alpha.1 | scenario baseline | client healthy | timeout 60s
-  [ok] evidence  experiment.completed                     completed
-  [ok] evidence  wire.order_delivered                     NewOrderSingle frames forwarded c2b: 1
-  ...
-  [ok] invariant client.counts_execution_once             applied=1 executed_qty=40 leaves_qty=60 received_reports=1 unique_exec_ids=1
-  [ok] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=40 leaves=60
-  ...
-PASS: baseline: every invariant held
-artifacts: runs/baseline
+```bash
+"$FAULTHEX_BIN" --version                                  # faulthex 0.2.0-alpha.1
+"$FAULTHEX_BIN" demo baseline --out runs/baseline          # ends with PASS
 ```
 
-The client with a deliberate defect fails, exit code 1:
+`--out` names a new directory for each run.
 
+## Use it
+
+| Next step | Where |
+|---|---|
+| Connect your FIX client by hand, once | [Quickstart, step 4](docs/quickstart.md#4-connect-your-fix-client) |
+| Add an automated test | [Go](helpers/go/README.md) · [pytest](helpers/python/README.md) |
+| Find a scenario close to yours | [Example scenarios](docs/scenarios.md#examples) |
+| Run the tests in CI, in parallel, and keep evidence | [Daily use and CI](helpers/README.md#daily-use-and-ci) |
+| Something went wrong | [Troubleshooting](docs/quickstart.md#7-troubleshooting) |
+
+Other languages work too: `faulthex serve` is a program with an
+[exit code and JSON results](docs/serve.md#exit-codes-and-output).
+
+## Why not write a small FIX acceptor?
+
+With a custom FIX acceptor, your tests also have to maintain the broker's order
+state, execution arithmetic and message validation. FaultHex provides those
+behaviours as a reusable counterparty, and tells you when the scenario and your
+client disagree. Suppose the scenario expects an order for 100 and a bug makes
+your client send 7. With `"unmatched_orders": "end_run"` the test does not pass,
+and says why:
+
+```text
+An order did not match the scenario:
+  script o1: OrderQty expected 100, observed 7
+reason: ended_by_policy
 ```
-faulthex 0.2.0-alpha.1 | scenario duplicate | client buggy | timeout 60s
-  [ok] evidence  duplicate.is_a_new_application_message   seq 3 then 4, poss_dup false then false
-  [ok] evidence  application.report_received_twice        trade reports delivered: 2
-  [ok] invariant broker.executes_once                     executions=1 executed_qty=40 exec_ids=1
-  [XX] invariant client.counts_execution_once             applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
-  [XX] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=80 leaves=20
-  ...
-FAIL: duplicate: invariant client.counts_execution_once does not hold -- expected that the client application counted the execution exactly once; observed applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
-```
 
-This FAIL is the tool working. The broker reported one execution twice as two
-new application messages; the `buggy` client does not deduplicate on `ExecID`
-and books 80 instead of 40. Every evidence check held, so FaultHex can say the
-duplicate really reached the application, and the failure is the client's.
+What an unexpected order leads to depends on the
+[profile and its policies](docs/scenarios.md#scripts).
 
-## Demo scenarios
+## Two modes
 
-```
-faulthex demo <scenario> --out DIR [--client healthy|buggy] [--timeout SECONDS]
-```
+`faulthex serve` is the broker for **your** client. `faulthex demo` runs fixed
+experiments between FaultHex's own client and broker. Fault injection is in the
+demo only:
 
-| Scenario | What happens | Expected |
+| | `serve` | `demo` |
 |---|---|---|
-| `baseline` | an order is acknowledged and filled once; nothing is injected | PASS |
-| `recovery` | the fill is suppressed on the wire; QuickFIX's own resend recovers it | PASS |
-| `duplicate` | the same execution is reported twice, as two application messages | PASS |
-| `duplicate --client buggy` | the same, against a client that omits business deduplication | **FAIL** |
+| Your own FIX initiator | yes | no, the client is built in |
+| Order lifecycle | scripted in JSON | three fixed scenarios |
+| Several orders in a session | yes | no |
+| Partial fills | yes, any number and price | one fixed partial fill |
+| Reject, cancel by the broker, expire | yes | no |
+| Cancel or replace **requested by the client** | refused with an OrderCancelReject | no |
+| The same execution reported twice | no | yes |
+| A lost report, recovered by FIX resend | no | yes |
+| Checks the client's accounting | no, your test does | yes, of the built-in client |
+| Evidence as JSON | yes | yes |
 
-The two clients differ in one thing only: whether the application checks
-`ExecID` before applying an execution. [docs/architecture.md](docs/architecture.md)
-explains each scenario, how a recovery is proven step by step, and why a
-session retransmission and a business duplicate are different things.
+The demo shows what such a defect looks like: `demo duplicate --client buggy`
+reports one execution twice to a client that does not check `ExecID`. The client
+books 80 instead of 40, and the run ends with FAIL, as it should.
+[docs/architecture.md](docs/architecture.md) explains the experiments.
 
-## Running a local FIX broker
+## What PASS means
 
-```bash
-faulthex-0.2.0-alpha.1/bin/faulthex serve \
-  --config faulthex-0.2.0-alpha.1/share/doc/faulthex/examples/serve/new-then-fill.json \
-  --out runs/serve-001
-```
-
-```
-FaultHex
-Mode: serve
-Profile: new-then-fill
-
-Listening: 127.0.0.1:19876
-Waiting for FIX Logon
-```
-
-Point a FIX 4.4 initiator at `127.0.0.1:19876` as `SIM_INITIATOR`, with
-`SIM_BROKER` as its target. Log on with MsgSeqNum 1 (or `ResetSeqNumFlag=Y`
-and MsgSeqNum 1), send one NewOrderSingle (Buy, Market or Limit), and log out
-after the two reports:
-
-```
-your initiator  --- Logon ------------------------>  serve
-                --- NewOrderSingle (Buy 100) ----->
-                <-- ExecutionReport New  (39=0) ---
-                <-- ExecutionReport Filled (39=2) -   LastQty 100, CumQty 100,
-                --- Logout ----------------------->   LeavesQty 0, AvgPx 100.00
-```
-
-The configuration is a small, strict JSON file: CompIDs, port, accepted sides
-and order types, maximum quantity, fill price, timeouts. A second profile,
-`session-only`, executes nothing and checks session handling alone. Each run
-starts a fresh FIX session with sequence numbers at 1; a Logon that does not
-agree is refused, with the reason. Only the run's own first order is executed.
-
-[docs/quickstart.md](docs/quickstart.md) walks through it, and
-[docs/serve.md](docs/serve.md) is the reference: configuration, lifecycle,
-sequence policy, evidence and troubleshooting.
-
-## Evidence and verdicts
-
-Every run writes into `--out`:
-
-```
-summary.json   the verdict, and every check behind it with the events it cites
-events.jsonl   every evidence event, in order
-manifest.json  what was run, with the version and dependency pins
-wire.c2b.fix   raw bytes client -> broker (demo)
-wire.b2c.fix   raw bytes broker -> client (demo)
-quickfix/      the FIX engines' own stores and message logs
-```
-
-| Exit | Verdict | Meaning |
+| Exit | Verdict | `serve` with a scenario |
 |---|---|---|
-| 0 | PASS | every required piece of evidence was collected, and every invariant holds |
-| 1 | FAIL | every required piece of evidence was collected, and a business invariant is violated |
-| 2 | ERROR | the run could not establish what happened: a timeout, missing evidence, an I/O error |
-| 64 | usage | the command line, configuration or output directory is unusable |
+| 0 | PASS | the broker did every step of the scenario |
+| 1 | FAIL | the broker's own book broke a rule |
+| 2 | ERROR | the scenario did not finish: an unexpected order, no Logon, a timeout, a lost connection |
+| 64 | usage | the command line, a file or the output directory is unusable; nothing ran |
 
-Checks come in two kinds. An **evidence** check asserts something the run must
-have observed for its verdict to mean anything: the order crossed the wire,
-the fault fired, the journal was written completely. If one fails, the run is
-an ERROR. An **invariant** check asserts a business property, and if one fails
-the run is a FAIL. Missing evidence never becomes a PASS or a FAIL.
+**A PASS says nothing about your application's books.** These are four different
+statements, and FaultHex can make only the first two:
 
-What a verdict does **not** say:
+1. The scenario was completed.
+2. Each report was handed to a logged-on FIX session.
+3. Your client received it.
+4. Your client booked it correctly.
 
-- A `serve` PASS is about the simulated broker. `external_business` is
-  `not_evaluated`: FaultHex does not see, and does not confirm, the financial
-  state of your application.
-- A message handed to the FIX engine, or written to a socket, is not proof
-  that the other side processed it. Only a demo client's ledger is evidence of
-  application processing, and only in a demo.
-- `quickfix/` contains the exact FIX messages exchanged. Use synthetic data.
+So a test that only requires PASS is hollow: it stays green while your client
+books 60 of 100. Always check your application's own status, quantity and price.
 
-## Supported platforms
+Every run leaves its evidence in the `--out` directory: `summary.json` with the
+verdict and the reason, `events.jsonl` with every event, `broker_state.json` with
+the broker's book, and the FIX messages in `quickfix/`.
 
-| Platform | Build | Kit |
-|---|---|---|
-| Linux x86_64 | GCC ≥ 14 or Clang ≥ 19 (with libstdc++ from GCC ≥ 14), tested in CI on Ubuntu 24.04 | `faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz`: links the system's glibc and libstdc++ dynamically, so it needs versions at least as new as those it was built against; the release notes state them |
-| Windows x64 | Visual Studio 2022 17.14+ (MSVC 19.44 or newer), tested in CI on GitHub's `windows-2025` image, whose toolset changes over time | `faulthex-0.2.0-alpha.1-windows-x86_64.zip`: static C runtime, no redistributable needed |
+## Limitations
 
-`BUILD-INFO.txt` in a kit names the compiler and toolset that kit was built
-with.
-
-FIX 4.4 only, with the QuickFIX FIX 4.4 dictionary and validation always on.
-Loopback only.
-
-## Installation / building
-
-**From a kit:** extract the archive and run `bin/faulthex` from it. The kit
-can be moved as a whole; `faulthex` finds its dictionary relative to its own
-location. Verify the download first. A release has one `SHA256SUMS` for all
-its archives; `--ignore-missing` skips the ones you did not download:
-
-```bash
-sha256sum -c SHA256SUMS --ignore-missing
-```
-
-```powershell
-$Zip = 'faulthex-0.2.0-alpha.1-windows-x86_64.zip'
-$Expected = (Select-String -LiteralPath SHA256SUMS -SimpleMatch "  $Zip").Line.Split(' ')[0]
-(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -eq $Expected
-```
-
-The first prints the archive's name and `OK`, the second `True`. A matching
-sum means the archive is the one the sum was published for. It is not a
-signature: it does not prove who published it.
-
-**From source:**
-
-```bash
-cmake --preset gcc
-cmake --build --preset gcc
-ctest --preset gcc
-./build/gcc/src/faulthex demo baseline --out runs/baseline
-```
-
-On Windows, use the `msvc` preset from a Developer Command Prompt for x64.
-CMake fetches the pinned dependencies at configure time. Requirements, all
-presets, the test gates and how to build a distribution kit are in
-[docs/building.md](docs/building.md).
-
-## Current limitations
-
-- **Alpha.** Interfaces, configuration and artifact formats may change.
-- **FIX 4.4 only.** No other FIX version, no FIXT/FIX 5.0.
-- **`serve`:** one session per run. The `new-then-fill` profile takes one
-  order (Buy, Market or Limit) and fills it completely at a fixed price; the
-  `session-only` profile takes none. The `scenario` profile follows a script
-  (many orders, Buy and Sell, partial fills, rejects, venue cancels, delays)
-  but never cancels or replaces on request.
-- **`serve` does not evaluate your application's business state.** Its
-  verdict covers the simulated broker only.
-- **No idempotency across runs.** Each run starts a fresh FIX session and
-  remembers nothing from earlier runs. An order resent from an earlier run is
-  not executed; a fresh order that repeats an earlier `ClOrdID` is.
-- **`demo`:** three fixed scenarios against FaultHex's own client and broker;
-  no scenario language.
-- **Loopback only, no TLS, no authentication.** Run it in a trusted
-  environment. Both listeners bind `127.0.0.1` only (a FaultHex patch to
-  QuickFIX, which otherwise binds all interfaces). Nothing has had a security
-  review.
+- **Alpha.** Interfaces, scenario format and artifacts may change. No stability
+  guarantee, no security review; not production software.
+- **No download.** `0.2.0-alpha.1` is the version in the sources, not a release.
+  An archive named `faulthex-0.2.0-alpha.1-…` exists only if somebody
+  [packaged one](docs/building.md#distribution-kit). The number does not tell you
+  which features a build has either: pin a commit.
+- **FIX 4.4 only**, with the standard dictionary and validation always on. No
+  FIXT, no FIX 5.0.
+- **No cancel or replace on request.** The broker refuses such requests. It can
+  cancel an order by itself.
+- **No faults for your own client.** Duplicate and lost reports are demo-only.
+- **One session per run**, always new: your client must log on with MsgSeqNum 1.
+  Start several brokers for several sessions.
+- **Whole quantities, and prices with at most two decimals**: `100.0000` is refused.
+- **Loopback only, no TLS, no authentication.** Both listeners bind `127.0.0.1`.
+  Run it in a trusted environment.
 - **Synthetic data only.** The run directory keeps everything exchanged,
-  including QuickFIX's raw message logs.
-- **QuickFIX races internally.** The data races ThreadSanitizer reports inside
-  QuickFIX are not fixed; a teardown crash it caused is patched.
-- **Windows:** end a waiting `serve` with Ctrl+C or Ctrl+Break. Closing the
-  console window leaves it only the few seconds Windows allows, so its
-  artifacts and exit code are not guaranteed. Four journal tests that need
-  a POSIX FIFO are skipped on Windows.
-- **Linux kit:** built on one distribution; not a universal Linux binary.
+  including the raw FIX messages.
+- **Linux x86_64 and Windows x64.** The Go and Python helpers are tested on Linux
+  only. On Windows, stop a waiting broker with Ctrl+C, not by closing the console.
+- **Known QuickFIX data races** inside the FIX engine are not fixed; a teardown
+  crash they caused is patched.
 
 ## Documentation
 
-- [docs/quickstart.md](docs/quickstart.md): first runs from a kit, Linux and
-  Windows
-- [docs/serve.md](docs/serve.md): `faulthex serve` reference
-- [docs/scenarios.md](docs/scenarios.md): the `scenario` profile: scripted
-  broker behaviour, and short runs for automated clients
-- [helpers/](helpers/): FaultHex as the broker of a Go or pytest test, with
-  complete [examples](examples/integration/)
-- [docs/architecture.md](docs/architecture.md): how the experiments work, and
-  the evidence model
-- [docs/order-model.md](docs/order-model.md): order states, quantity
-  invariants, `AvgPx`
-- [docs/protocol-notes.md](docs/protocol-notes.md): the FIX 4.4 exchange as
-  observed, native retransmission versus duplicate reports
-- [docs/building.md](docs/building.md): building, testing, dependencies,
-  packaging
-- [CHANGELOG.md](CHANGELOG.md): changes between releases
-- [docs/adr/](docs/adr/): design decisions
-- [docs/M0-deviations.md](docs/M0-deviations.md),
-  [docs/M1-backlog.md](docs/M1-backlog.md): the engineering record of accepted
-  deviations and open findings
-- [docs/upstream/](docs/upstream/): QuickFIX defects reported upstream
-- [cmake/patches/quickfix/README.md](cmake/patches/quickfix/README.md): the
-  QuickFIX patch stack
+- [Quickstart](docs/quickstart.md): from the build to a first automated test
+- [Scenarios](docs/scenarios.md): examples and the reference of the format
+- [`faulthex serve`](docs/serve.md): session rules, configuration, evidence
+- [Helpers](helpers/README.md) for Go and pytest, with complete
+  [example projects](examples/integration/README.md)
+- [Building](docs/building.md): all presets, tests, dependencies, packaging
+- [CHANGELOG.md](CHANGELOG.md)
+
+Background: [architecture](docs/architecture.md),
+[order model](docs/order-model.md), [protocol notes](docs/protocol-notes.md),
+[design decisions](docs/adr/), [accepted deviations](docs/M0-deviations.md),
+[open findings](docs/M1-backlog.md), [QuickFIX patches](cmake/patches/quickfix/README.md)
+and [defects reported upstream](docs/upstream/).
 
 ## License
 
