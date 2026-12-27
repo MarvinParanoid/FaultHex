@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <format>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -116,13 +118,71 @@ const json &expectation(const json &summary, std::size_t i = 0) {
   return listed.at(i);
 }
 
+/// `End::await_initiator`: after the observation window the broker waits for
+/// the client's Logout instead of logging out itself. A test that sends a
+/// request after every script has settled needs it: with the broker's Logout,
+/// a request that reaches the broker after the window is not answered (F-M56),
+/// so the test would race the window.
+enum class End { broker, await_initiator };
+
 std::string scenario_one(std::string_view steps, std::string_view match = R"({ "qty": "100" })",
-                         int after_last_ms = 200) {
+                         int after_last_ms = 200, End end = End::broker) {
   return std::format(R"({{ "schema": "faulthex.scenario/1", "name": "m12-test",
     "orders": [ {{ "id": "o1", "match": {}, "steps": [ {} ] }} ],
-    "end": {{ "after_last_step_ms": {} }} }})",
-                     match, steps, after_last_ms);
+    "end": {{ "after_last_step_ms": {}{} }} }})",
+                     match, steps, after_last_ms,
+                     end == End::await_initiator ? R"(, "logout": "await_initiator")" : "");
 }
+
+/// What a test needs to tell apart why an expected answer did not come
+/// (F-M56): the answers the initiator holds, its session state, and -- after
+/// the run is finished -- the verdict, the termination and the run's own
+/// timeline of requests, rejects, the end window and the Logout. Synthetic
+/// identifiers only; no Text(58) is printed.
+std::string explain_missing_answer(ServeRun &run, SyntheticInitiator &initiator, std::size_t expected) {
+  std::string out = std::format("expected {} answers; ", expected);
+  const auto held = answers(initiator);
+  out += std::format("initiator holds {}: '{}'; logouts seen {}\n", held.size(), shape(held), initiator.logouts());
+  const auto &outcome = run.finish();
+  out += std::format("run status {}\n", experiment::to_string(outcome.status));
+  try {
+    const auto summary = read_json(run.out() / "summary.json");
+    out += std::format("termination {}\n", summary.at("termination").dump());
+    for (const auto &r : summary.at("requests").at("listed")) {
+      out += std::format("request {} at {} ms: route {}, decision {}\n", r.at("msg_type").dump(),
+                         r.at("received_ms").dump(), r.at("route").dump(), r.at("decision").dump());
+    }
+  } catch (const std::exception &e) {
+    out += std::format("summary.json unreadable: {}\n", e.what());
+  }
+  std::ifstream events(run.out() / "events.jsonl");
+  for (std::string line; std::getline(events, line);) {
+    const auto e = json::parse(line, nullptr, false);
+    if (e.is_discarded()) {
+      continue;
+    }
+    const auto type = e.value("type", std::string{});
+    static constexpr std::string_view kept[] = {
+        "report_sent", "expectation_activated", "request_received", "request_held", "cancel_reject_sent",
+        "expectation_met", "expectation_failed", "scenario_settled", "observation_window_elapsed",
+        "broker_logout_requested", "session_message", "session_closed"};
+    if (std::ranges::find(kept, type) != std::end(kept)) {
+      out += std::format("  {:>6} ms {}\n", e.value("elapsed_ms", -1), type);
+    }
+  }
+  return out;
+}
+
+/// wait_answers() for a step whose answer the test cannot do without: on a
+/// timeout the reason goes with the failed REQUIRE.
+#define REQUIRE_ANSWERS(run, initiator, n)                                                                   \
+  do {                                                                                                       \
+    const bool got_answers_ = wait_answers(*(initiator), (n));                                               \
+    if (!got_answers_) {                                                                                     \
+      UNSCOPED_INFO(explain_missing_answer((run), *(initiator), (n)));                                       \
+    }                                                                                                        \
+    REQUIRE(got_answers_);                                                                                   \
+  } while (false)
 
 } // namespace
 
@@ -443,7 +503,8 @@ TEST_CASE("interactive S28: repeated and competing cancels", "[serve][interactiv
                                { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
                                { "expect": { "request": "cancel", "within_ms": 10000 } },
                                { "pending_cancel": {} },
-                               { "accept_cancel": {}, "after_ms": 1500 })"));
+                               { "accept_cancel": {}, "after_ms": 1500 })",
+                            R"({ "qty": "100" })", 200, End::await_initiator));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(limit_order("SYN-28-A", "100", "100.00")));
   REQUIRE(wait_answers(*initiator, 2));
@@ -455,8 +516,11 @@ TEST_CASE("interactive S28: repeated and competing cancels", "[serve][interactiv
   REQUIRE(initiator->send(repeat));                                  // ignored
   REQUIRE(initiator->send(cancel_of("SYN-28-A", "SYN-28-C")));       // competing: 102=3
   REQUIRE(wait_answers(*initiator, 5));
-  REQUIRE(initiator->send(cancel_of("SYN-28-B", "SYN-28-D")));       // after Canceled: too late
-  REQUIRE(wait_answers(*initiator, 6));
+  // After Canceled: too late. The scenario has settled; the broker waits for
+  // the client's Logout, so the answer does not race the window (F-M56).
+  REQUIRE(initiator->send(cancel_of("SYN-28-B", "SYN-28-D")));
+  REQUIRE_ANSWERS(run, initiator, 6);
+  REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
   const auto ms = answers(*initiator);
@@ -546,15 +610,19 @@ TEST_CASE("interactive: a replace where a cancel was expected fails at once", "[
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
                scenario_one(R"({ "ack": {} },
                                { "expect": { "request": "cancel", "within_ms": 10000 } },
-                               { "accept_cancel": {} })"));
+                               { "accept_cancel": {} })",
+                            R"({ "qty": "100" })", 200, End::await_initiator));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(limit_order("SYN-MM-A", "100", "100.00")));
-  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE_ANSWERS(run, initiator, 1);
   REQUIRE(initiator->send(replace_of("SYN-MM-A", "SYN-MM-B", "100", "101.00")));
-  REQUIRE(wait_answers(*initiator, 2));
-  // A correct cancel afterwards does not undo the established failure.
+  REQUIRE_ANSWERS(run, initiator, 2);
+  // A correct cancel afterwards does not undo the established failure. The
+  // failure settles the scenario, so the broker waits for the client's Logout
+  // and the cancel is answered whenever it comes (F-M56).
   REQUIRE(initiator->send(cancel_of("SYN-MM-A", "SYN-MM-C")));
-  REQUIRE(wait_answers(*initiator, 3));
+  REQUIRE_ANSWERS(run, initiator, 3);
+  REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
   CHECK(shape(answers(*initiator)) == "8:0/0 9:r2/0 9:r99/0");
@@ -634,13 +702,14 @@ TEST_CASE("interactive: a cancel after the deadline does not rescue the expectat
                scenario_one(R"({ "ack": {} },
                                { "expect": { "request": "cancel", "within_ms": 300 } },
                                { "accept_cancel": {} })",
-                            R"({ "qty": "100" })", 1500));
+                            R"({ "qty": "100" })", 1500, End::await_initiator));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(limit_order("SYN-LT-A", "100", "100.00")));
   REQUIRE(wait_answers(*initiator, 1));
   REQUIRE(run.wait_printed("expectation failed"));
   REQUIRE(initiator->send(cancel_of("SYN-LT-A", "SYN-LT-B")));
-  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
   CHECK(shape(answers(*initiator)) == "8:0/0 9:r99/0");
@@ -653,12 +722,15 @@ TEST_CASE("interactive: a cancel after the deadline does not rescue the expectat
 // exactly as before.
 TEST_CASE("interactive: without expect a cancel request is answered as in M1.1", "[serve][interactive][m1.2]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
-               scenario_one(R"({ "ack": {} }, { "hold": {} })", R"({ "qty": "100" })", 1000));
+               scenario_one(R"({ "ack": {} }, { "hold": {} })", R"({ "qty": "100" })", 1000, End::await_initiator));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(limit_order("SYN-NE-A", "100", "100.00")));
   REQUIRE(wait_answers(*initiator, 1));
+  // The hold settles the scenario at once: the cancel must not race the
+  // window (F-M56).
   REQUIRE(initiator->send(cancel_of("SYN-NE-A", "SYN-NE-B")));
-  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
   const auto ms = answers(*initiator);
@@ -827,6 +899,87 @@ TEST_CASE("interactive: a step that no longer fits after an unpinned replace is 
   CHECK(summary.at("client_expectations").at("status") == "pass");
   const auto detail = summary.at("scripts").at(0).at("detail").get<std::string>();
   CHECK(detail.find("not_applicable_after_replace") != std::string::npos);
+}
+
+// F-M56: the mechanism behind the msvc-asan failure of 044fb32, made
+// deterministic. Once every script has settled, the broker keeps the session
+// for after_last_step_ms and then logs out; a request that reaches it after
+// that is not answered. With a window of 0 the window is over before the
+// client can even read the OrderCancelReject, so the correct cancel sent on
+// receipt of it gets no answer, whatever the timing. The old UC16 test sent
+// that cancel against a 200 ms window and waited for its answer.
+TEST_CASE("interactive F-M56: a request after the observation window is not answered",
+          "[serve][interactive][m1.2][f-m56]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })",
+                            R"({ "qty": "100" })", 0));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-W0-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 1);
+  REQUIRE(initiator->send(replace_of("SYN-W0-A", "SYN-W0-B", "100", "101.00")));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  // Whether this still reaches the broker depends on how far its Logout has
+  // got; either way it is past the window. Not REQUIREd for that reason.
+  const bool sent = initiator->send(cancel_of("SYN-W0-A", "SYN-W0-C"));
+  const auto &outcome = run.finish(); // the engine is stopped: no answer can follow
+  initiator->stop();
+  INFO("late cancel handed to the initiator's session: " << sent);
+  CHECK(shape(answers(*initiator)) == "8:0/0 9:r2/0"); // no third answer
+  CHECK(outcome.status == Status::fail);               // the proven mismatch stands
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(expectation(summary).at("result") == "mismatch");
+  CHECK(summary.at("termination").at("reason") == "broker_initiated_logout");
+  // Whether a late cancel is recorded anywhere is not asserted: today it is
+  // not (a request taken while the broker awaits its Logout answer is dropped
+  // unrecorded), and that is an open question for the owner, not a contract.
+}
+
+// F-M56 probe, not run by default: how long after the scenario settles does
+// the broker register the client's next request? The UC16 flow, with the
+// broker waiting for the client's Logout so that nothing races. A margin above
+// 200 ms on a platform is what made the old UC16 test lose its third answer
+// there. Run it explicitly, many times: faulthex_integration_tests
+// "[f-m56-probe]".
+TEST_CASE("interactive F-M56 probe: the client's next request after the scenario settles",
+          "[.][f-m56-probe]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })",
+                            R"({ "qty": "100" })", 200, End::await_initiator));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-PR-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 1);
+  REQUIRE(initiator->send(replace_of("SYN-PR-A", "SYN-PR-B", "100", "101.00")));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->send(cancel_of("SYN-PR-A", "SYN-PR-C")));
+  REQUIRE_ANSWERS(run, initiator, 3);
+  REQUIRE(initiator->logout(kTimeout));
+  run.finish();
+  initiator->stop();
+  std::int64_t settled = -1;
+  std::vector<std::int64_t> received;
+  std::ifstream events(run.out() / "events.jsonl");
+  for (std::string line; std::getline(events, line);) {
+    const auto e = json::parse(line, nullptr, false);
+    if (e.is_discarded()) {
+      continue;
+    }
+    const auto type = e.value("type", std::string{});
+    if (type == "scenario_settled" && settled < 0) {
+      settled = e.value("elapsed_ms", std::int64_t{-1});
+    } else if (type == "request_received") {
+      received.push_back(e.value("elapsed_ms", std::int64_t{-1}));
+    }
+  }
+  REQUIRE(settled >= 0);
+  REQUIRE(received.size() == 2);
+  const auto margin = received[1] - settled;
+  WARN("F-M56 probe: the cancel was registered " << margin
+                                                 << " ms after the scenario settled (the old test allowed 200 ms)");
+  CHECK(margin >= 0);
 }
 
 } // namespace faulthex::test
