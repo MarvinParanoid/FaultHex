@@ -21,8 +21,8 @@ cancellations.
 ## What can I test?
 
 Your application is the FIX initiator; FaultHex is the broker it trades with.
-It needs no change to your application beyond the host, port and CompIDs it
-connects to. A scenario can make the broker:
+Your application needs no change beyond the host, port and CompIDs it connects to,
+and a new FIX session for each run. A scenario can make the broker:
 
 - fill an order at once, or in parts at different prices, with delays;
 - reject it, with a reason and a text;
@@ -76,8 +76,8 @@ func TestPartialFills(t *testing.T) {
 		t.Errorf("order %+v", order)
 	}
 
-	app.Close()                    // logs out, which ends the scenario
-	broker.Wait(t).RequirePass(t)  // the broker's side went as scripted
+	app.Close()                   // logs out, which ends the scenario
+	broker.Wait(t).RequirePass(t) // the broker's side went as scripted
 }
 ```
 

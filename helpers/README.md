@@ -134,13 +134,13 @@ steps:
     env: { CC: gcc-14, CXX: g++-14 }
     run: |
       sudo apt-get update && sudo apt-get install -y ninja-build g++-14
-      git clone https://github.com/MarvinParanoid/FaultHex.git faulthex-src
-      git -C faulthex-src checkout "$FAULTHEX_COMMIT"
-      cd faulthex-src
+      git clone https://github.com/MarvinParanoid/FaultHex.git "$RUNNER_TEMP/faulthex-src"
+      cd "$RUNNER_TEMP/faulthex-src"
+      git checkout "$FAULTHEX_COMMIT"
       cmake -S . -B build/user -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DFAULTHEX_BUILD_TESTING=OFF -DFAULTHEX_WERROR=OFF
       cmake --build build/user --target faulthex
-      cmake --install build/user --component faulthex --prefix ../faulthex-kit
+      cmake --install build/user --component faulthex --prefix "$GITHUB_WORKSPACE/faulthex-kit"
   - run: go test ./...        # or: python -m pytest
     env:
       FAULTHEX_BIN: ${{ github.workspace }}/faulthex-kit/bin/faulthex
@@ -166,10 +166,10 @@ steps:
 
 The helpers need the `scenario` profile. It is not part of version 0.2.0-alpha.1,
 which has not been released either, so there is no kit to download:
-[build FaultHex](../docs/quickstart.md#1-get-the-program) from this repository. A build from `main`
-also reports `0.2.0-alpha.1`, so the version number does not tell you whether
-the profile is there. The helpers check the fields they read instead, and say so
-if a binary does not fit.
+[build FaultHex](../docs/quickstart.md#1-get-the-program) from this repository. A
+build from `main` also reports `0.2.0-alpha.1`, so the version number does not tell
+you whether the profile is there. The helpers check the fields they read instead,
+and say so if a binary does not fit.
 
 Tested on Linux x86_64 with FaultHex built from commit
 `7a8cbb832104698088f750d922f1451168db9f7b`.
