@@ -520,6 +520,9 @@ TEST_CASE("interactive S28: repeated and competing cancels", "[serve][interactiv
   // the client's Logout, so the answer does not race the window (F-M56).
   REQUIRE(initiator->send(cancel_of("SYN-28-B", "SYN-28-D")));
   REQUIRE_ANSWERS(run, initiator, 6);
+  // Log out once the window is over: a hold completes only if the session is
+  // still up at its end, and the initiator's Logout leaves on its own timer.
+  REQUIRE(run.wait_printed("waiting for the initiator's Logout"));
   REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
@@ -622,6 +625,9 @@ TEST_CASE("interactive: a replace where a cancel was expected fails at once", "[
   // and the cancel is answered whenever it comes (F-M56).
   REQUIRE(initiator->send(cancel_of("SYN-MM-A", "SYN-MM-C")));
   REQUIRE_ANSWERS(run, initiator, 3);
+  // Log out once the window is over: a hold completes only if the session is
+  // still up at its end, and the initiator's Logout leaves on its own timer.
+  REQUIRE(run.wait_printed("waiting for the initiator's Logout"));
   REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
@@ -735,6 +741,9 @@ TEST_CASE("interactive: a cancel after the deadline does not rescue the expectat
   REQUIRE(run.wait_printed("expectation failed"));
   REQUIRE(initiator->send(cancel_of("SYN-LT-A", "SYN-LT-B")));
   REQUIRE_ANSWERS(run, initiator, 2);
+  // Log out once the window is over: a hold completes only if the session is
+  // still up at its end, and the initiator's Logout leaves on its own timer.
+  REQUIRE(run.wait_printed("waiting for the initiator's Logout"));
   REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
@@ -756,6 +765,9 @@ TEST_CASE("interactive: without expect a cancel request is answered as in M1.1",
   // window (F-M56).
   REQUIRE(initiator->send(cancel_of("SYN-NE-A", "SYN-NE-B")));
   REQUIRE_ANSWERS(run, initiator, 2);
+  // Log out once the window is over: a hold completes only if the session is
+  // still up at its end, and the initiator's Logout leaves on its own timer.
+  REQUIRE(run.wait_printed("waiting for the initiator's Logout"));
   REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
@@ -982,6 +994,9 @@ TEST_CASE("interactive F-M56 probe: the client's next request after the scenario
   REQUIRE_ANSWERS(run, initiator, 2);
   REQUIRE(initiator->send(cancel_of("SYN-PR-A", "SYN-PR-C")));
   REQUIRE_ANSWERS(run, initiator, 3);
+  // Log out once the window is over: a hold completes only if the session is
+  // still up at its end, and the initiator's Logout leaves on its own timer.
+  REQUIRE(run.wait_printed("waiting for the initiator's Logout"));
   REQUIRE(initiator->logout(kTimeout));
   run.finish();
   initiator->stop();
