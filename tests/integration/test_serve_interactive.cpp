@@ -679,6 +679,32 @@ TEST_CASE("interactive: a disconnect during the expectation is an ERROR, not a F
   CHECK(summary.at("client_expectations").at("status") == "not_evaluated");
 }
 
+// M1.1-P integration: a stop (Ctrl+C, SIGTERM) while the expectation is
+// open. With patch 0007 the broker's Logout goes out at once; the open window
+// is still not evaluated, never not_received, and the artifacts are written.
+TEST_CASE("interactive: a stop during the expectation is an ERROR, not a FAIL",
+          "[serve][interactive][m1.2][f-m49]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-SP-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 1);
+  REQUIRE(run.wait_printed("expecting a cancel request")); // the window is open
+  run.request_stop();
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::error);
+  CHECK(outcome.termination == Termination::interrupted);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "error");
+  CHECK_FALSE(summary.contains("failure"));
+  CHECK(expectation(summary).at("result") == "not_evaluated");
+  CHECK(summary.at("client_expectations").at("status") == "not_evaluated");
+  CHECK(std::filesystem::exists(run.out() / "broker_state.json"));
+}
+
 // F-M49: a Logout while the expectation is open.
 TEST_CASE("interactive: a Logout during the expectation is an ERROR", "[serve][interactive][m1.2][f-m49]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
