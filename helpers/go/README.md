@@ -59,14 +59,14 @@ The helper is a Go module of its own inside this repository, without version tag
 Name a commit:
 
 ```bash
-go get github.com/MarvinParanoid/FaultHex/helpers/go@f923cbd81e80
+go get github.com/MarvinParanoid/FaultHex/helpers/go@af3d57de3cd5
 ```
 
 ```go
 import faulthex "github.com/MarvinParanoid/FaultHex/helpers/go"
 ```
 
-`go.mod` then records that commit, as `v0.0.0-…-f923cbd81e80`. This gets the
+`go.mod` then records that commit, as `v0.0.0-…-af3d57de3cd5`. This gets the
 helper only, not the program: build FaultHex from the same commit or a later one.
 
 ## Your client's side
@@ -117,11 +117,11 @@ The output has the reason and the evidence's path:
 
 ```text
 FaultHex scenario: ERROR
-  serve: no verdict -- could not establish that every script of the scenario was bound to an order and completed; ...
+  serve: no verdict -- An order did not match the scenario: script o1: OrderQty (38) expected 100, observed 7
   An order did not match the scenario:
-    script o1: OrderQty expected 100, observed 7
+    script o1: OrderQty (38) expected 100, observed 7
   reason: ended_by_policy
-  evidence: /tmp/faulthex-TestFilled-707931707/1/run
+  evidence: /tmp/faulthex-TestFilled-707931707/run
 ```
 
 `summary.json` there explains the verdict, `events.jsonl` has every event, and
@@ -130,8 +130,8 @@ only your own assertion failed. To choose the place and keep every run, set
 `FAULTHEX_RUNS` or `Options.Dir`; see
 [daily use and CI](../README.md#daily-use-and-ci).
 
-The first sentence is formal: an ERROR here means that the scenario did not finish,
-not that FaultHex is broken. The cause is in the lines below it.
+An ERROR here means that the scenario did not finish, not that FaultHex is broken.
+The lines between the summary and the reason are FaultHex's own diagnosis.
 
 Without the binary the test fails at once:
 `FaultHex not found: set FAULTHEX_BIN to its binary, or add its directory to PATH`.

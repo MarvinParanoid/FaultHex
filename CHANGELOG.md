@@ -10,6 +10,20 @@ Not part of 0.2.0-alpha.1.
 
 ### Added
 
+- **`"listen_port": 0` in every `serve` profile** takes any free loopback port. A
+  port taken between the choice and the bind is replaced by another, up to eight
+  times, before the run is ready. A fixed port behaves as before.
+- **`ready.json`** (`faulthex.ready/1`): address, port and CompIDs, written whole
+  when the broker listens and before the line `Listening:`, which is unchanged. It
+  never replaces a file; if it cannot be written, the run ends as an ERROR and does
+  not say that it listens.
+- **The requested and the effective port** in `manifest.json` and `summary.json`,
+  next to the existing keys.
+- **`What happened:` in the terminal, `diagnosis` in `summary.json`** now also
+  explain an order that matched no script, field by field, a run that ended before
+  its FIX session, and an expectation cut short. `summary.json` →
+  `session.arrivals` counts the FIX messages that reached the FIX engine, for this
+  session and for none, and names the identifiers that differed, not their values.
 - **Cancel and replace on request in the `scenario` profile.** Seven new
   steps in `faulthex.scenario/1`: `expect` (a mandatory OrderCancelRequest or
   OrderCancelReplaceRequest about the order, within a window, optionally with
@@ -80,6 +94,15 @@ Not part of 0.2.0-alpha.1.
 
 ### Changed
 
+- **A Logon timeout no longer says that no Logon came.** The FIX engine can drop one
+  without telling the broker, so the message is now "No FIX session was established
+  before the Logon timeout", with what was expected and what arrived. Termination,
+  verdict and exit code are unchanged.
+- **A wrong `serve` or `scenario` command line** prints a short message that points to
+  `--help`, not the whole help text. Exit code 64, as before.
+- **The test helpers leave the port to FaultHex** and print its diagnosis. Their
+  interface is unchanged; the evidence is in `<directory>/run`, no longer in
+  `<directory>/1/run`. They need a FaultHex with `listen_port` 0, or a given port.
 - **The documentation starts from what you can use FaultHex for**: a scripted
   broker for tests of your own FIX client. README and quickstart begin with a
   build from source, as there is no binary release, and lead to a first automated

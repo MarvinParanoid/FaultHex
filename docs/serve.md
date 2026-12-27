@@ -97,7 +97,7 @@ required, unknown keys are refused, every value has exactly one type, and a
 mistake is reported with the parameter it is in:
 
 ```
-faulthex serve: configuration cfg.json: session.listen_port must be between 1 and 65535
+faulthex serve: configuration cfg.json: session.listen_port must be between 0 and 65535
 ```
 
 Decimal values are strings, so they convert exactly.
@@ -134,7 +134,7 @@ Decimal values are strings, so they convert exactly.
 | `session.begin_string` | `"FIX.4.4"`; nothing else is supported |
 | `session.sender_comp_id` | the simulated broker's CompID; 1–32 characters of `A-Z a-z 0-9 _ . -` |
 | `session.target_comp_id` | your initiator's CompID; same rules, and different from the sender |
-| `session.listen_port` | 1–65535, on `127.0.0.1` only |
+| `session.listen_port` | 1–65535: this port, or the run fails. `0`: any free port, see [The port and readiness](#the-port-and-readiness). Always on `127.0.0.1` |
 | `session.allow_user_defined_fields` | `true`: user-defined tags (5000 and above) are accepted without dictionary entries. `false`: an order carrying one is rejected at session level (`35=3`) |
 | `session.check_latency` | QuickFIX's `SendingTime` accuracy check (default tolerance 120 s) |
 | `profile.name` | `"new-then-fill"` here; `"session-only"` takes a different `profile` object (see below) |
@@ -430,8 +430,9 @@ Two kinds of Logon never reach the policy:
   QuickFIX's Logout text as the detail. The Logon's own values are then
   `unavailable`, not invented.
 - **CompIDs or BeginString that do not match the configuration.** QuickFIX
-  closes the connection without telling the broker. The run sees no Logon
-  and ends with `logon_timeout`, as before.
+  closes the connection without telling the broker. The run ends with
+  `logon_timeout` and names the identifiers that differ; see
+  [When no session was established](#when-no-session-was-established).
 
 A refused Logon is answered with one Logout (`35=5`), MsgSeqNum 1, whose
 `Text` (`58`) is QuickFIX's `Rejected Logon Attempt: ` followed by the
@@ -451,14 +452,34 @@ established (`session_ended_by: never_established`), so nothing can have
 been executed. Every profile behaves the same: in `session-only` the hold
 never starts, in `scenario` no script runs and the broker's book stays empty.
 
-A refused Logon is not the same as no Logon. `logon_timeout` means the run
-saw no Logon decision at all within `timeouts_seconds.logon`: nobody
-connected, a connection sent nothing, it closed before logging on, or
-QuickFIX dropped it for unknown CompIDs (below). `logon_rejected` means a
+A refused Logon is not the same as no session. `logon_timeout` means that no
+Logon was decided on within `timeouts_seconds.logon`: nobody connected, a
+connection sent nothing, it closed before logging on, or QuickFIX dropped its
+Logon by itself. `logon_rejected` means a
 Logon arrived and was refused; the run does not wait out the logon timeout
 after it. A Logon that was accepted stays accepted, even if the connection
 drops at once and a later Logon is refused: that run ends as a session that
 was lost, not as a refused one.
+
+### When no session was established
+
+The terminal and `summary.json` → `diagnosis` then say what is known. After a
+Logon with another SenderCompID, for example:
+
+```
+What happened:
+  No FIX session was established before the Logon timeout. Check the FIX engine logs for additional diagnostics.
+  Expected from the client: FIX.4.4, SenderCompID SIM_INITIATOR, TargetCompID SIM_BROKER, on 127.0.0.1:49152
+  A FIX message arrived for another session: not the expected SenderCompID (49)
+```
+
+The last line is one of these, from `summary.json` → `session.arrivals`:
+
+| Last line | Observed |
+|---|---|
+| `A FIX message arrived for another session: not the expected ...` | a message whose BeginString or CompIDs are not the configured ones. Which ones differ is named; the values are not |
+| `A FIX message for this session arrived, but the FIX engine did not accept it as a Logon` | for example a SendingTime that is malformed or far from this machine's clock. The reason is in `quickfix/log/` |
+| `Check that the client connects to this address ...` | no complete FIX message was seen. That is not proof that nobody connected: a connection that sent nothing, or did not begin with a Logon, is not counted |
 
 ### Reset semantics
 
@@ -704,6 +725,92 @@ serve: the simulator completed new-then-fill (ended by initiator_logout)
 Artifacts: runs/serve-001
 ```
 
+## The port and readiness
+
+A person connecting by hand wants a fixed port. A test wants any free one:
+
+```json
+"listen_port": 0
+```
+
+The operating system names a free port and FaultHex binds it. If another process
+takes it in between, FaultHex tries the next one, up to eight times. All of this
+is over before the run is ready; a run never changes its port later, and never
+starts a scenario again. A fixed port is tried once and never replaced: if it is
+taken, the run ends with exit code 2 and says so.
+
+When the broker accepts connections, FaultHex does two things, in this order:
+
+1. It writes `ready.json` into the output directory:
+
+   ```json
+   {
+     "schema": "faulthex.ready/1",
+     "address": "127.0.0.1",
+     "port": 49152,
+     "broker_comp_id": "SIM_BROKER",
+     "initiator_comp_id": "SIM_INITIATOR"
+   }
+   ```
+
+2. It prints one line, `Listening: 127.0.0.1:49152`, and flushes it, also into a
+   file or a pipe.
+
+Either is the signal to connect; no pause is needed after it. If the run cannot
+listen or cannot write `ready.json`, there is no `Listening` line, and the run
+ends with exit code 2.
+
+- **Ready is not logged on.** Nobody has connected yet. Whether a session came
+  about is in the result.
+- **`ready.json` appears whole or not at all**, and never replaces a file. It
+  stays after the run, as evidence that the run became ready. It does not say that
+  the process still lives: watch the process too.
+- **Wait for a signal of your own process.** A run into a used directory is
+  refused, but an earlier run's `ready.json` is still there. Read the line from
+  the process you started, or give `--out` a directory you have just made. Do not
+  probe the port: somebody else may be listening on it.
+
+`config.json` keeps the 0 you asked for. The port in use is in `ready.json`, in
+`manifest.json` → `listen` (`requested_port`, `effective_port`, `attempts`) and in
+`summary.json` → `session` (`requested_listen_port`, `effective_listen_port`). The
+older `port` and `listen_port` there hold the port in use, or, if the run never
+listened, the one that was asked for.
+
+### From a test, without a helper
+
+There are [helpers for Go and
+pytest](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md).
+From anything else that can start a process, the whole of it is this, here in plain
+Python:
+
+```python
+import json, os, subprocess
+
+run = "runs/test-1"  # a new directory for each run
+broker = subprocess.Popen(
+    [os.environ["FAULTHEX_BIN"], "serve", "--config", "serve.json", "--scenario", "filled.json", "--out", run],
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+output = ""
+for line in broker.stdout:
+    output += line
+    if line.startswith("Listening: "):
+        break
+else:
+    raise SystemExit(output)  # it ended before it listened, and says why
+
+port = int(line.rsplit(":", 1)[1])
+# connect your client to 127.0.0.1:port; let it trade and log out; check its own state
+
+broker.communicate(timeout=60)  # above the time limits in serve.json
+with open(f"{run}/summary.json") as file:
+    summary = json.load(file)
+assert broker.returncode == 0, [summary["summary"], *summary.get("diagnosis", [])]
+```
+
+If your test fails first, end the process with SIGTERM or Ctrl+C: it then writes
+its evidence, with termination `interrupted`. A process that is killed writes no
+`summary.json`.
+
 ## Two verdicts
 
 **Simulator result** is about FaultHex. PASS means that the broker listened,
@@ -754,10 +861,11 @@ it, and the second is refused before it listens.
 
 | File | Content |
 |------|---------|
+| `ready.json` | the address, port and CompIDs of a run that became ready; see [The port and readiness](#the-port-and-readiness) |
 | `config.json` | the configuration as understood, normalised |
-| `manifest.json` | `mode: serve`, the profile, the configuration's file name (not its path), the listen address, the pinned dependencies and the QuickFIX patch stack, the dictionary |
+| `manifest.json` | `mode: serve`, the profile, the configuration's file name (not its path), the listen address with the requested and the effective port, the pinned dependencies and the QuickFIX patch stack, the dictionary |
 | `events.jsonl` | every step as a numbered event (see below) |
-| `summary.json` | the verdicts; `termination` (`reason`, `session_ended_by`); `lifecycle`; `evidence.completeness`; the session (Logon details, `counters` and `sequence`); the order as received with its `structure`, `order_id`, `origin` and `origin_detail`; `later_orders`; `orders_outside_run_session`; `refusal`; `hold`; `mandatory_reports` (ExecID and hand-off of New and Filled); every report issued with all its quantities and prices; the broker ledger; `text_encoding`; the warnings; every check with the events backing it |
+| `summary.json` | the verdicts; `diagnosis`, the lines printed under `What happened:`, if there is something to explain; `termination` (`reason`, `session_ended_by`); `lifecycle`; `evidence.completeness`; the session (Logon details, `counters`, `sequence` and `arrivals`); the order as received with its `structure`, `order_id`, `origin` and `origin_detail`; `later_orders`; `orders_outside_run_session`; `refusal`; `hold`; `mandatory_reports` (ExecID and hand-off of New and Filled); every report issued with all its quantities and prices; the broker ledger; `text_encoding`; the warnings; every check with the events backing it |
 | `quickfix/` | the acceptor's own store and logs: the exact FIX messages exchanged |
 
 ### What the artifacts contain, and what they do not
@@ -793,7 +901,8 @@ exact wire exchange. Treat a run directory as containing everything your
 initiator sent, and send only synthetic data.
 
 Events, in the order a run can record them: `serve_initializing`,
-`listening` or `listen_failed`, `state_changed` (every transition),
+`port_taken` (an automatic port that was taken before it was bound),
+`listening` or `listen_failed`, `ready_failed`, `state_changed` (every transition),
 `session_established`, `logon_timeout`, `logon_rejected`, `order_received`,
 `order_origin_unconfirmed`,
 `order_accepted` or `order_not_accepted`, `profile_violation`,
@@ -854,7 +963,7 @@ The checks:
 
 | Check | Kind | Holds when |
 |-------|------|------------|
-| `serve.listening` | evidence | the acceptor bound the configured port |
+| `serve.listening` | evidence | the acceptor bound the configured port, or a free one for port 0, and `ready.json` was written |
 | `session.sequence_policy` | evidence | the run's first Logon agreed with the new session state (present when a Logon was decided on) |
 | `serve.session_established` | evidence | the configured initiator logged on |
 | `serve.order_received` | evidence | a NewOrderSingle reached the broker |
@@ -921,9 +1030,10 @@ Of the two profiles described here; the `scenario` profile has
 
 | Symptom | Likely cause |
 |---------|--------------|
-| `cannot listen on 127.0.0.1:PORT` | the port is in use; choose another `listen_port` |
+| `cannot listen on 127.0.0.1:PORT` | the port is in use; stop the other process, choose another `listen_port`, or use 0 |
+| `ready.json could not be written` | the output directory is not writable, the disk is full, or another program put a file of that name there |
 | exit 64, `already exists and is not empty` | `--out` names a previous run; choose a new directory |
-| `logon_timeout` although the initiator connected | CompIDs or BeginString differ from the configuration: QuickFIX drops a Logon for an unknown session before the broker hears of it. See `quickfix/log/GLOBAL.event.current.log` |
+| `logon_timeout` although the initiator connected | the lines under `What happened:` name CompIDs or a BeginString that differ, or say that QuickFIX dropped the Logon; then `quickfix/log/` has the reason. See [When no session was established](#when-no-session-was-established) |
 | `logon_rejected`, `MsgSeqNum N does not match the expected 1` | the initiator's store continues from an earlier session. Clear it, or reset on Logon (`ResetOnLogon=Y`, or `141=Y` with `34=1`). `summary.json` → `session.sequence` has the numbers |
 | `logon_rejected`, `ResetSeqNumFlag=Y requires MsgSeqNum 1` | the initiator sends the reset flag but keeps its old MsgSeqNum; a reset Logon must carry `34=1` |
 | `logon_rejected`, `next_expected_mismatch`, `NextExpectedMsgSeqNum 2 does not match the broker's next MsgSeqNum 1` | the initiator's Logon carries `789` one above the broker's next outgoing number. On a fresh session that number is 1. Some initiators send 2 there when told to send NextExpectedMsgSeqNum; that is the initiator's setting to check |

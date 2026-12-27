@@ -21,8 +21,8 @@ projects with a real client: [QuickFIX/Go](../examples/integration/go) and
 ## What a helper does
 
 - finds the binary: the path you give, then `FAULTHEX_BIN`, then `PATH`;
-- writes the configuration, picks a free port, starts `faulthex serve`, and
-  returns once FaultHex reports that it listens;
+- writes the configuration, starts `faulthex serve` on any free port, and returns
+  once that process says that it listens, with the port it names;
 - waits for the end and checks `summary.json` against the exit code;
 - stops its own process if the test fails early or a time limit passes;
 - keeps the evidence of a failed test and prints where it is.
@@ -156,7 +156,7 @@ the evidence when a test fails. For GitHub Actions:
 
 ```yaml
 env:
-  FAULTHEX_COMMIT: f923cbd81e80c84130b1abe53e0e51d49081f00c   # the one you tested with
+  FAULTHEX_COMMIT: af3d57de3cd5b54faa5808b152646dd1d4498086   # the one you tested with
 steps:
   - uses: actions/checkout@v4
   - uses: actions/cache@v4
@@ -187,12 +187,12 @@ steps:
 ## Limits
 
 - One broker takes one FIX session. Start several brokers for several sessions.
-- A free port is picked before FaultHex binds it. If another process takes it in
-  between, the helper tries another port, up to five times. A port you gave is
-  never replaced.
-- If the test process is killed, the broker is not stopped at once: before a
-  Logon it ends at the Logon timeout, after it when the connection breaks.
-- The hint about CompIDs comes from FIX engine log text and is only a hint.
+- A port you gave is never replaced by another. The helper starts FaultHex once and
+  never repeats a run.
+- If the test process is killed, no cleanup runs and the broker is not stopped at
+  once: before a Logon it ends at the Logon timeout (20 seconds unless you set
+  another), after it when the connection breaks. A failed assertion, an exception
+  or a panic does stop it.
 - On Windows a broker that has to be stopped is killed, so its `summary.json`
   is missing. The helpers' tests run on Linux; Windows has not been tested yet.
 
@@ -205,5 +205,12 @@ build from `main` also reports `0.2.0-alpha.1`, so the version number does not t
 you whether the profile is there. The helpers check the fields they read instead,
 and say so if a binary does not fit.
 
+| | FaultHex with `listen_port` 0 and `ready.json` | FaultHex before that |
+|---|---|---|
+| These helpers | yes | only with a port you give; otherwise the test fails and says that FaultHex is older than the helper |
+| Helpers copied before that | yes, some explanations are printed twice | yes |
+
+So update the program first, or both together.
+
 Tested on Linux x86_64 with FaultHex built from commit
-`7a8cbb832104698088f750d922f1451168db9f7b`.
+`af3d57de3cd5b54faa5808b152646dd1d4498086`.

@@ -21,8 +21,10 @@ cancellations, and whether it cancels or replaces its orders when it should.
 ## What can I test?
 
 Your application is the FIX initiator; FaultHex is the broker it trades with.
-Your application needs no change beyond the host, port and CompIDs it connects to,
-and a new FIX session for each run. A scenario can make the broker:
+If your application speaks standard FIX 4.4, it usually needs no change beyond the
+host, port and CompIDs it connects to, and a new FIX session for each run. A client
+written for one venue's dialect may need more: messages are checked against the
+standard dictionary, and prices have at most two decimals. A scenario can make the broker:
 
 - fill an order at once, or in parts at different prices, with delays;
 - reject it, with a reason and a text;
@@ -84,7 +86,7 @@ func TestPartialFills(t *testing.T) {
 }
 ```
 
-The helper finds the program, picks a free port, starts and stops the broker,
+The helper finds the program, starts and stops the broker on a free port,
 and keeps the evidence of a failed test. Complete projects to copy from:
 [QuickFIX/Go](examples/integration/go) and [asyncfix](examples/integration/python).
 
@@ -147,7 +149,12 @@ Check that it works; no FIX client is needed for this:
 "$FAULTHEX_BIN" demo baseline --out runs/baseline          # ends with PASS
 ```
 
-`--out` names a new directory for each run.
+`--out` names a new directory for each run. With Go 1.23 or later you can also run
+the tests of a small QuickFIX/Go application against it:
+
+```bash
+(cd examples/integration/go && go test -v ./...)
+```
 
 ## Use it
 
@@ -160,8 +167,10 @@ Check that it works; no FIX client is needed for this:
 | Run the tests in CI, in parallel, and keep evidence | [Daily use and CI](helpers/README.md#daily-use-and-ci) |
 | Something went wrong | [Troubleshooting](docs/quickstart.md#7-troubleshooting) |
 
-Other languages work too: `faulthex serve` is a program with an
-[exit code and JSON results](docs/serve.md#exit-codes-and-output).
+Other languages work too: `faulthex serve` is a program that picks a free port, says
+[when it is ready](docs/serve.md#the-port-and-readiness), and ends with an
+[exit code and JSON results](docs/serve.md#exit-codes-and-output). A test
+[without a helper](docs/serve.md#from-a-test-without-a-helper) is about twenty lines.
 
 ## Why not write a small FIX acceptor?
 
@@ -174,7 +183,7 @@ and says why:
 
 ```text
 An order did not match the scenario:
-  script o1: OrderQty expected 100, observed 7
+  script o1: OrderQty (38) expected 100, observed 7
 reason: ended_by_policy
 ```
 
@@ -192,7 +201,7 @@ demo only:
 | Your own FIX initiator | yes | no, the client is built in |
 | Order lifecycle | scripted in JSON | three fixed scenarios |
 | Several orders in a session | yes | no |
-| Partial fills | yes, any number and price | one fixed partial fill |
+| Partial fills | yes, any number, at prices with up to two decimals | one fixed partial fill |
 | Reject, cancel by the broker, expire | yes | no |
 | Cancel or replace **requested by the client** | yes, as the scenario says (`expect`); otherwise refused with an OrderCancelReject | no |
 | The same execution reported twice | no | yes |

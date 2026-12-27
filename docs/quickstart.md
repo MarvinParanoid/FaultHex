@@ -193,7 +193,9 @@ Now start your client with these settings:
 | HeartBtInt | any usual value, such as 30 |
 | Dictionary | standard FIX 4.4. The broker validates what it receives |
 
-To use other CompIDs or another port, copy `serve-scenario.json` and change it.
+To use other CompIDs or another port, copy `serve-scenario.json` and change it. With
+`"listen_port": 0` the broker takes any free port and names it in the line
+`Listening:`.
 
 Let the client:
 
@@ -242,8 +244,10 @@ You write a scenario, the few lines that point your client at the broker, and th
 assertions about your application's state. A further case is another JSON file and
 a line in a table of tests; FaultHex is not rebuilt.
 
-In another language, start `faulthex serve` yourself, wait for the line
-`Listening: 127.0.0.1:PORT`, and check the exit code and `summary.json`.
+In another language, start `faulthex serve` yourself with `"listen_port": 0`, take the
+port from the line `Listening: 127.0.0.1:PORT`, and check the exit code and
+`summary.json`: [a complete example](serve.md#from-a-test-without-a-helper) has
+about twenty lines.
 
 ### Test your client's cancel behaviour
 
@@ -320,14 +324,19 @@ quantity: see [scenarios.md](scenarios.md#examples). The reference is
 
 **ERROR does not mean that FaultHex is broken.** When a client sends an order the
 scenario does not expect, the scenario cannot finish, and that is an ERROR too.
-The sentence `no verdict -- could not establish that ...` is formal. The cause is in
-the lines `Termination:` and `Warning:`, and in `summary.json`:
+The cause is in the lines under `What happened:`, which are also `diagnosis` in
+`summary.json` and in the helpers' output. For an order the scenario did not
+expect:
 
-- an order the scenario did not expect: `unmatched_orders` → `listed` →
-  `candidates` → `mismatches` has the field, the expected and the observed value.
-  The helpers print it: `script o1: OrderQty expected 100, observed 7`;
-- a message the FIX engine refused: `session` → `session_rejects`;
-- a refused Logon: `session` → `sequence`.
+```text
+What happened:
+  An order did not match the scenario:
+    script o1: OrderQty (38) expected 100, observed 7
+```
+
+More detail is in `summary.json`: `unmatched_orders` for such an order, `session` →
+`session_rejects` for a message the FIX engine refused, `session` → `sequence` for a
+refused Logon.
 
 **PASS is about the broker, and about the requests the scenario expects.** It
 does not prove that your client received, processed or booked every report
@@ -342,6 +351,7 @@ The run directory, `serve-001` above, holds:
 | `summary.json` | the verdict, every check, `termination.reason`, orders that did not match, rejects; with `expect`, `client_expectations` and `requests` |
 | `events.jsonl` | every event, in order |
 | `broker_state.json` | the broker's book at the end: quantities, AvgPx, trades, versions of a replaced order, OrderCancelRejects ([fields](scenarios.md#the-brokers-book-broker_statejson)) |
+| `ready.json` | the address, port and CompIDs, written when the broker listened |
 | `manifest.json` | what was run, with version and dependency pins |
 | `quickfix/log/` | the FIX messages and the FIX engine's own log |
 
@@ -353,12 +363,12 @@ synthetic data only.
 | Symptom | Possible cause | What to do |
 |---|---|---|
 | Your client: connection refused | the broker is not running yet, has already ended, or listens on another port | connect after the line `Listening:`; compare the port. One run takes one session and then ends |
-| `cannot listen on 127.0.0.1:PORT` | the port is in use, perhaps by an earlier broker that still waits | stop that one, or choose another `listen_port`. The helpers pick a free port |
+| `cannot listen on 127.0.0.1:PORT` | the port is in use, perhaps by an earlier broker that still waits | stop that one, choose another `listen_port`, or use 0 for any free port, as the helpers do |
 | exit 64, `already exists and is not empty` | `--out` names an earlier run; results are never overwritten | choose a new directory |
-| `logon_timeout` | **no session was established in time.** The connection may be missing, but the FIX engine may also have refused a Logon by itself, before FaultHex could see it: for unknown CompIDs, another BeginString, or a SendingTime that is malformed or far from this machine's clock | compare host, port, BeginString and CompIDs (your Sender is the broker's target), then read `quickfix/log/GLOBAL.event.current.log` and your client's log |
+| `logon_timeout` | **no session was established in time.** The connection may be missing, but the FIX engine may also have refused a Logon by itself, before FaultHex could see it: for unknown CompIDs, another BeginString, or a SendingTime that is malformed or far from this machine's clock | the lines under `What happened:` say what was expected and which identifiers differ, if a message arrived. Compare host, port, BeginString and CompIDs (your Sender is the broker's target), then read `quickfix/log/GLOBAL.event.current.log` and your client's log |
 | `Session not found` in that log | the CompIDs or BeginString do not match; often Sender and Target are swapped | see the table in [step 4](#4-connect-your-fix-client) |
 | `logon_rejected`, `MsgSeqNum N does not match the expected 1` | your client continues an earlier session from its message store | clear the store, or reset on Logon with `ResetSeqNumFlag=Y` and MsgSeqNum 1 |
-| The order is rejected with `no_matching_script` | quantity, side, type, symbol, price or TimeInForce differs from the scenario's `match`, or the script has already taken an order | `summary.json` and the helpers' output name the field: see [step 6](#6-read-the-result). Correct the client or the scenario |
+| The order is rejected with `no_matching_script` | quantity, side, type, symbol, price or TimeInForce differs from the scenario's `match`, or the script has already taken an order | the lines under `What happened:` name the field: see [step 6](#6-read-the-result). Correct the client or the scenario |
 | The run waits long after a wrong order | by default the broker rejects the order and goes on waiting for the right one | set `"unmatched_orders": "end_run"` in the scenario |
 | The order is rejected with `unsupported_price` | the price has more than two decimals that are not zero: `100.005` is refused; `100.0000` is the same as `100.00` | send prices with at most two significant decimals. FIX engines often have a setting or a parameter for the scale |
 | FAIL, `client_expectation` | your client did not send the cancel or replace the scenario expects in time, sent another one, or sent it before the report it should react to | the lines under `Client expectations:` name the step, what was expected and what came; see [Test your client's cancel behaviour](#test-your-clients-cancel-behaviour) |

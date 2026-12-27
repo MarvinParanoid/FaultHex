@@ -52,8 +52,9 @@ validation before it listens.
 
 The examples are in `examples/scenarios/` in the sources and in
 `share/doc/faulthex/examples/scenarios/` in a kit. `serve-scenario.json` is
-a configuration for them; change `listen_port`, `sender_comp_id` and
-`target_comp_id` to what your initiator uses. Take the one closest to your case
+a configuration for them; change `listen_port` (0 takes [any free
+port](serve.md#the-port-and-readiness)), `sender_comp_id` and `target_comp_id` to
+what your initiator uses. Take the one closest to your case
 and change it.
 
 | File | The broker | Send | Check in your application |
@@ -647,7 +648,7 @@ the helpers report it:
 | the client logged out while an `expect` waits | ERROR | `initiator_logout` | nothing, as above |
 | the scenario refuses the replace (`reject_replace`) | PASS | how the run ended | the refusal was the script; check that your client kept the old terms |
 | a second request while one is pending | refused (CxlRejReason 3); the verdict does not change | | a warning; the first request goes on |
-| the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; see `unmatched_orders` |
+| the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; the lines under `What happened:` (`diagnosis`) name the field, `unmatched_orders` has every candidate |
 | a report could not be handed to the session | ERROR | `report_not_sent` | nothing about your client |
 | a request after the end-of-run window | not part of the verdict | | with `await_initiator` it is answered and recorded; with `"logout": "broker"` it may be neither |
 

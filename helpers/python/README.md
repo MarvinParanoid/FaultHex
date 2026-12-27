@@ -9,7 +9,8 @@
 pytest_plugins = ["pytest_faulthex"]
 ```
 
-   There is no package to install with pip.
+There is no package to install with pip.
+
 3. Write a scenario, `scenarios/partial-then-filled.json`:
 
 ```json
@@ -114,11 +115,11 @@ The output has the reason and the evidence's path:
 
 ```text
 FaultHex scenario: ERROR
-  serve: no verdict -- could not establish that every script of the scenario was bound to an order and completed; ...
+  serve: no verdict -- An order did not match the scenario: script o1: OrderQty (38) expected 100, observed 7
   An order did not match the scenario:
-    script o1: OrderQty expected 100, observed 7
+    script o1: OrderQty (38) expected 100, observed 7
   reason: ended_by_policy
-  evidence: /tmp/faulthex-test_filled-4cdcsoad/1/run
+  evidence: /tmp/faulthex-test_filled-4cdcsoad/run
 ```
 
 `summary.json` there explains the verdict, `events.jsonl` has every event, and
@@ -127,8 +128,8 @@ only your own assertion or another fixture's teardown failed. To choose the plac
 and keep every run, set `FAULTHEX_RUNS` or pass `dir=`; see
 [daily use and CI](../README.md#daily-use-and-ci).
 
-The first sentence is formal: an ERROR here means that the scenario did not finish,
-not that FaultHex is broken. The cause is in the lines below it.
+An ERROR here means that the scenario did not finish, not that FaultHex is broken.
+The lines between the summary and the reason are FaultHex's own diagnosis.
 
 Without the binary the test fails at once:
 `FaultHex not found: set FAULTHEX_BIN to its binary, or add its directory to PATH`.
