@@ -1,0 +1,75 @@
+"""The application under test: a small FIX 4.4 initiator on asyncfix that sends
+orders and keeps their state. It knows nothing about FaultHex."""
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from asyncfix import AsyncFIXClient, ConnectionState, FIXMessage, FMsg, FTag, Journaler
+from asyncfix.protocol import FIXProtocol44
+
+FILLED, CANCELED, REJECTED = "2", "4", "8"
+TRADE = "F"
+
+
+@dataclass
+class Order:
+    """What the application believes about one of its orders."""
+    status: str = ""
+    filled: Decimal = Decimal(0)  # the sum of its executions
+    cost: Decimal = Decimal(0)  # the sum of quantity times price
+    text: str = ""
+
+
+class Trader(AsyncFIXClient):
+    def __init__(self, host, port, sender_comp_id, target_comp_id):
+        super().__init__(protocol=FIXProtocol44(), sender_comp_id=sender_comp_id, target_comp_id=target_comp_id,
+                         journaler=Journaler(None), host=host, port=port, heartbeat_period=30)
+        self._orders, self._logged_on = defaultdict(Order), asyncio.Event()
+        self._changed = asyncio.Condition()
+
+    async def __aenter__(self):
+        await self.connect()
+        await asyncio.wait_for(self._logged_on.wait(), 10)
+        return self
+
+    async def __aexit__(self, *_):
+        if self.connection_state == ConnectionState.ACTIVE:
+            await self.disconnect(ConnectionState.DISCONNECTED_WCONN_TODAY, logout_message="done")
+
+    async def buy(self, order_id, symbol, quantity: Decimal):
+        now = datetime.now(timezone.utc).strftime("%Y%m%d-%H:%M:%S.%f")[:-3]
+        await self.send_msg(FIXMessage(FMsg.NEWORDERSINGLE, {
+            FTag.ClOrdID: order_id, FTag.Symbol: symbol, FTag.Side: "1", FTag.TransactTime: now,
+            FTag.OrderQty: str(quantity), FTag.OrdType: "1"}))
+
+    async def wait_done(self, order_id, timeout=5) -> Order:
+        """The order once nothing more can happen to it, or as it is after the timeout."""
+        async with self._changed:
+            try:
+                await asyncio.wait_for(self._changed.wait_for(
+                    lambda: self._orders[order_id].status in (FILLED, CANCELED, REJECTED)), timeout)
+            except asyncio.TimeoutError:
+                pass
+        return self._orders[order_id]
+
+    async def on_connect(self):
+        await self.send_msg(FIXMessage(FMsg.LOGON, {FTag.EncryptMethod: 0, FTag.HeartBtInt: 30}))
+
+    async def on_state_change(self, state):
+        if state == ConnectionState.ACTIVE:
+            self._logged_on.set()
+
+    async def on_message(self, msg):
+        if msg.msg_type != FMsg.EXECUTIONREPORT:
+            return
+        async with self._changed:
+            order = self._orders[msg[FTag.ClOrdID]]
+            if msg[FTag.ExecType] == TRADE:
+                quantity = Decimal(msg[FTag.LastQty])
+                order.filled += quantity
+                order.cost += quantity * Decimal(msg[FTag.LastPx])
+            order.status = msg[FTag.OrdStatus]
+            order.text = msg.get(FTag.Text, "")
+            self._changed.notify_all()

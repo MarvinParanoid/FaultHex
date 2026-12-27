@@ -1,0 +1,10 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "rejected",
+  "orders": [
+    { "id": "o1",
+      "steps": [ { "reject": { "reason": "broker_option", "text": "limit exceeded" } } ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}

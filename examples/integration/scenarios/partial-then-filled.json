@@ -1,0 +1,15 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-filled",
+  "orders": [
+    { "id": "o1",
+      "match": { "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.10" } },
+        { "trade": { "qty": "rest", "px": "100.20" } }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}
