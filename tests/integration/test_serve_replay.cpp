@@ -258,6 +258,7 @@ TEST_CASE("M1.3 T01 (S32): a repeated partial fill is the same report under a ne
   const auto *repeats = find_check(outcome, "scenario.repeats_sent");
   REQUIRE(repeats != nullptr);
   CHECK(repeats->satisfied);
+  CHECK(repeats->observed == "1 of 1 sent");
 
   const auto state = read_json(run.out() / "broker_state.json");
   const auto &order = state.at("orders").at(0);
@@ -861,6 +862,7 @@ TEST_CASE("M1.3 T20: an expectation that fails before the repeat: FAIL, the repe
   const auto *repeats = find_check(outcome, "scenario.repeats_sent");
   REQUIRE(repeats != nullptr);
   CHECK(repeats->satisfied);
+  CHECK(repeats->observed == "0 of 1 sent; the rest not reached");
   check_repeats_summary(read_json(run.out() / "summary.json"), 1, 0, 0, 0, 1);
   CHECK(answers(*initiator).size() == 1);
 }

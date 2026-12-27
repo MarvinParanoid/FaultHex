@@ -2494,7 +2494,10 @@ std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters,
           "every repeat_report the run reached was handed to a logged-on session as a new message of its own, after "
           "its source, in the same session",
           first_gap.empty(),
-          first_gap.empty() ? std::format("{} of {} sent; the rest not reached", sent, planned) : first_gap, ids);
+          !first_gap.empty() ? first_gap
+          : sent == planned  ? std::format("{} of {} sent", sent, planned)
+                             : std::format("{} of {} sent; the rest not reached", sent, planned),
+          ids);
     }
   }
   add(CheckKind::evidence, "scenario.queue_within_capacity",
