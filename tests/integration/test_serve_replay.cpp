@@ -890,6 +890,29 @@ TEST_CASE("M1.3 T20b: a repeat sent, then an expectation fails: FAIL with the re
   CHECK(frame_difference(ms[0], ms[1], false) == "");
 }
 
+// T20c: the broker accounts for a repeat by itself. The client here does not
+// wait for it, so a repeat the broker skipped while the session stayed up
+// shows in the broker's verdict, not only on the client side (NC-16).
+TEST_CASE("M1.3 T20c: a repeat the client does not wait for is accounted for by the broker",
+          "[serve][replay][m1.3]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "rest", "px": "100.00" }, "label": "fill" },
+                               { "repeat_report": { "step": "fill" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-M13-20C", "100", "100.00")));
+  REQUIRE_ANSWERS(initiator, 2);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  INFO(outcome.summary);
+  CHECK(outcome.status == Status::pass);
+  const auto *repeats = find_check(outcome, "scenario.repeats_sent");
+  REQUIRE(repeats != nullptr);
+  CHECK(repeats->satisfied);
+  check_repeats_summary(read_json(run.out() / "summary.json"), 1, 1, 0, 0, 0);
+  CHECK(events_of(run, "report_repeated").size() == 1);
+}
+
 // T21: a run that ends before its repeat is not a PASS.
 TEST_CASE("M1.3 T21: a repeat skipped because the run ended early: never PASS", "[serve][replay][m1.3]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {}, R"({ "schema": "faulthex.scenario/1", "name": "m13-t21",
