@@ -294,10 +294,10 @@ TEST_CASE("listen: the retry is bounded, for conflicts only, and never for a fix
     request.suggest = fixtures::reserve_ephemeral_port;
     request.make = [&](std::uint16_t port) {
       ++made;
-      // A dictionary that is not there: the engine cannot start at all.
+      // A log directory that cannot be made: the engine cannot start at all.
       return std::make_unique<fixtures::BrokerEngine>(
-          fixtures::serve_acceptor_settings(scratch.dir.root() / "store", scratch.dir.root() / "log",
-                                            scratch.dir.root() / "no-such.xml",
+          fixtures::serve_acceptor_settings(scratch.dir.root() / "store", scratch.dir.root() / "blocker" / "log",
+                                            FAULTHEX_FIX44_DICTIONARY,
                                             fixtures::AcceptorSession{.sender_comp_id = kSimBroker,
                                                                       .target_comp_id = kSimInitiator,
                                                                       .listen_port = port,
@@ -459,8 +459,8 @@ TEST_CASE("an order that fits no script is explained field by field, without its
 }
 
 TEST_CASE("a request that never came is a FAIL; a wait cut short is not", "[serve][scenario][diagnosis][m1.2]") {
-  ServeRun run(Timeouts{}, std::uint16_t{0}, {}, {}, std::string{kExpectCancel});
   SECTION("the window passed") {
+    ServeRun run(Timeouts{}, std::uint16_t{0}, {}, {}, std::string{kExpectCancel});
     auto initiator = run.initiator();
     REQUIRE(initiator->send(synthetic_order("SYN-NC", "SYNX", "100")));
     const auto &outcome = run.finish();
@@ -473,11 +473,15 @@ TEST_CASE("a request that never came is a FAIL; a wait cut short is not", "[serv
     CHECK(has(text, "no request about this order in the window"));
   }
   SECTION("the client left inside it") {
+    auto text_of_scenario = std::string{kExpectCancel};
+    text_of_scenario.replace(text_of_scenario.find("400"), 3, "15000");
+    ServeRun run(Timeouts{}, std::uint16_t{0}, {}, {}, text_of_scenario);
     RawInitiator raw(run.port());
     raw.logon();
     REQUIRE(has(raw.read_messages(1), "\x01" "35=A\x01"));
     raw.send(synthetic_order("SYN-NC", "SYNX", "100"), "D");
     REQUIRE(has(raw.read_messages(2), "\x01" "35=8\x01"));
+    (void)raw.read_for(500ms); // the window opens just after the report
     raw.drop();
     const auto &outcome = run.finish();
     CHECK(outcome.status == Status::error);
