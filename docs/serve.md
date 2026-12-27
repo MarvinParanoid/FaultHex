@@ -289,7 +289,7 @@ first; `serve` counts that as a rejection (see below).
 
 ### Later orders
 
-There is one order per run. A later NewOrderSingle is compared with the first
+In this profile there is one order per run. A later NewOrderSingle is compared with the first
 on its whole body as received, in raw bytes: every field, fields the
 simulator does not otherwise model, and repeating groups at any depth. An
 identifier alone proves nothing. The comparison has five outcomes, recorded
