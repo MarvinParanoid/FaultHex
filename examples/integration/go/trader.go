@@ -19,10 +19,19 @@ import (
 
 // Order is what the application believes about one of its orders.
 type Order struct {
-	Status enum.OrdStatus
-	Filled decimal.Decimal // the sum of its executions
-	Cost   decimal.Decimal // the sum of quantity times price
-	Text   string
+	Status     enum.OrdStatus
+	Filled     decimal.Decimal // the sum of its executions
+	Cost       decimal.Decimal // the sum of quantity times price
+	Executions int
+	Text       string
+}
+
+// AvgPx is the average price of the executions, 0 without any.
+func (o Order) AvgPx() decimal.Decimal {
+	if o.Filled.IsZero() {
+		return decimal.Zero
+	}
+	return o.Cost.DivRound(o.Filled, 6)
 }
 
 // Done says whether nothing more can happen to the order.
@@ -131,6 +140,7 @@ func (t *Trader) FromApp(m *quickfix.Message, _ quickfix.SessionID) quickfix.Mes
 		}
 		order.Filled = order.Filled.Add(quantity)
 		order.Cost = order.Cost.Add(quantity.Mul(price))
+		order.Executions++
 	}
 	order.Status = status
 	if report.HasText() {

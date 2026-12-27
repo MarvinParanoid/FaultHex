@@ -3,11 +3,11 @@
   "name": "partial-then-filled",
   "orders": [
     { "id": "o1",
-      "match": { "qty": "100" },
+      "match": { "side": "buy", "qty": "100" },
       "steps": [
         { "ack": {} },
-        { "trade": { "qty": "40", "px": "100.10" } },
-        { "trade": { "qty": "rest", "px": "100.20" } }
+        { "trade": { "qty": "40", "px": "100.00" } },
+        { "trade": { "qty": "rest", "px": "101.00" } }
       ] }
   ],
   "unmatched_orders": "end_run",
