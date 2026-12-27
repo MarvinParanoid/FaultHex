@@ -61,10 +61,17 @@ enum class Action : std::uint8_t {
   accept_replace,
   reject_cancel,
   reject_replace,
+  // M1.3: Application Replay. Sends the report of an earlier step of the same
+  // script again, as a new application message with the same business
+  // identity. Never a business transition.
+  repeat_report,
 };
 [[nodiscard]] std::string_view to_string(Action action) noexcept;
 /// Steps that answer the request an `expect` took.
 [[nodiscard]] bool answers_request(Action action) noexcept;
+/// Steps whose own report a `repeat_report` may send again (M1.3): every
+/// step that sends an ExecutionReport or an OrderCancelReject.
+[[nodiscard]] bool sends_report(Action action) noexcept;
 
 /// Bounds of `expect.within_ms` (M1.2).
 inline constexpr std::int64_t kMinWithinMs = 1;
@@ -101,6 +108,11 @@ struct Step {
   /// absent means broker_option (2), or too_late (0) once the order is done.
   std::optional<int> cxl_rej_reason;
   std::string cxl_reason;
+  /// repeat_report (M1.3): the label of the earlier step whose report is
+  /// sent again, its index (resolved by validation), and PossResend(97)=Y.
+  std::string repeat_of;
+  std::size_t repeat_source{};
+  bool poss_resend{};
   std::int64_t after_ms{};
   std::string label;
   friend bool operator==(const Step &, const Step &) = default;
