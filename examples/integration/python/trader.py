@@ -4,7 +4,7 @@ import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from asyncfix import AsyncFIXClient, ConnectionState, FIXMessage, FMsg, FTag, Journaler
 from asyncfix.protocol import FIXProtocol44
@@ -19,7 +19,15 @@ class Order:
     status: str = ""
     filled: Decimal = Decimal(0)  # the sum of its executions
     cost: Decimal = Decimal(0)  # the sum of quantity times price
+    executions: int = 0
     text: str = ""
+
+    @property
+    def avg_px(self) -> Decimal:
+        """The average price of the executions, 0 without any."""
+        if not self.filled:
+            return Decimal(0)
+        return (self.cost / self.filled).quantize(Decimal("0.000001"), ROUND_HALF_UP)
 
 
 class Trader(AsyncFIXClient):
@@ -90,6 +98,7 @@ class Trader(AsyncFIXClient):
                 quantity = Decimal(msg[FTag.LastQty])
                 order.filled += quantity
                 order.cost += quantity * Decimal(msg[FTag.LastPx])
+                order.executions += 1
             order.status = msg[FTag.OrdStatus]
             order.text = msg.get(FTag.Text, "")
             self._changed.notify_all()

@@ -22,18 +22,22 @@ def buy(broker, quantity):
     return asyncio.run(run())
 
 
-# The last three columns are the application's own state, not FaultHex's. A new
-# scenario is a new JSON file and a line here.
-@pytest.mark.parametrize("scenario, status, filled, cost", [
-    ("filled", FILLED, "100", "10000"),
-    ("partial-then-filled", FILLED, "100", "10016"),  # 40 at 100.10, 60 at 100.20
-    ("partial-then-canceled", CANCELED, "40", "4004"),
-    ("rejected", REJECTED, "0", "0"),  # the broker did its part: still a PASS
+# The columns after the scenario are what the application must have booked. They
+# are worked out by hand from the scenario, not read from FaultHex, whose PASS
+# says nothing about them. Decimals compare by value: Decimal("100.6") equals
+# Decimal("100.600000"), which the strings do not. A new scenario is a new JSON
+# file and a line here.
+@pytest.mark.parametrize("scenario, status, filled, avg_px, executions", [
+    ("filled", FILLED, "100", "100", 1),
+    ("partial-then-filled", FILLED, "100", "100.6", 2),  # (40*100 + 60*101) / 100
+    ("partial-then-canceled", CANCELED, "40", "100.1", 1),
+    ("rejected", REJECTED, "0", "0", 0),  # the broker did its part: still a PASS
 ])
-def test_order_state(faulthex, scenario, status, filled, cost):
+def test_order_state(faulthex, scenario, status, filled, avg_px, executions):
     broker = faulthex(SCENARIOS / f"{scenario}.json")
     order = buy(broker, "100")
-    assert (order.status, order.filled, order.cost) == (status, Decimal(filled), Decimal(cost))
+    assert (order.status, order.filled, order.avg_px, order.executions) == (
+        status, Decimal(filled), Decimal(avg_px), executions)
     result = broker.wait()
     result.require_pass()
     result.require_no_warnings()
@@ -60,7 +64,8 @@ def test_existing_configuration(faulthex):
             await trader.buy("A1", "SYNX", Decimal(100))
             return await trader.wait_done("A1")
 
-    assert asyncio.run(run()).status == FILLED
+    order = asyncio.run(run())
+    assert (order.status, order.filled, order.avg_px) == (FILLED, 100, 100)
     broker.wait().require_pass()
 
 
@@ -70,7 +75,8 @@ def test_inside_an_event_loop(faulthex):
         broker = faulthex(SCENARIOS / "filled.json")
         async with Trader(broker.host, broker.port, broker.initiator, broker.broker_comp_id) as trader:
             await trader.buy("A1", "SYNX", Decimal(100))
-            assert (await trader.wait_done("A1")).status == FILLED
+            order = await trader.wait_done("A1")
+        assert (order.status, order.filled, order.avg_px) == (FILLED, 100, 100)
         (await asyncio.to_thread(broker.wait)).require_pass()
     asyncio.run(run())
 
@@ -78,7 +84,8 @@ def test_inside_an_event_loop(faulthex):
 def test_parallel():
     def one(_):
         with fh.Broker(SCENARIOS / "partial-then-filled.json") as broker:
-            assert buy(broker, "100").filled == 100
+            order = buy(broker, "100")
+            assert (order.status, order.filled, order.avg_px) == (FILLED, 100, Decimal("100.6"))
             broker.wait().require_pass()
 
     with ThreadPoolExecutor(8) as pool:

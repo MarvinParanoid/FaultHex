@@ -76,8 +76,19 @@ everything into a scenario and decides what the result means.
 
 ## The built-in experiments in detail
 
-The demo commands and the expected verdict of each scenario are in the
-[README](../README.md#demo-scenarios).
+```
+faulthex demo <scenario> --out DIR [--client healthy|buggy] [--timeout SECONDS]
+```
+
+| Scenario | What happens | Expected |
+|---|---|---|
+| `baseline` | an order is acknowledged and filled once; nothing is injected | PASS |
+| `recovery` | the fill is suppressed on the wire; QuickFIX's own resend recovers it | PASS |
+| `duplicate` | the same execution is reported twice, as two application messages | PASS |
+| `duplicate --client buggy` | the same, against a client that omits business deduplication | **FAIL** |
+
+The two clients differ in one thing only: whether the application checks
+`ExecID` before applying an execution.
 
 ### recovery — a native FIX resend
 

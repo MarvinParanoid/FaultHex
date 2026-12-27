@@ -35,20 +35,24 @@ TargetCompID=%s
 `, broker.Host, broker.Port, broker.Initiator, broker.BrokerCompID)
 }
 
+// dec compares by value: dec("100.6") equals dec("100.600000"), which the
+// strings do not.
 func dec(s string) decimal.Decimal { return decimal.RequireFromString(s) }
 
-// The last three columns are the application's own state, not FaultHex's. A new
-// scenario is a new JSON file and a line here.
+// The columns after the scenario are what the application must have booked. They
+// are worked out by hand from the scenario, not read from FaultHex, whose PASS
+// says nothing about them. A new scenario is a new JSON file and a line here.
 func TestOrderState(t *testing.T) {
 	for _, c := range []struct {
-		scenario     string
-		status       enum.OrdStatus
-		filled, cost string
+		scenario      string
+		status        enum.OrdStatus
+		filled, avgPx string
+		executions    int
 	}{
-		{"filled", enum.OrdStatus_FILLED, "100", "10000"},
-		{"partial-then-filled", enum.OrdStatus_FILLED, "100", "10016"}, // 40 at 100.10, 60 at 100.20
-		{"partial-then-canceled", enum.OrdStatus_CANCELED, "40", "4004"},
-		{"rejected", enum.OrdStatus_REJECTED, "0", "0"}, // the broker did its part: still a PASS
+		{"filled", enum.OrdStatus_FILLED, "100", "100", 1},
+		{"partial-then-filled", enum.OrdStatus_FILLED, "100", "100.6", 2}, // (40*100 + 60*101) / 100
+		{"partial-then-canceled", enum.OrdStatus_CANCELED, "40", "100.1", 1},
+		{"rejected", enum.OrdStatus_REJECTED, "0", "0", 0}, // the broker did its part: still a PASS
 	} {
 		t.Run(c.scenario, func(t *testing.T) {
 			broker := faulthex.Start(t, "../scenarios/"+c.scenario+".json")
@@ -58,8 +62,11 @@ func TestOrderState(t *testing.T) {
 				t.Fatal(err)
 			}
 			order := trader.WaitDone("A1", 5*time.Second)
-			if order.Status != c.status || !order.Filled.Equal(dec(c.filled)) || !order.Cost.Equal(dec(c.cost)) {
-				t.Errorf("order %+v, want status %s, filled %s, cost %s", order, c.status, c.filled, c.cost)
+			if order.Status != c.status || !order.Filled.Equal(dec(c.filled)) ||
+				!order.AvgPx().Equal(dec(c.avgPx)) || order.Executions != c.executions {
+				t.Errorf("booked status %s, %s at %s in %d executions; want %s, %s at %s in %d",
+					order.Status, order.Filled, order.AvgPx(), order.Executions,
+					c.status, c.filled, c.avgPx, c.executions)
 			}
 			trader.Close()
 			result := broker.Wait(t)
@@ -99,7 +106,8 @@ func TestExistingConfiguration(t *testing.T) {
 	if err := trader.Buy("A1", "SYNX", dec("100")); err != nil {
 		t.Fatal(err)
 	}
-	if order := trader.WaitDone("A1", 5*time.Second); order.Status != enum.OrdStatus_FILLED {
+	if order := trader.WaitDone("A1", 5*time.Second); order.Status != enum.OrdStatus_FILLED ||
+		!order.Filled.Equal(dec("100")) || !order.AvgPx().Equal(dec("100")) {
 		t.Errorf("order %+v", order)
 	}
 	trader.Close()
@@ -118,7 +126,8 @@ func TestParallel(t *testing.T) {
 			if err := trader.Buy("A1", "SYNX", dec("100")); err != nil {
 				t.Fatal(err)
 			}
-			if order := trader.WaitDone("A1", 5*time.Second); !order.Filled.Equal(dec("100")) {
+			if order := trader.WaitDone("A1", 5*time.Second); order.Status != enum.OrdStatus_FILLED ||
+				!order.Filled.Equal(dec("100")) || !order.AvgPx().Equal(dec("100.6")) {
 				t.Errorf("order %+v", order)
 			}
 			trader.Close()

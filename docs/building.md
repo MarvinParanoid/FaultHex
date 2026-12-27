@@ -1,7 +1,8 @@
 # Building, testing and packaging FaultHex
 
-This page is for building FaultHex from source. To run a prebuilt kit, see
-[quickstart.md](quickstart.md).
+How to build FaultHex, to use it or to work on it.
+[quickstart.md](quickstart.md) has the short version for users and goes on to the
+first run.
 
 ## Requirements
 
@@ -42,7 +43,38 @@ configure time on both platforms: it applies the QuickFIX patch stack
 (`cmake/patches/quickfix/README.md`). The first configure of a build directory
 downloads about 22 MB.
 
-## Build and test
+## User build
+
+Only the program, optimised, for running FaultHex or using it in tests:
+
+```bash
+cmake --preset user-release
+cmake --build --preset user-release
+./build/user-release/src/faulthex --version
+```
+
+```bat
+cmake --preset msvc-user-release
+cmake --build --preset msvc-user-release
+build\msvc-user-release\src\faulthex.exe --version
+```
+
+Compared with the presets below, it
+
+- leaves out FaultHex's own tests (`FAULTHEX_BUILD_TESTING=OFF`), and with them
+  the download and build of Catch2;
+- reports warnings without stopping at them (`FAULTHEX_WERROR=OFF`), so that a
+  compiler newer than those in CI does not break the build;
+- builds the `faulthex` target alone, with `CMAKE_BUILD_TYPE=Release`.
+
+The program itself is the same: no option changes what it does. On Linux the
+preset takes the compiler from `CC` and `CXX`, or the system's default. The build
+finds its dictionary in its own tree and runs from any directory. To put it
+elsewhere, [install](#installing) it rather than copying the file.
+
+CI does not use these two presets, and `ctest` has nothing to run in them.
+
+## Developer build and tests
 
 ```bash
 cmake --preset gcc
@@ -66,10 +98,12 @@ Presets:
 | `gcc-debug` | Linux | Debug | debugging |
 | `clang-asan-ubsan` | Linux | Debug, AddressSanitizer + UBSan | CI |
 | `gcc-release` | Linux | Release | distribution kit |
+| `user-release` | Linux | Release, no tests | [using FaultHex](#user-build) |
 | `msvc` | Windows | RelWithDebInfo | development and CI |
 | `msvc-debug` | Windows | Debug | debugging |
 | `msvc-asan` | Windows | RelWithDebInfo, AddressSanitizer | CI |
 | `msvc-release` | Windows | Release | distribution kit |
+| `msvc-user-release` | Windows | Release, no tests | [using FaultHex](#user-build) |
 
 `msvc-asan` instruments QuickFIX as well as FaultHex. Its test preset puts the
 ASan runtime DLL from the compiler directory on `PATH`. To run its test
@@ -161,7 +195,7 @@ reports it.
 ## Installing
 
 ```bash
-cmake --install build/gcc-release --component faulthex --prefix <dir>
+cmake --install build/user-release --component faulthex --prefix <dir>
 ```
 
 Pass `--component faulthex`: without it CMake also installs what QuickFIX's own
@@ -171,7 +205,8 @@ build declares (headers, a static library). The installed layout:
 bin/faulthex                       faulthex.exe on Windows
 share/faulthex/FIX44.xml           the FIX 4.4 dictionary the binary loads
 share/doc/faulthex/                README, LICENSE, NOTICE, THIRD_PARTY_NOTICES.md,
-                                   quickstart.md, serve.md, order-model.md,
+                                   quickstart.md, serve.md, scenarios.md,
+                                   order-model.md, examples/scenarios/*.json,
                                    examples/serve/*.json, licenses/, quickfix-patches/
 ```
 
