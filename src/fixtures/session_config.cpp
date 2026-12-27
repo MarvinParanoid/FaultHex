@@ -103,11 +103,14 @@ std::string serve_acceptor_settings(
   // the acceptor never asks for one. The heartbeat interval in effect is the
   // one the initiator's Logon proposes, as QuickFIX does for any acceptor;
   // HeartBtInt here is only the value QuickFIX requires to be present.
+  //
+  // SocketNodelay: Reduce latency between consecutive execution reports.
   return std::format(
       "[DEFAULT]\n"
       "ConnectionType=acceptor\n"
       "SocketAcceptAddress={}\n"
       "SocketAcceptPort={}\n"
+      "SocketNodelay=Y\n"
       "{}"
       "{}"
       "ValidateUserDefinedFields={}\n"

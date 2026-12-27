@@ -24,3 +24,9 @@ compile_commands.json
 .vscode/
 .idea/
 *.swp
+
+# Python: the test helpers and their examples
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

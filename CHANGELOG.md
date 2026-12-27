@@ -32,6 +32,10 @@ Not part of 0.2.0-alpha.1.
   verdict. `broker_state.json` lists each order's versions and the
   OrderCancelRejects sent. A scenario without `expect` gives the same
   results and exit codes as before.
+- **Test helpers for Go and pytest** in `helpers/`: single files to copy into a
+  project. They start `faulthex serve` for a test, fail the test unless the
+  scenario had the expected outcome, and keep the evidence of a failure.
+  Examples with QuickFIX/Go and asyncfix are in `examples/integration/`.
 - **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
   JSON file (`faulthex.scenario/1`) describes, per expected order, what the
   broker does: acknowledge, execute in parts at given prices, reject, hold,
@@ -64,8 +68,18 @@ Not part of 0.2.0-alpha.1.
   exit codes are unchanged; `new-then-fill` and `session-only` still FAIL on
   any reject.
 
+- **Example `fast-ci.json`** for automated clients that log out by themselves:
+  the scenario has no window after the last report and waits for the client's
+  Logout. The default window of one second is unchanged. See "Short runs in
+  CI" in `docs/scenarios.md`.
+
 ### Changed
 
+- **`faulthex serve` no longer waits for the FIX engine's one-second poll** to
+  send its Logout or to stop listening, so runs end sooner. QuickFIX patch
+  0007 lets the acceptor's thread be woken; the patch stack is now 0001-0007.
+- `faulthex serve` sets TCP_NODELAY on its connection, so consecutive reports
+  are not held back by Nagle's algorithm.
 - **FIX 4.4 conformance of refusals:** an ExecutionReport *Rejected* carries
   OrderQty (38) as the order gave it (or omits it for an order sized by
   CashOrderQty); an order with neither is answered with a

@@ -1,0 +1,15 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-canceled",
+  "orders": [
+    { "id": "o1",
+      "match": { "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.10" } },
+        { "cancel": { "text": "canceled by the venue" } }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}

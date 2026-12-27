@@ -65,7 +65,7 @@ KIT=$PWD/faulthex-0.2.0-alpha.1
 faulthex 0.2.0-alpha.1
   build          Release (GNU 16.2.1)
   quickfix       2ce8a60667d95a55cdc57a210f165e19cb757126
-  quickfix patch 0001-0006 (6 patches, stack 700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8)
+  quickfix patch 0001-0007 (7 patches, stack 13720798c18b3c2d8582181b02ce95af3521ddbf1232237e2f9063e8ca2015ec)
   asio           1.39.0 (190a8d8daf1cc62909b4e0c72ff491ba264ca98e)
   nlohmann/json  3.12.0 (55f93686c01528224f448c19128836e7df245f72)
   FIX44 dict     /home/you/faulthex-0.2.0-alpha.1/share/faulthex/FIX44.xml
@@ -325,7 +325,7 @@ your initiator's session handling alone.
 
 The `scenario` profile follows a script you write: many orders, Buy and Sell,
 partial fills at different prices, rejects, holds, venue cancels and expiries,
-with delays, and cancel or replace on request. The kit has nineteen examples and a configuration for them:
+with delays, and cancel or replace on request. The kit has twenty examples and a configuration for them:
 
 ```bash
 EX="$KIT/share/doc/faulthex/examples/scenarios"
@@ -333,6 +333,10 @@ EX="$KIT/share/doc/faulthex/examples/scenarios"
 "$KIT/bin/faulthex" serve --config "$EX/serve-scenario.json" \
   --scenario "$EX/new-partial-filled.json" --out runs/scenario
 ```
+
+For automated tests, `fast-ci.json` ends the run on your client's own Logout,
+without the default one-second window; see
+[scenarios.md](scenarios.md#short-runs-in-ci).
 
 Connect your initiator as in step 4 (port 19877). Besides the files of step 6,
 the run directory holds `broker_state.json`, the broker's book at the end.

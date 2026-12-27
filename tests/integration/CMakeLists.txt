@@ -18,6 +18,7 @@ add_executable(faulthex_integration_tests
   test_serve_journal.cpp
   test_serve_scenario.cpp
   test_serve_interactive.cpp
+  test_wakeup.cpp
 )
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -26,6 +27,8 @@ target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_S
 # Validation is never switched off to make a test pass.
 target_compile_definitions(faulthex_integration_tests PRIVATE
   FAULTHEX_FIX44_DICTIONARY="${FAULTHEX_FIX44_XML}"
+  # The scenario examples are run as shipped.
+  FAULTHEX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 target_link_libraries(faulthex_integration_tests PRIVATE
   faulthex::wire

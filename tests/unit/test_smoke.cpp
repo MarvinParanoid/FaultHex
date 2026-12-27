@@ -101,12 +101,12 @@ TEST_CASE("the dictionary is found beside the running executable", "[smoke][buil
 TEST_CASE("the QuickFIX patch stack is part of the build provenance", "[smoke][build]") {
   const faulthex::BuildInfo &info = faulthex::build_info();
 
-  CHECK(info.quickfix_patch_range == "0001-0006");
-  CHECK(info.quickfix_patch_count == 6);
-  CHECK(info.quickfix_patch_stack == "700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8");
+  CHECK(info.quickfix_patch_range == "0001-0007");
+  CHECK(info.quickfix_patch_count == 7);
+  CHECK(info.quickfix_patch_stack == "13720798c18b3c2d8582181b02ce95af3521ddbf1232237e2f9063e8ca2015ec");
   CHECK(faulthex::build_info_text().find(
-            "  quickfix patch 0001-0006 (6 patches, stack "
-            "700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8)\n") != std::string::npos);
+            "  quickfix patch 0001-0007 (7 patches, stack "
+            "13720798c18b3c2d8582181b02ce95af3521ddbf1232237e2f9063e8ca2015ec)\n") != std::string::npos);
 }
 
 TEST_CASE("exit code contract", "[smoke][cli]") {

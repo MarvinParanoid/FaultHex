@@ -19,6 +19,7 @@ set(FAULTHEX_SCENARIO_EXAMPLES
   two-sequential-orders.json
   partial-then-venue-cancel.json
   cross-sequence.json
+  fast-ci.json
   # M1.2: the interactive lifecycle (expect, pending, accept, reject).
   client-cancel-new.json
   partial-then-client-cancel.json

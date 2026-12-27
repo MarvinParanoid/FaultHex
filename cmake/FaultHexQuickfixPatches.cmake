@@ -8,27 +8,27 @@
 # in series order, which is also the exact content of SHA256SUMS. Any change
 # to a patch, to the order or to the set of patches changes it.
 
-set(FAULTHEX_QUICKFIX_PATCH_STACK_SHA256 "700b81415d42f56fb138cde0246c23eace9a13ee3d5e4ff2a969840cb45e8cd8")
+set(FAULTHEX_QUICKFIX_PATCH_STACK_SHA256 "13720798c18b3c2d8582181b02ce95af3521ddbf1232237e2f9063e8ca2015ec")
 
 # Tree checksum of the patched source, the "C" tree of the QF-Preflight
 # verification: SHA-256 over "<sha256>  ./<path>\n" for every file, sorted,
 # without .git/ and src/python3/ (symbolic links upstream, materialised
 # differently by each platform's tar).
-set(FAULTHEX_QUICKFIX_PATCHED_TREE_SHA256 "e27b01489a4623b262d668e1d760b818ff7eb8d9e0e2f6f23ab46210350706cc")
+set(FAULTHEX_QUICKFIX_PATCHED_TREE_SHA256 "91541a43dffd8459a548fb91402062d6f6776be940478c1768bb62e6cf393b69")
 
 # The same tree without the files QuickFIX's own configure writes into its
 # source directory (include/, src/C++/config.h). This is the one that can be
 # checked on every configure, after QuickFIX has been added.
-set(FAULTHEX_QUICKFIX_PATCHED_SOURCES_SHA256 "668654028de25d7fb9219653aad04b03bb6e3616f10c97064ca8ac59f01a4069")
+set(FAULTHEX_QUICKFIX_PATCHED_SOURCES_SHA256 "ba0f5843663839bc675f907228d212beaaebe845629953792efd7785e5f1ddbb")
 
 # <path> <sha256 upstream> <sha256 patched> for every file the stack touches.
 set(_fh_qf_touched_files
-  "src/C++/Acceptor.cpp c2297657244f8ac636d3bc8286de5a5e622974e9dde28cd8db70845e740cf77a 45de74af15eda4d478341684a16ab4ec81fb8eb59c51873687d5508655dec58d"
-  "src/C++/Acceptor.h 99cb5640b12509b3acbe5d8680079e247e89119f1e7e6ac4ac7359619987e4c4 8562f0d9c5f59342367f0a2cec656d2eb659c3bd92b44f04d7a3cf01631fc8c7"
+  "src/C++/Acceptor.cpp c2297657244f8ac636d3bc8286de5a5e622974e9dde28cd8db70845e740cf77a 21bdd5110e415432acfd2e57464df9680eb6ef98e55a607c61ba707b37e68864"
+  "src/C++/Acceptor.h 99cb5640b12509b3acbe5d8680079e247e89119f1e7e6ac4ac7359619987e4c4 e18e1e514a9b1da079a359b5d423b90587ef7dbd1f360a0f24056525668b9d25"
   "src/C++/SSLSocketAcceptor.cpp c261b013e53e3669b63221f0bd0aba57306cd8537ef148d97562441190e2bf49 7d63232d0419d962437a632246501a13f16e5026697b159acb450cb4195d03ee"
   "src/C++/SessionSettings.h 3c1f1bdfafff8e5aa8aa5bd6397b195d476252a5917407c0b28a8f4d06993d87 b090a29bbb64ba33fe4e7ee7bb749a6bafb2e79545685f5e77d5aefb51efd8a9"
-  "src/C++/SocketAcceptor.cpp e21052b48c8bd1fae0e7c9396d091db4048fdf1dfaf0b58eafbc0548837c3dea ddc8d020fed0ea608ae090c8f0d13b63fa93dc1e5a6d709c1a6fabca90a542fb"
-  "src/C++/SocketAcceptor.h 3d4215fe2f152d56c44b99f222e1cd991524616344b274251940edda8efc6436 572380e1907478b13d8cd845dc94877e17861412578129a4410c6c2bf701fddd"
+  "src/C++/SocketAcceptor.cpp e21052b48c8bd1fae0e7c9396d091db4048fdf1dfaf0b58eafbc0548837c3dea ecf99dab747c044423c187c973181e3a37cc455c0b0034a4a8bee0af13035aba"
+  "src/C++/SocketAcceptor.h 3d4215fe2f152d56c44b99f222e1cd991524616344b274251940edda8efc6436 c816604766ac0d40d3eed7377d6ab8aa1330477a03480f8d9454d3dfb9ae2ad6"
   "src/C++/SocketServer.cpp a51bd52f3ad80e88641a073df119a8bbf2563dae7f06ffa04199ab9374858fcc 8514a99696243fe6ff2964e1b9a2e48f1b84193508d3d68c6d4429dc8b7255ba"
   "src/C++/SocketServer.h 70acbcb52aff893dedba596d6c5765b9c38e2abf107f91d8a225ddbacb053e3e 27f0fcc9aff7bd2bd02349103f8639338d4a4178aa6829778dd89a56a52ebd23"
   "src/C++/ThreadedSSLSocketAcceptor.cpp 0f38ef80ef8e0271421b1b1c271463f79e9ac7eb156dada52fb8d57eb4ee17a9 94d0708b8c60fda18084e966c760f5cb6ecf2817f9b180a8ebdf799fe6d2272b"
