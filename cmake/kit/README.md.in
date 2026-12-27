@@ -3,7 +3,7 @@
 **A scriptable FIX 4.4 broker for integration testing trading applications.**
 Define execution scenarios in JSON, connect your real FIX client over TCP, and
 verify how your application handles fills, partial fills, rejections and
-cancellations. Built-in experiments (`faulthex demo`) show duplicate and lost
+cancellations, and whether it cancels or replaces its orders. Built-in experiments (`faulthex demo`) show duplicate and lost
 reports with a client of FaultHex's own.
 
 > **Alpha.** For experiments on your own machine with synthetic data. Not
@@ -38,7 +38,8 @@ deliberate defect, and FaultHex finds it.
 
 `faulthex serve` is the broker for your own client. It needs a FIX 4.4 initiator
 that you run yourself, and waits for it; the kit does not contain one. A PASS of
-`serve` is about the broker only: check in your application what it booked.
+`serve` is about the broker, and, with `expect`, about the requests your client
+sent; it is not about what your client booked. Check that in your application.
 
 ## Scripted broker: the scenario profile
 

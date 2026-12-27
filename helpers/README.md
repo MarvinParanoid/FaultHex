@@ -54,6 +54,7 @@ These are four different statements:
 |---|---|
 | The scenario was completed | FaultHex: this is the PASS |
 | Each report was handed to a logged-on FIX session | FaultHex: part of the PASS |
+| Your client sent the cancel or replace the scenario expects, in time | FaultHex, when the scenario has an `expect` step |
 | Your client received the report | your client, or its FIX log |
 | Your client booked it correctly | **only your test** |
 
@@ -73,6 +74,37 @@ example by skipping one execution. The test has to turn red.
 Warnings and rejects from your client are recorded only while the scenario still
 observes the session.
 
+## Testing your client's cancel or replace
+
+A scenario with an `expect` step waits for your application to send a cancel or
+replace, and answers it. The helper's PASS then also says that the request came in
+time; the test still checks what the application booked. In Go, with
+`examples/integration/scenarios/partial-then-cancel-expected.json` (a fill of 40,
+then a cancel is expected); `connect`, `Buy`, `Cancel` and `WaitDone` are your
+application's code:
+
+```go
+broker := faulthex.Start(t, "testdata/partial-then-cancel-expected.json")
+app := connect(t, broker)
+app.Buy("A1", "SYNX", dec("100"))
+app.WaitStatus("A1", PartiallyFilled, 5*time.Second)
+app.Cancel("A1", "A2", "SYNX", dec("100"))
+order := app.WaitDone("A1", 5*time.Second)
+// Canceled, 40 executed at 100, one execution: only your test can check this.
+app.Close()
+broker.Wait(t).RequirePass(t)
+```
+
+A test of a client that must **not** pass names the outcome it expects:
+`RequireFail(t, "client_expectation")` when the request is missing or wrong,
+`RequireError(t, "connection_lost")` when the connection is cut while the broker
+waits. pytest is the same with `require_pass()`, `require_fail(...)` and
+`require_error(...)`. Complete tests:
+[expect_test.go](../examples/integration/go/expect_test.go) and
+[test_expectations.py](../examples/integration/python/test_expectations.py).
+Which end of the run to choose for such a scenario is in
+[Short runs in CI](../docs/scenarios.md#short-runs-in-ci).
+
 ## Writing scenarios for tests
 
 The format is described in [docs/scenarios.md](../docs/scenarios.md). Two
@@ -89,7 +121,7 @@ the client must log out by itself. Without it, the broker observes the session
 for one more second and logs out itself. The helpers never change a scenario.
 
 Ready-made scenarios, by what the broker does, are listed in
-[docs/scenarios.md](../docs/scenarios.md#examples). The four in
+[docs/scenarios.md](../docs/scenarios.md#examples). The six in
 [examples/integration/scenarios](../examples/integration/scenarios) already have
 these settings.
 
