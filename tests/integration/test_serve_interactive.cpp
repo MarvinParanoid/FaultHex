@@ -295,6 +295,132 @@ TEST_CASE("interactive F-M48: a replace sent before the partial fill does not me
   CHECK(outcome.status == Status::fail);
 }
 
+namespace {
+
+/// The run's journal, in order; where an event type first appears (-1 if
+/// never), and how often it appears.
+std::vector<json> journal(const ServeRun &run) { return read_events(run.out() / "events.jsonl"); }
+
+std::ptrdiff_t position_of(const std::vector<json> &events, std::string_view type) {
+  const auto at = std::ranges::find_if(events, [&](const json &e) { return e.value("type", std::string{}) == type; });
+  return at == events.end() ? -1 : at - events.begin();
+}
+
+std::ptrdiff_t count_of(const std::vector<json> &events, std::string_view type) {
+  return std::ranges::count_if(events, [&](const json &e) { return e.value("type", std::string{}) == type; });
+}
+
+/// F-M82: the request was held at the point O3 names -- registered after the
+/// report before the expect was handed to the engine, before the expect became
+/// active -- and decided once, when it activated. Proven from the run's own
+/// records (registration times and the journal), not from the client's clock.
+void check_held_then_met(const ServeRun &run, const json &summary) {
+  const auto &e = expectation(summary);
+  CHECK(e.at("result") == "met");
+  CHECK(e.at("held_before_activation") == true);
+  const auto &requests = summary.at("requests");
+  REQUIRE(requests.at("count") == 1); // one request, handled once
+  const auto &r = requests.at("listed").at(0);
+  CHECK(r.at("decision") == "consumed");
+  CHECK(r.at("route") == "valid");
+  CHECK(e.at("observed").at("received_ms") == r.at("received_ms"));
+  CHECK(r.at("received_ms").get<std::int64_t>() <= e.at("activated_ms").get<std::int64_t>());
+  const auto events = journal(run);
+  const auto received = position_of(events, "request_received");
+  const auto held = position_of(events, "request_held");
+  const auto activated = position_of(events, "expectation_activated");
+  const auto met = position_of(events, "expectation_met");
+  CHECK(count_of(events, "request_received") == 1);
+  CHECK(count_of(events, "request_held") == 1);
+  CHECK(count_of(events, "cancel_reject_sent") == 0); // no premature reject
+  REQUIRE(received >= 0);
+  REQUIRE(activated >= 0);
+  CHECK(received < held);
+  CHECK(held < activated);
+  CHECK(activated < met);
+  CHECK(events.at(static_cast<std::size_t>(activated)).at("context").at("held_request") == true);
+}
+
+} // namespace
+
+// F-M82 (O3, F-M48, the correct side made observable): a correct cancel sent
+// as soon as the partial fill arrives, while the expect is still 2 s from
+// becoming active, is held and meets it when it activates. S20 sends the same
+// cancel, but its expect activates at once, so there the cancel is almost
+// never early; the delay on the expect here makes "early" certain for any
+// client that answers the fill within 2 s.
+TEST_CASE("interactive F-M82: a cancel sent before its expect is active is held and meets it",
+          "[serve][interactive][m1.2][f-m48][f-m82]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" } },
+                               { "expect": { "request": "cancel", "within_ms": 10000 }, "after_ms": 2000 },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-82C-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->send(cancel_of("SYN-82C-A", "SYN-82C-B")));
+  REQUIRE_ANSWERS(run, initiator, 3);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:4/4");
+  CHECK(tag(ms[2], 11) == "SYN-82C-B");
+  CHECK(tag(ms[2], 41) == "SYN-82C-A");
+  CHECK(tag(ms[2], 37) == tag(ms[0], 37));
+  CHECK(tag(ms[2], 14) == "40"); // the fill before the cancel, and nothing else
+  CHECK(tag(ms[2], 151) == "0");
+  CHECK(tag(ms[2], 6) == "100.000000");
+  CHECK(outcome.status == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  check_held_then_met(run, summary);
+  CHECK(summary.at("scenario").at("outcome") == "completed");
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  CHECK(order.at("status") == "Canceled");
+  CHECK(order.at("cl_ord_id") == "SYN-82C-B");
+  CHECK(order.at("cum_qty") == 40);
+  CHECK(order.at("trades").size() == 1);
+}
+
+// F-M82: the same for a replace, sent as soon as New arrives.
+TEST_CASE("interactive F-M82: a replace sent before its expect is active is held and meets it",
+          "[serve][interactive][m1.2][f-m48][f-m82]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 10000 },
+                                 "after_ms": 2000 },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" } })",
+                            R"({ "ord_type": "limit", "qty": "100", "limit_px": "100.00" })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-82R-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 1);
+  REQUIRE(initiator->send(replace_of("SYN-82R-A", "SYN-82R-B", "100", "101.00")));
+  REQUIRE_ANSWERS(run, initiator, 3);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:5/0 8:F/2");
+  CHECK(tag(ms[1], 11) == "SYN-82R-B");
+  CHECK(tag(ms[1], 41) == "SYN-82R-A");
+  CHECK(tag(ms[1], 37) == tag(ms[0], 37));
+  CHECK(tag(ms[1], 44) == "101.00");
+  CHECK(tag(ms[1], 14) == "0"); // nothing executed before the replace
+  CHECK(tag(ms[2], 31) == "101.00");
+  CHECK(tag(ms[2], 14) == "100");
+  CHECK(tag(ms[2], 6) == "101.000000");
+  CHECK(outcome.status == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  check_held_then_met(run, summary);
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  CHECK(order.at("status") == "Filled");
+  CHECK(order.at("cl_ord_id") == "SYN-82R-B");
+  CHECK(order.at("versions").size() == 2);
+  CHECK(order.at("trades").size() == 1);
+}
+
 // UC03 / S21: the broker refuses the cancel; the order then fills.
 TEST_CASE("interactive S21: a refused cancel leaves the order working", "[serve][interactive][m1.2]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
@@ -950,13 +1076,20 @@ TEST_CASE("interactive: a step that no longer fits after an unpinned replace is 
   CHECK(detail.find("not_applicable_after_replace") != std::string::npos);
 }
 
-// F-M56: the mechanism behind the msvc-asan failure of 044fb32, made
-// deterministic. Once every script has settled, the broker keeps the session
-// for after_last_step_ms and then logs out; a request that reaches it after
-// that is not answered. With a window of 0 the window is over before the
-// client can even read the OrderCancelReject, so the correct cancel sent on
-// receipt of it gets no answer, whatever the timing. The old UC16 test sent
-// that cancel against a 200 ms window and waited for its answer.
+// F-M56, F-M80: once the observation window is over and the broker is
+// logging out, a request that reaches it is not answered. The window opens
+// only when the last script settles, which here is just after the
+// OrderCancelReject has been handed to the engine; a client that answers that
+// reject at once can therefore reach the broker before the window even opens,
+// and then its cancel is answered (35=9, CxlRejReason 99), as the contract
+// says. The first version of this test did exactly that and failed under
+// msvc-asan, where the runner is slow enough to lose the race (F-M80).
+// Here the order comes from the broker itself: the client sends the cancel
+// only once it holds the broker's Logout, which the broker sends from the end
+// of the window. A raw peer, because it can hold back its answer to that
+// Logout: the cancel goes out ahead of the answer on the same connection, so
+// it reaches the engine while the session is still up -- the engine's
+// counters prove it did -- and an answer to it would still be delivered.
 TEST_CASE("interactive F-M56: a request after the observation window is not answered",
           "[serve][interactive][m1.2][f-m56]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
@@ -964,25 +1097,40 @@ TEST_CASE("interactive F-M56: a request after the observation window is not answ
                                { "expect": { "request": "cancel", "within_ms": 10000 } },
                                { "accept_cancel": {} })",
                             R"({ "qty": "100" })", 0));
-  auto initiator = run.initiator();
-  REQUIRE(initiator->send(limit_order("SYN-W0-A", "100", "100.00")));
-  REQUIRE_ANSWERS(run, initiator, 1);
-  REQUIRE(initiator->send(replace_of("SYN-W0-A", "SYN-W0-B", "100", "101.00")));
-  REQUIRE_ANSWERS(run, initiator, 2);
-  // Whether this still reaches the broker depends on how far its Logout has
-  // got; either way it is past the window. Not REQUIREd for that reason.
-  const bool sent = initiator->send(cancel_of("SYN-W0-A", "SYN-W0-C"));
-  const auto &outcome = run.finish(); // the engine is stopped: no answer can follow
-  initiator->stop();
-  INFO("late cancel handed to the initiator's session: " << sent);
-  CHECK(shape(answers(*initiator)) == "8:0/0 9:r2/0"); // no third answer
-  CHECK(outcome.status == Status::fail);               // the proven mismatch stands
+  RawInitiator raw(run.port());
+  raw.logon();
+  (void)raw.read_messages(1);
+  raw.send(limit_order("SYN-W0-A", "100", "100.00"), "D");
+  (void)raw.read_messages(2);
+  raw.send(replace_of("SYN-W0-A", "SYN-W0-B", "100", "101.00"), "G");
+  (void)raw.read_messages(4); // the OrderCancelReject, then the broker's Logout
+  REQUIRE(raw.types() == std::vector<std::string>{"A", "8", "9", "5"});
+  CHECK(RawInitiator::field(raw.messages()[2], 102) == "2"); // the replace was the mismatch
+  raw.send(cancel_of("SYN-W0-A", "SYN-W0-C"), "F");          // after the window, provably
+  raw.logout();                                              // the answer, behind the cancel
+  (void)raw.read_for(kTimeout, false);                       // until the broker closes
+  const auto &outcome = run.finish();
+  CHECK(raw.closed());
+  CHECK(raw.types() == std::vector<std::string>{"A", "8", "9", "5"}); // no answer to the cancel
+  CHECK(outcome.status == Status::fail);                              // the proven mismatch stands
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(expectation(summary).at("result") == "mismatch");
   CHECK(summary.at("termination").at("reason") == "broker_initiated_logout");
+  const auto &counters = summary.at("session").at("counters");
+  CHECK(counters.at("app_messages_in") == 3);  // the order, the replace and the late cancel
+  CHECK(counters.at("app_messages_out") == 2); // New and the OrderCancelReject: nothing else
+  CHECK(counters.at("session_rejects_sent") == 0);
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  CHECK(order.at("status") == "New"); // neither the replace nor the late cancel touched it
+  CHECK(order.at("cl_ord_id") == "SYN-W0-A");
+  CHECK(order.at("cum_qty") == 0);
+  CHECK(order.at("versions").size() == 1);
+  CHECK(order.at("cancel_rejects").size() == 1); // only the answer to the mismatching replace
   // Whether a late cancel is recorded anywhere is not asserted: today it is
   // not (a request taken while the broker awaits its Logout answer is dropped
-  // unrecorded), and that is an open question for the owner, not a contract.
+  // unrecorded), and that is an open question for the owner (F-M56-A), not a
+  // contract.
 }
 
 // F-M56 probe, not run by default: how long after the scenario settles does
