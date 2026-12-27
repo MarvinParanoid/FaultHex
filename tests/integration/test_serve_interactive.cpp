@@ -302,12 +302,12 @@ namespace {
 std::vector<json> journal(const ServeRun &run) { return read_events(run.out() / "events.jsonl"); }
 
 std::ptrdiff_t position_of(const std::vector<json> &events, std::string_view type) {
-  const auto at = std::ranges::find_if(events, [&](const json &e) { return e.at("type") == type; });
+  const auto at = std::ranges::find_if(events, [&](const json &e) { return e.value("type", std::string{}) == type; });
   return at == events.end() ? -1 : at - events.begin();
 }
 
 std::ptrdiff_t count_of(const std::vector<json> &events, std::string_view type) {
-  return std::ranges::count_if(events, [&](const json &e) { return e.at("type") == type; });
+  return std::ranges::count_if(events, [&](const json &e) { return e.value("type", std::string{}) == type; });
 }
 
 /// F-M82: the request was held at the point O3 names -- registered after the
@@ -1114,6 +1114,8 @@ TEST_CASE("interactive F-M56: a request after the observation window is not answ
   CHECK(order.at("status") == "New"); // neither the replace nor the late cancel touched it
   CHECK(order.at("cl_ord_id") == "SYN-W0-A");
   CHECK(order.at("cum_qty") == 0);
+  CHECK(order.at("versions").size() == 1);
+  CHECK(order.at("cancel_rejects").size() == 1); // only the answer to the mismatching replace
   // Whether a late cancel is recorded anywhere is not asserted: today it is
   // not (a request taken while the broker awaits its Logout answer is dropped
   // unrecorded), and that is an open question for the owner (F-M56-A), not a
