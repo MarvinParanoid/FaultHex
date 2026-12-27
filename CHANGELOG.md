@@ -94,6 +94,9 @@ Not part of 0.2.0-alpha.1.
 
 ### Changed
 
+- **The warning for a second cancel or replace while one is unresolved** gives that
+  reason. It said that the scenario does not handle the request. The answer
+  (CxlRejReason 3), the verdict and `summary.json` → `unexpected` are unchanged.
 - **A Logon timeout no longer says that no Logon came.** The FIX engine can drop one
   without telling the broker, so the message is now "No FIX session was established
   before the Logon timeout", with what was expected and what arrived. Termination,

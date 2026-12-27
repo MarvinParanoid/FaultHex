@@ -538,6 +538,15 @@ TEST_CASE("interactive S28: repeated and competing cancels", "[serve][interactiv
     repeats += r.at("route") == "duplicate_delivery" ? 1U : 0U;
   }
   CHECK(repeats == 1);
+  // F-M81: the competing cancel was handled, and refused for a stated reason.
+  // The one after Canceled keeps the general line. The JSON counts both.
+  CHECK(outcome.warnings
+        == std::vector<std::string>{
+            "1 message(s) the scenario does not handle arrived (summary.json: unexpected)",
+            "1 request(s) refused because an earlier cancel or replace of the same order was still unresolved "
+            "(CxlRejReason 3; summary.json: unexpected)"});
+  CHECK(summary.at("warnings") == json(outcome.warnings));
+  CHECK(summary.at("unexpected").at("count") == 2);
 }
 
 // F-M51 / S29: two orders alike in everything but ClOrdID, both waiting; the
@@ -775,6 +784,8 @@ TEST_CASE("interactive: without expect a cancel request is answered as in M1.1",
   CHECK(shape(ms) == "8:0/0 9:r99/0");
   CHECK(tag(ms[1], 58) == "cancel_requests_not_supported");
   CHECK(outcome.status == Status::pass);
+  CHECK(outcome.warnings
+        == std::vector<std::string>{"1 message(s) the scenario does not handle arrived (summary.json: unexpected)"});
   const auto summary = read_json(run.out() / "summary.json");
   CHECK(summary.at("client_expectations").at("status") == "none");
   CHECK_FALSE(summary.contains("failure"));

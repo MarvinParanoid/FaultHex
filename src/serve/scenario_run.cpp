@@ -387,6 +387,7 @@ private:
   std::size_t unmatched_count_{};
   std::vector<json> unexpected_;
   std::size_t unexpected_count_{};
+  std::size_t refused_while_pending_{}; // of unexpected_count_: refused with 102=3 (F-M81)
   std::vector<json> outside_orders_;
   // client_input (contract 4.6): how each application message from the
   // initiator was classified, counted always, listed up to kMaxListed.
@@ -1484,6 +1485,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
       record.decision = "refused";
       if (!about_order || !awaiting) {
         ++unexpected_count_;
+        refused_while_pending_ += routing.route == Route::already_pending ? 1U : 0U;
         if (unexpected_.size() < kMaxListed) {
           unexpected_.push_back(json{{"event_id", record.event_id},
                                      {"kind", cancel ? "order_cancel_request" : "order_cancel_replace_request"}});
@@ -2314,9 +2316,14 @@ std::vector<std::string> ScenarioRun::warnings(Status status, const fixtures::En
     out.push_back(std::format("{} order(s) matched no free script and were rejected (summary.json: unmatched_orders)",
                               unmatched_count_));
   }
-  if (unexpected_count_ > 0) {
-    out.push_back(std::format("{} message(s) the scenario does not handle arrived (summary.json: unexpected)",
-                              unexpected_count_));
+  if (const auto unhandled = unexpected_count_ - refused_while_pending_; unhandled > 0) {
+    out.push_back(
+        std::format("{} message(s) the scenario does not handle arrived (summary.json: unexpected)", unhandled));
+  }
+  if (refused_while_pending_ > 0) {
+    out.push_back(std::format("{} request(s) refused because an earlier cancel or replace of the same order was still "
+                              "unresolved (CxlRejReason 3; summary.json: unexpected)",
+                              refused_while_pending_));
   }
   if (repeated_deliveries_ > 0) {
     out.push_back(std::format("an order already held was delivered again {} time(s); it was not executed again",
