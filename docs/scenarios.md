@@ -337,6 +337,14 @@ never acted on twice. A request about another order never decides this
 order's expectation. Session messages (Heartbeat, TestRequest, Resend,
 Logout) are not requests.
 
+**After the scenario settles.** Once every script has completed or stopped
+at a failed expectation, requests are still answered during the
+`after_last_step_ms` window. With `"logout": "broker"`, a request that
+reaches the broker after the window, while it is logging out, is neither
+answered nor recorded. If your test sends a request after the last scripted
+step and waits for the answer, use `"logout": "await_initiator"` and log out
+when you have it.
+
 ### How requests are answered
 
 Every request is routed before the scenario sees it. The first rule that
