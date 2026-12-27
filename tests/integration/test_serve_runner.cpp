@@ -640,7 +640,7 @@ TEST_CASE("serve: a Logon followed at once by a disconnect is seen, however late
   INFO(outcome.summary);
   CHECK(outcome.simulator == Status::error);
   CHECK(outcome.termination == Termination::connection_lost);
-  CHECK_FALSE(run.printed("No Logon before the logon timeout"));
+  CHECK_FALSE(run.printed("No FIX session was established before the Logon timeout"));
   CHECK(run.printed("Session established"));
   const auto events = read_events(run.out() / "events.jsonl");
   const auto has = [&](std::string_view type) {

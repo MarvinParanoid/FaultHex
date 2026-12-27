@@ -118,7 +118,7 @@ faulthex_add_serve_usage_test(cli.serve.config.missing_file "not a readable file
   --config ${FAULTHEX_SERVE_BAD}/does-not-exist.json --out ${FAULTHEX_SERVE_UNUSED})
 faulthex_add_serve_usage_test(cli.serve.config.malformed "not valid JSON \\(syntax error at byte"
   --config ${FAULTHEX_SERVE_BAD}/malformed.json --out ${FAULTHEX_SERVE_UNUSED})
-faulthex_add_serve_usage_test(cli.serve.config.invalid_port "session.listen_port must be between 1 and 65535"
+faulthex_add_serve_usage_test(cli.serve.config.invalid_port "session.listen_port must be between 0 and 65535"
   --config ${FAULTHEX_SERVE_BAD}/invalid-port.json --out ${FAULTHEX_SERVE_UNUSED})
 faulthex_add_serve_usage_test(cli.serve.config.unknown_key "session.password is not a known parameter"
   --config ${FAULTHEX_SERVE_BAD}/unknown-key.json --out ${FAULTHEX_SERVE_UNUSED})

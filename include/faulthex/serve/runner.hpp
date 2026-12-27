@@ -131,9 +131,11 @@ struct ServeOutcome {
   /// when the simulator itself has no ERROR. Without expectations it is the
   /// simulator's.
   experiment::Status status{experiment::Status::error};
-  /// Why a client expectation failed, in a few lines for the terminal (M1.2).
-  /// Empty when none did. Never raw FIX: identifiers go through the
-  /// evidence allow-list.
+  /// Why the run did not pass, in a few lines for the terminal and
+  /// summary.json: a failed client expectation (M1.2), an order that matched
+  /// no script, a Logon that never became a session. Empty for PASS, and
+  /// when the summary already says all there is. Never raw FIX: values go
+  /// through the evidence allow-list.
   std::vector<std::string> diagnosis;
   ExternalBusiness external_business{ExternalBusiness::not_evaluated};
   Termination termination{Termination::internal_error};

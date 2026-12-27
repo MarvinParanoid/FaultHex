@@ -6,11 +6,11 @@
 #include "faulthex/serve/refusal.hpp"
 
 #include "experiment/checks.hpp"
+#include "endpoint.hpp"
 #include "run_support.hpp"
 
 #include "faulthex/build_info.hpp"
 #include "faulthex/fixtures/engine.hpp"
-#include "faulthex/fixtures/session_config.hpp"
 #include "faulthex/trace/journal.hpp"
 
 #include <nlohmann/json.hpp>
@@ -51,6 +51,8 @@ constexpr auto kLogoutGrace = 10s;
 struct Observed {
   bool listening{};
   std::string listen_error;
+  Endpoint endpoint;
+  fixtures::ArrivalObservation arrivals;
   std::optional<fixtures::LogonDetails> logon;
   std::optional<fixtures::InboundOrder> first;
   std::optional<ProfileViolation> violation;
@@ -208,7 +210,7 @@ private:
   }
   [[nodiscard]] Clock::time_point after(std::chrono::seconds s) const { return Clock::now() + s; }
 
-  void session(fixtures::BrokerEngine &engine);
+  void session(Opened &opened);
   void handle_order(fixtures::BrokerEngine &engine);
   void wait_logout(fixtures::BrokerEngine &engine);
   /// session-only: holds the session for the planned period, then ends it.
@@ -341,7 +343,8 @@ void Run::record_outside_order(const fixtures::InboundOrder &order) {
 json Run::decision_json(const fixtures::LogonDecision &d) const { return detail::decision_json(d, text_); }
 
 json Run::sequence_json(const fixtures::EngineCounters &c) const {
-  return detail::sequence_json(sequence_, c, seen_.logon_decision_id, text_);
+  return detail::sequence_json(sequence_, c, seen_.logon_decision_id, seen_.termination == Termination::logon_timeout,
+                               text_);
 }
 
 void Run::logon_rejected(const fixtures::LogonDecision &decision) {
@@ -664,32 +667,25 @@ void Run::hold(fixtures::BrokerEngine &engine) {
   say(orderly ? "Session closed: the initiator answered the Logout" : "Session closed without a Logout answer");
 }
 
-void Run::session(fixtures::BrokerEngine &engine) {
+void Run::session(Opened &opened) {
   const auto &config = options_.config;
 
-  // LISTENING: the acceptor really bound the configured port.
-  try {
-    const auto bound = engine.start();
-    if (bound != config.session.listen_port) {
-      seen_.listen_error =
-          std::format("the acceptor bound {} instead of {}", bound, config.session.listen_port);
-    } else {
-      seen_.listening = true;
-    }
-  } catch (const std::exception &e) {
-    seen_.listen_error = std::format("cannot listen on {}:{}: {}", kListenAddress,
-                                     config.session.listen_port, e.what());
-  }
-  if (!seen_.listening) {
-    note("listen_failed", {{"detail", seen_.listen_error}});
-    seen_.termination = Termination::internal_error;
-    seen_.internal_error = seen_.listen_error;
+  // LISTENING: the acceptor bound its port and ready.json says so.
+  seen_.listening = opened.ready;
+  seen_.listen_error = opened.error;
+  seen_.listening_id = opened.listening_id;
+  if (opened.stopped) {
+    seen_.termination = Termination::interrupted;
     return;
   }
-  seen_.listening_id = note("listening", {{"address", kListenAddress},
-                                          {"port", config.session.listen_port}});
+  if (!opened.ready) {
+    seen_.termination = Termination::internal_error;
+    seen_.internal_error = opened.error;
+    return;
+  }
+  auto &engine = *opened.engine;
   enter(State::listening);
-  say(std::format("Listening: {}:{}", kListenAddress, config.session.listen_port));
+  say(std::format("Listening: {}:{}", kListenAddress, seen_.endpoint.effective));
   enter(State::waiting_logon);
   say("Waiting for FIX Logon");
 
@@ -704,9 +700,10 @@ void Run::session(fixtures::BrokerEngine &engine) {
                 after(config.timeouts.logon), options_.stop_requested)) {
   case Woke::condition: break;
   case Woke::timeout:
-    note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()}});
+    note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()},
+                           {"arrivals", arrivals_json(engine.arrivals())}});
     seen_.termination = Termination::logon_timeout;
-    say("No Logon before the logon timeout");
+    say("No FIX session was established before the Logon timeout");
     return;
   case Woke::stopped:
     seen_.termination = Termination::interrupted;
@@ -817,8 +814,7 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
   const auto &config = options_.config;
 
   add(CheckKind::evidence, "serve.listening",
-      std::format("the acceptor was listening on {}:{}", kListenAddress, config.session.listen_port),
-      seen_.listening, seen_.listening ? "bound" : seen_.listen_error, {seen_.listening_id});
+      seen_.endpoint.statement(), seen_.listening, seen_.listening ? "bound" : seen_.listen_error, {seen_.listening_id});
   if (!seen_.listening) {
     return;
   }
@@ -844,7 +840,7 @@ void Run::step_checks(std::vector<Check> &out, const fixtures::EngineCounters &c
       seen_.logon_id != 0,
       seen_.logon ? std::format("HeartBtInt={} ResetSeqNumFlag={}", seen_.logon->heartbeat_seconds,
                                 seen_.logon->reset_seq_num ? "Y" : "N")
-                  : std::string{"no Logon"},
+                  : std::string{"no session"},
       {seen_.logon_id});
   if (seen_.logon_id == 0) {
     return;
@@ -1009,7 +1005,7 @@ json Run::manifest() const {
       {"profile", config.profile.name},
       {"config_file", options_.config_file.filename().string()},
       {"artifacts", options_.out.string()},
-      {"listen", {{"address", kListenAddress}, {"port", config.session.listen_port}}},
+      {"listen", seen_.endpoint.manifest()},
       {"pins",
        {{"quickfix", build.quickfix_commit},
         {"quickfix_patch_stack", build.quickfix_patch_stack},
@@ -1052,7 +1048,7 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
   for (const auto &check : outcome.checks) {
     checks.push_back(to_json(check));
   }
-  return json{
+  json out{
       {"mode", "serve"},
       {"status", experiment::to_string(outcome.simulator)},
       {"summary", outcome.summary},
@@ -1078,11 +1074,14 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
       {"warnings", outcome.warnings},
       {"session",
        {{"listen_address", kListenAddress},
-        {"listen_port", options_.config.session.listen_port},
+        {"listen_port", seen_.endpoint.port()},
+        {"requested_listen_port", seen_.endpoint.requested},
+        {"effective_listen_port", seen_.endpoint.effective_json()},
         {"sender_comp_id", options_.config.session.sender_comp_id},
         {"target_comp_id", options_.config.session.target_comp_id},
         {"logon", logon},
         {"sequence", sequence_json(counters)},
+        {"arrivals", arrivals_json(seen_.arrivals)},
         {"counters", to_json(counters)},
         {"session_rejects", session_evidence_.rejects_json(counters)},
         {"business_message_rejects", session_evidence_.business_rejects_json(counters)},
@@ -1112,6 +1111,10 @@ json Run::summary(const ServeOutcome &outcome, const fixtures::EngineCounters &c
       {"text_encoding", text_.to_json()},
       {"events_recorded", journal_.events_recorded()},
       {"checks", checks}};
+  if (!outcome.diagnosis.empty()) {
+    out["diagnosis"] = outcome.diagnosis;
+  }
+  return out;
 }
 
 std::vector<std::string> Run::warnings(Status status, const fixtures::EngineCounters &counters) const {
@@ -1197,41 +1200,45 @@ ServeOutcome Run::execute() {
   model::BrokerSnapshot ledger;
   std::vector<json> reports;
   {
-    fixtures::BrokerEngine engine(
-        fixtures::serve_acceptor_settings(
-            options_.out / "quickfix" / "store", options_.out / "quickfix" / "log",
-            fix44_dictionary_path(),
-            fixtures::AcceptorSession{.sender_comp_id = config.session.sender_comp_id,
-                                      .target_comp_id = config.session.target_comp_id,
-                                      .listen_port = config.session.listen_port,
-                                      .allow_user_defined_fields = config.session.allow_user_defined_fields,
-                                      .check_latency = config.session.check_latency}),
-        model::OrderIdentity{.order_id = order_id_, .ack_exec_id = ack_exec_id_},
-        admission(config.profile));
-
-    engine.enforce_run_session_policy();
-    if (config.profile.kind == ProfileKind::session_only) {
-      engine.take_no_application_messages();
-    }
+    const auto make = [&](std::string settings) {
+      auto made = std::make_unique<fixtures::BrokerEngine>(
+          std::move(settings), model::OrderIdentity{.order_id = order_id_, .ack_exec_id = ack_exec_id_},
+          admission(config.profile));
+      made->enforce_run_session_policy();
+      if (config.profile.kind == ProfileKind::session_only) {
+        made->take_no_application_messages();
+      }
+      return made;
+    };
+    seen_.endpoint.requested = config.session.listen_port;
+    std::unique_ptr<fixtures::BrokerEngine> broker;
     if (!config_written) {
       seen_.termination = Termination::internal_error;
       seen_.internal_error = std::format("config.json could not be written: {}", config_written.error());
     } else {
-      session(engine);
+      auto opened = open_endpoint(config.session, options_.out, journal_, options_.stop_requested,
+                                  [this](std::string_view type, const json &context) { return note(type, context); },
+                                  make);
+      seen_.endpoint = opened.endpoint;
+      session(opened);
+      broker = std::move(opened.engine);
     }
 
-    // Stop the acceptor before reading the final state: stop() returns once
-    // QuickFIX's threads are done, so no callback can still be in flight
-    // when the counters are read or when the engine is destroyed.
-    engine.stop();
-    counters = engine.counters();
-    sequence_ = engine.sequence();
-    session_evidence_.take(engine.session_messages(),
-                           [this](std::string_view type, const json &context) { return note(type, context); });
-    ledger = engine.snapshot();
-    for (const auto &id : {ack_exec_id_, fill_exec_id_}) {
-      if (const auto report = engine.issued_report(id)) {
-        reports.push_back(to_json(*report, text_));
+    if (broker) {
+      // Stop the acceptor before reading the final state: stop() returns once
+      // QuickFIX's threads are done, so no callback can still be in flight
+      // when the counters are read or when the engine is destroyed.
+      broker->stop();
+      counters = broker->counters();
+      sequence_ = broker->sequence();
+      seen_.arrivals = broker->arrivals();
+      session_evidence_.take(broker->session_messages(),
+                             [this](std::string_view type, const json &context) { return note(type, context); });
+      ledger = broker->snapshot();
+      for (const auto &id : {ack_exec_id_, fill_exec_id_}) {
+        if (const auto report = broker->issued_report(id)) {
+          reports.push_back(to_json(*report, text_));
+        }
       }
     }
   }
@@ -1258,6 +1265,12 @@ ServeOutcome Run::execute() {
   outcome.summary = summarise(outcome.simulator, outcome.checks, seen_.termination, config.profile.name);
   if (!seen_.internal_error.empty() && outcome.simulator == Status::error) {
     outcome.summary = std::format("serve: {}", seen_.internal_error);
+  }
+  if (outcome.simulator == Status::error) {
+    outcome.diagnosis = explain_no_session(seen_.termination, config.session, seen_.endpoint, seen_.arrivals,
+                                           sequence_.decisions.empty() ? std::nullopt
+                                                                       : std::optional{sequence_.decisions.front()},
+                                           text_);
   }
   outcome.warnings = warnings(outcome.simulator, counters);
 

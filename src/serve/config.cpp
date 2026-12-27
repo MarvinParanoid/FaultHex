@@ -336,7 +336,7 @@ std::expected<ServeConfig, ConfigError> parse_config(std::string_view text) {
   }
   config.session.sender_comp_id = *sender;
   config.session.target_comp_id = *target;
-  const auto port = integer_at(session["listen_port"], "session.listen_port", 1, 65'535);
+  const auto port = integer_at(session["listen_port"], "session.listen_port", 0, 65'535);
   if (!port) {
     return std::unexpected(port.error());
   }

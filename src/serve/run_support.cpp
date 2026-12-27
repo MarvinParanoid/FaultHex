@@ -29,7 +29,7 @@ std::expected<void, std::string> claim(const std::filesystem::path &out) {
     }
     if (!std::filesystem::is_empty(out, ec)) {
       return std::unexpected(std::format(
-          "{} already exists and is not empty; refusing to overwrite a previous run", out.string()));
+          "{} already exists and is not empty; refusing to overwrite a previous run. Give --out a new directory", out.string()));
     }
   }
   std::filesystem::create_directories(out, ec);
@@ -247,7 +247,7 @@ json decision_json(const fixtures::LogonDecision &d, TextNotes &text_) {
 }
 
 json sequence_json(const fixtures::SequenceObservation &sequence_, const fixtures::EngineCounters &c,
-                   std::uint64_t decision_event_id, TextNotes &text_) {
+                   std::uint64_t decision_event_id, bool logon_timed_out, TextNotes &text_) {
   const auto number = [](const std::optional<std::uint64_t> &v) { return v ? json(*v) : json(nullptr); };
   const bool have_initial = sequence_.initial_expected_incoming && sequence_.initial_next_outgoing;
   json out{{"policy", fixtures::kSequencePolicyName},
@@ -265,7 +265,8 @@ json sequence_json(const fixtures::SequenceObservation &sequence_, const fixture
     out["decision"] = "none";
     out["decided_by"] = nullptr;
     out["reason"] = "no_logon_observed";
-    out["detail"] = "no Logon reached the broker, and the FIX engine refused none on its own";
+    out["detail"] = logon_timed_out ? kNoSessionBeforeTimeout
+                                    : "The run ended before a Logon was decided on.";
   } else {
     const auto &d = sequence_.decisions.front();
     const bool by_policy = d.by == fixtures::LogonDecision::By::sequence_policy;
@@ -300,7 +301,7 @@ json sequence_json(const fixtures::SequenceObservation &sequence_, const fixture
   out["meaning"] =
       "policy and store are configured; initial is the broker's store as observed before it took a "
       "connection; logon holds the run's first Logon as observed (unavailable when the FIX engine "
-      "refused it before the broker saw it, or when none arrived); decision and reason are derived "
+      "refused or dropped it before the broker saw it, or when none arrived); decision and reason are derived "
       "by the policy, or taken from the FIX engine's Logout; observed counts the session's "
       "retransmission traffic over the whole run";
   return out;

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <format>
+#include <functional>
 #include <sstream>
 #include <utility>
 
@@ -39,8 +40,56 @@ struct EngineParts {
 
 } // namespace
 
+namespace {
+
+/// A LogFactory that also tells the broker of every message QuickFIX logs as
+/// incoming. Which log it writes to is the engine's own statement: a
+/// session's log if the message named that session, the general log if it
+/// named none. The logs themselves are written by `inner`, unchanged.
+class WatchedLogFactory : public FIX::LogFactory {
+public:
+  using Sink = std::function<void(bool for_session, const std::string &message)>;
+  WatchedLogFactory(FIX::LogFactory &inner, Sink sink)
+      : inner_(inner),
+        sink_(std::move(sink)) {}
+
+  FIX::Log *create() override { return new Watched(inner_.create(), sink_, false); }
+  FIX::Log *create(const FIX::SessionID &id) override { return new Watched(inner_.create(id), sink_, true); }
+  void destroy(FIX::Log *log) override {
+    if (auto *watched = dynamic_cast<Watched *>(log); watched != nullptr) {
+      inner_.destroy(watched->inner);
+      delete watched;
+    }
+  }
+
+private:
+  struct Watched : FIX::Log {
+    Watched(FIX::Log *log, const Sink &to, bool session)
+        : inner(log),
+          sink(to),
+          for_session(session) {}
+    void clear() override { inner->clear(); }
+    void backup() override { inner->backup(); }
+    void onIncoming(const std::string &message) override {
+      inner->onIncoming(message);
+      sink(for_session, message);
+    }
+    void onOutgoing(const std::string &message) override { inner->onOutgoing(message); }
+    void onEvent(const std::string &text) override { inner->onEvent(text); }
+    FIX::Log *inner;
+    const Sink &sink;
+    bool for_session;
+  };
+
+  FIX::LogFactory &inner_;
+  Sink sink_;
+};
+
+} // namespace
+
 struct BrokerEngine::Impl : EngineParts<FIX::SocketAcceptor> {
   using EngineParts::EngineParts;
+  std::unique_ptr<WatchedLogFactory> watched_log;
 };
 
 struct ClientEngine::Impl : EngineParts<FIX::SocketInitiator> {
@@ -153,8 +202,13 @@ std::expected<StartedBroker, std::string> start_broker(
 std::uint16_t BrokerEngine::start() {
   impl_->store = std::make_unique<FIX::FileStoreFactory>(impl_->settings);
   impl_->log = std::make_unique<FIX::FileLogFactory>(impl_->settings);
-  impl_->connector =
-      std::make_unique<FIX::SocketAcceptor>(*this, *impl_->store, impl_->settings, *impl_->log);
+  FIX::LogFactory *log = impl_->log.get();
+  if (run_session_policy_) {
+    impl_->watched_log = std::make_unique<WatchedLogFactory>(
+        *impl_->log, [this](bool for_session, const std::string &message) { note_arrival(for_session, message); });
+    log = impl_->watched_log.get();
+  }
+  impl_->connector = std::make_unique<FIX::SocketAcceptor>(*this, *impl_->store, impl_->settings, *log);
   if (run_session_policy_) {
     // The session exists once the acceptor is constructed and takes no
     // connection until start(): its store's numbers here are the run's
@@ -187,8 +241,47 @@ void BrokerEngine::stop() {
     impl_->connector->stop();
     impl_->connector.reset();
   }
+  impl_->watched_log.reset();
   impl_->log.reset();
   impl_->store.reset();
+}
+
+/// Called on QuickFIX's thread from inside its logging: it must not throw, and
+/// must not call back into the engine.
+void BrokerEngine::note_arrival(bool for_session, const std::string &message) {
+  if (for_session) {
+    const std::lock_guard lock(mutex_);
+    arrivals_.for_session += 1;
+    return;
+  }
+  bool begin = false;
+  bool sender = false;
+  bool target = false;
+  if (const auto id = with_lock([this] { return session_; }); id) {
+    try {
+      FIX::Message read;
+      if (read.setStringHeader(message)) {
+        const auto differs = [&](int tag, const std::string &expected) {
+          return read.getHeader().isSetField(tag) && read.getHeader().getField(tag) != expected;
+        };
+        begin = differs(FIX::FIELD::BeginString, id->getBeginString().getValue());
+        sender = differs(FIX::FIELD::SenderCompID, id->getTargetCompID().getValue());
+        target = differs(FIX::FIELD::TargetCompID, id->getSenderCompID().getValue());
+      }
+    } catch (const std::exception &) {
+      begin = sender = target = false; // unreadable: it arrived, and no more is said of it
+    }
+  }
+  const std::lock_guard lock(mutex_);
+  if (arrivals_.for_no_session++ == 0) {
+    arrivals_.begin_string_differs = begin;
+    arrivals_.sender_comp_id_differs = sender;
+    arrivals_.target_comp_id_differs = target;
+  }
+}
+
+ArrivalObservation BrokerEngine::arrivals() const {
+  return with_lock([this] { return arrivals_; });
 }
 
 std::expected<void, std::string> BrokerEngine::acknowledge() {

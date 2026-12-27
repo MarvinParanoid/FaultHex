@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -177,7 +178,22 @@ public:
   ServeRun(const ServeRun &) = delete;
   ServeRun &operator=(const ServeRun &) = delete;
 
-  [[nodiscard]] std::uint16_t port() const { return config_.session.listen_port; }
+  /// The port the run listens on; for a run given port 0, once it says so.
+  [[nodiscard]] std::uint16_t port() const {
+    if (config_.session.listen_port != 0) {
+      return config_.session.listen_port;
+    }
+    REQUIRE(wait_printed("Listening:"));
+    return read_json(out_ / "ready.json").at("port").get<std::uint16_t>();
+  }
+  /// Every line printed so far that contains `text`.
+  [[nodiscard]] std::vector<std::string> printed_lines(std::string_view text) const {
+    const std::lock_guard lock(mutex_);
+    std::vector<std::string> found;
+    std::ranges::copy_if(lines_, std::back_inserter(found),
+                         [&](const std::string &line) { return line.find(text) != std::string::npos; });
+    return found;
+  }
   [[nodiscard]] const std::filesystem::path &out() const { return out_; }
   [[nodiscard]] const fixtures::RunDirectory &dir() const { return dir_; }
   void request_stop() { stop_.store(true); }

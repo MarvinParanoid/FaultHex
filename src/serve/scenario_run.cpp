@@ -28,12 +28,12 @@
 #include "faulthex/serve/scenario.hpp"
 
 #include "experiment/checks.hpp"
+#include "endpoint.hpp"
 #include "run_support.hpp"
 
 #include "faulthex/build_info.hpp"
 #include "faulthex/fixtures/engine.hpp"
 #include "faulthex/fixtures/event_queue.hpp"
-#include "faulthex/fixtures/session_config.hpp"
 #include "faulthex/trace/journal.hpp"
 
 #include <nlohmann/json.hpp>
@@ -297,7 +297,7 @@ private:
                            [this](std::string_view type, const json &context) { return note(type, context); });
   }
 
-  void session(fixtures::BrokerEngine &engine);
+  void session(Opened &opened);
   void run_scripts(fixtures::BrokerEngine &engine);
   void on_order(fixtures::BrokerEngine &engine, std::size_t index);
   void on_request(fixtures::BrokerEngine &engine, std::size_t index, Clock::time_point at);
@@ -319,7 +319,10 @@ private:
   void answer_request_step(fixtures::BrokerEngine &engine, std::size_t script, const Step &step, StepRecord &record);
   [[nodiscard]] json client_expectations_json() const;
   [[nodiscard]] json requests_json() const;
-  [[nodiscard]] std::vector<std::string> diagnosis() const;
+  [[nodiscard]] std::vector<std::string> diagnosis(Status status) const;
+  void explain_expectation(std::vector<std::string> &out, const ExpectRecord &e, std::size_t script) const;
+  void explain_unmatched(std::vector<std::string> &out) const;
+  void explain_open_scripts(std::vector<std::string> &out) const;
   [[nodiscard]] const ExpectRecord *first_failed_expectation(std::size_t *script = nullptr) const;
   void on_unsupported(std::size_t index);
   void on_step(fixtures::BrokerEngine &engine, std::size_t script);
@@ -365,6 +368,8 @@ private:
 
   bool listening_{};
   std::string listen_error_;
+  Endpoint endpoint_;
+  fixtures::ArrivalObservation arrivals_;
   std::uint64_t listening_id_{}, logon_id_{}, end_id_{}, logon_decision_id_{};
   std::optional<fixtures::LogonDetails> logon_;
   std::optional<fixtures::LogonDecision> logon_decision_;
@@ -421,27 +426,23 @@ private:
 // Session
 // ---------------------------------------------------------------------------
 
-void ScenarioRun::session(fixtures::BrokerEngine &engine) {
+void ScenarioRun::session(Opened &opened) {
   const auto &config = options_.config;
-  try {
-    const auto bound = engine.start();
-    if (bound != config.session.listen_port) {
-      listen_error_ = std::format("the acceptor bound {} instead of {}", bound, config.session.listen_port);
-    } else {
-      listening_ = true;
-    }
-  } catch (const std::exception &e) {
-    listen_error_ = std::format("cannot listen on {}:{}: {}", kListenAddress, config.session.listen_port, e.what());
-  }
-  if (!listening_) {
-    note("listen_failed", {{"detail", listen_error_}});
-    termination_ = Termination::internal_error;
-    internal_error_ = listen_error_;
+  listening_ = opened.ready;
+  listen_error_ = opened.error;
+  listening_id_ = opened.listening_id;
+  if (opened.stopped) {
+    termination_ = Termination::interrupted;
     return;
   }
-  listening_id_ = note("listening", {{"address", kListenAddress}, {"port", config.session.listen_port}});
+  if (!opened.ready) {
+    termination_ = Termination::internal_error;
+    internal_error_ = opened.error;
+    return;
+  }
+  auto &engine = *opened.engine;
   enter(State::listening);
-  say(std::format("Listening: {}:{}", kListenAddress, config.session.listen_port));
+  say(std::format("Listening: {}:{}", kListenAddress, endpoint_.effective));
   enter(State::waiting_logon);
   say("Waiting for FIX Logon");
 
@@ -481,9 +482,10 @@ void ScenarioRun::session(fixtures::BrokerEngine &engine) {
       if (refused_first()) {
         return;
       }
-      note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()}});
+      note("logon_timeout", {{"logon_timeout_s", config.timeouts.logon.count()},
+                             {"arrivals", arrivals_json(engine.arrivals())}});
       termination_ = Termination::logon_timeout;
-      say("No Logon before the logon timeout");
+      say("No FIX session was established before the Logon timeout");
       return;
     }
     if (waited.event->source == QueuedEvent::Source::inbound
@@ -816,11 +818,14 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
   }
 
   const auto unmatched = [&](const std::string &code, int reason, std::string_view why, json candidates,
-                             std::string_view classification = "unsupported_by_scenario") {
+                             std::string_view classification = "unsupported_by_scenario", json unreadable = nullptr) {
     classify_input(classification, received_id, code);
     ++unmatched_count_;
     if (unmatched_.size() < kMaxListed) {
       unmatched_.push_back(json{{"event_id", received_id}, {"code", code}, {"candidates", std::move(candidates)}});
+      if (!unreadable.is_null()) {
+        unmatched_.back()["unreadable"] = std::move(unreadable);
+      }
     }
     note("order_unmatched", {{"event_id", received_id}, {"code", code}, {"detail", why}});
     refuse_unbound(engine, inbound, code, reason, why);
@@ -836,7 +841,10 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
     // scenario; a missing or malformed field is the initiator's.
     const bool modelled_gap = inbound.order.error().kind == fixtures::OrderReadError::Kind::unsupported_value;
     unmatched(code, ord_rej_reason(code), "the order could not be read as one the broker models", json::array(),
-              modelled_gap ? "unsupported_by_scenario" : "fix_violation");
+              modelled_gap ? "unsupported_by_scenario" : "fix_violation",
+              json{{"tag", inbound.order.error().tag},
+                   {"kind", fixtures::to_string(inbound.order.error().kind)},
+                   {"detail", text_.put("orders.unreadable.detail", inbound.order.error().detail, kMaxDetailText)}});
     return;
   }
   const auto &order = *inbound.order;
@@ -1915,14 +1923,100 @@ json ScenarioRun::requests_json() const {
   return json{{"count", requests_.size()}, {"listed", listed}};
 }
 
-std::vector<std::string> ScenarioRun::diagnosis() const {
+/// The lines behind a verdict that is not PASS, from what the run already
+/// decided: nothing is matched or judged again here.
+std::vector<std::string> ScenarioRun::diagnosis(Status status) const {
   std::vector<std::string> out;
   std::size_t i = 0;
-  const auto *e = first_failed_expectation(&i);
-  if (e == nullptr) {
+  if (const auto *e = first_failed_expectation(&i); e != nullptr) {
+    explain_expectation(out, *e, i);
     return out;
   }
-  const auto &id = scenario_.orders[i].id;
+  if (status != Status::error || !listening_) {
+    return out; // a run that never listened: its summary is the whole story
+  }
+  if (out = explain_no_session(termination_, options_.config.session, endpoint_, arrivals_, logon_decision_, text_);
+      !out.empty()) {
+    return out;
+  }
+  explain_unmatched(out);
+  explain_open_scripts(out);
+  return out;
+}
+
+/// Each refused order against every script it could have taken. With several,
+/// none is presented as the intended one.
+void ScenarioRun::explain_unmatched(std::vector<std::string> &out) const {
+  constexpr std::size_t kMost = 5;
+  for (std::size_t n = 0; n < unmatched_.size(); ++n) {
+    if (n == kMost) {
+      out.push_back(std::format("... and {} more (summary.json: unmatched_orders)", unmatched_count_ - n));
+      return;
+    }
+    const auto &order = unmatched_[n];
+    const auto code = order.at("code").get<std::string>();
+    const auto &candidates = order.at("candidates");
+    if (order.contains("unreadable")) {
+      out.push_back(std::format("An order could not be taken: {}",
+                                order.at("unreadable").at("detail").get<std::string>()));
+      continue;
+    }
+    if (code != std::string{"no_matching_script"}) {
+      out.push_back(std::format("An order could not be taken: {}", code));
+      continue;
+    }
+    if (candidates.empty()) {
+      out.push_back(std::format("An order arrived that no script was left for: the scenario has {} order(s), and each "
+                                "script takes one",
+                                scenario_.orders.size()));
+      continue;
+    }
+    out.push_back(candidates.size() == 1
+                      ? std::string{"An order did not match the scenario:"}
+                      : std::format("An order matched none of the {} free scripts:", candidates.size()));
+    for (std::size_t k = 0; k < candidates.size(); ++k) {
+      if (k == kMost) {
+        out.push_back(std::format("  ... and {} more scripts (summary.json: unmatched_orders)", candidates.size() - k));
+        break;
+      }
+      const auto &c = candidates.at(k);
+      const auto script = c.at("script").get<std::string>();
+      if (!c.contains("mismatches")) {
+        out.push_back(std::format("  script {}: {}", script, c.value("detail", c.at("result").get<std::string>())));
+        continue;
+      }
+      for (const auto &m : c.at("mismatches")) {
+        out.push_back(std::format("  script {}: {} expected {}, observed {}", script, field_name(m.at("tag").get<int>()),
+                                  m.at("expected").get<std::string>(), m.at("observed").get<std::string>()));
+      }
+    }
+  }
+}
+
+/// What the scenario was still waiting for when the run ended. The window was
+/// not observed whole, so this never says what the client would have done.
+void ScenarioRun::explain_open_scripts(std::vector<std::string> &out) const {
+  for (const auto &refusal : session_evidence_.engine_refusals()) {
+    out.push_back(std::format("{}; the scenario never saw it", refusal));
+  }
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    const auto &id = scenario_.orders[i].id;
+    if (scripts_[i].state == ScriptState::unbound && unmatched_count_ == 0) {
+      out.push_back(std::format("Script '{}' never got its order; the run ended by {}", id, to_string(termination_)));
+    }
+    for (const auto &e : scripts_[i].expects) {
+      if (e.result == ExpectResult::not_evaluated) {
+        out.push_back(std::format("Script '{}', step {}: {} was expected within {} ms, but the wait was cut short: {}",
+                                  id, e.step, message_name(e.request), e.within_ms, e.detail));
+      }
+    }
+  }
+}
+
+void ScenarioRun::explain_expectation(std::vector<std::string> &out, const ExpectRecord &failed,
+                                      std::size_t script) const {
+  const auto *e = &failed;
+  const auto &id = scenario_.orders[script].id;
   out.push_back(std::format("Script '{}', step {}: expected {}{} within {} ms", id, e->step,
                             message_name(e->request),
                             e->qty ? std::format(" (qty {}{})", *e->qty,
@@ -1934,6 +2028,12 @@ std::vector<std::string> ScenarioRun::diagnosis() const {
   case ExpectResult::not_received:
     out.push_back(std::format("Observed: no request about this order in the window ({} ms to {} ms)", e->activated_ms,
                               e->deadline_ms));
+    if (const auto others = std::ranges::count_if(
+            requests_, [&](const RequestRecord &r) { return !r.script && r.received_ms >= e->activated_ms; });
+        others > 0) {
+      out.push_back(std::format("Also observed: {} request(s) naming no order of this run (summary.json: requests)",
+                                others));
+    }
     break;
   case ExpectResult::premature:
     out.push_back(std::format("Observed: a {} request at {} ms, before the scenario's expected point",
@@ -1953,7 +2053,6 @@ std::vector<std::string> ScenarioRun::diagnosis() const {
     out.push_back(std::format("Broker answered: {}", e->answer));
   }
   out.emplace_back("Details: summary.json client_expectations, events.jsonl");
-  return out;
 }
 
 std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters, const model::BookSnapshot &book,
@@ -1969,9 +2068,7 @@ std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters,
                         .observed = std::move(observed),
                         .evidence = std::move(evidence)});
   };
-  const auto &config = options_.config;
-  add(CheckKind::evidence, "serve.listening",
-      std::format("the acceptor was listening on {}:{}", kListenAddress, config.session.listen_port), listening_,
+  add(CheckKind::evidence, "serve.listening", endpoint_.statement(), listening_,
       listening_ ? "bound" : listen_error_, {listening_id_});
   if (listening_) {
     add(CheckKind::evidence, "serve.session_established", "the configured initiator logged on",
@@ -2197,7 +2294,7 @@ json ScenarioRun::manifest() const {
               {"scenario_file", options_.scenario_file.filename().string()},
               {"scenario", {{"schema", kScenarioSchema}, {"name", scenario_.name}, {"sha256", scenario_.sha256}}},
               {"artifacts", options_.out.string()},
-              {"listen", {{"address", kListenAddress}, {"port", config.session.listen_port}}},
+              {"listen", endpoint_.manifest()},
               {"pins",
                {{"quickfix", build.quickfix_commit},
                 {"quickfix_patch_stack", build.quickfix_patch_stack},
@@ -2326,11 +2423,14 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
       {"orders_outside_run_session", outside_orders_},
       {"session",
        {{"listen_address", kListenAddress},
-        {"listen_port", options_.config.session.listen_port},
+        {"listen_port", endpoint_.port()},
+        {"requested_listen_port", endpoint_.requested},
+        {"effective_listen_port", endpoint_.effective_json()},
         {"sender_comp_id", options_.config.session.sender_comp_id},
         {"target_comp_id", options_.config.session.target_comp_id},
         {"logon", logon},
-        {"sequence", sequence_json(sequence_, counters, logon_decision_id_, text_)},
+        {"sequence", sequence_json(sequence_, counters, logon_decision_id_, termination_ == Termination::logon_timeout, text_)},
+        {"arrivals", arrivals_json(arrivals_)},
         {"counters", to_json(counters)},
         {"session_rejects", session_evidence_.rejects_json(counters)},
         {"business_message_rejects", session_evidence_.business_rejects_json(counters)},
@@ -2408,33 +2508,37 @@ ServeOutcome ScenarioRun::execute() {
   fixtures::EngineCounters counters;
   model::BookSnapshot book;
   {
-    fixtures::BrokerEngine engine(
-        fixtures::serve_acceptor_settings(
-            options_.out / "quickfix" / "store", options_.out / "quickfix" / "log", fix44_dictionary_path(),
-            fixtures::AcceptorSession{.sender_comp_id = config.session.sender_comp_id,
-                                      .target_comp_id = config.session.target_comp_id,
-                                      .listen_port = config.session.listen_port,
-                                      .allow_user_defined_fields = config.session.allow_user_defined_fields,
-                                      .check_latency = config.session.check_latency}),
-        // The engine's own single-order ledger is not used by this profile.
-        model::OrderIdentity{.order_id = "UNUSED", .ack_exec_id = "UNUSED"},
-        [](const model::NewOrder &) -> std::expected<void, model::LedgerError> {
-          return std::unexpected(model::LedgerError{.kind = model::LedgerErrorKind::unsupported_order,
-                                                    .detail = "the scenario profile books orders itself"});
-        });
-    engine.enforce_run_session_policy();
-    engine.record_cancel_requests();
-    engine.set_event_sink([this](Inbound event) { (void)queue_.push(event); });
+    const auto make = [this](std::string settings) {
+      auto made = std::make_unique<fixtures::BrokerEngine>(
+          std::move(settings),
+          // The engine's own single-order ledger is not used by this profile.
+          model::OrderIdentity{.order_id = "UNUSED", .ack_exec_id = "UNUSED"},
+          [](const model::NewOrder &) -> std::expected<void, model::LedgerError> {
+            return std::unexpected(model::LedgerError{.kind = model::LedgerErrorKind::unsupported_order,
+                                                      .detail = "the scenario profile books orders itself"});
+          });
+      made->enforce_run_session_policy();
+      made->record_cancel_requests();
+      made->set_event_sink([this](Inbound event) { (void)queue_.push(event); });
+      return made;
+    };
+    endpoint_.requested = config.session.listen_port;
     if (!written) {
       termination_ = Termination::internal_error;
       internal_error_ = std::format("the run's configuration could not be recorded: {}", written.error());
     } else {
-      session(engine);
+      auto opened = open_endpoint(config.session, options_.out, journal_, options_.stop_requested,
+                                  [this](std::string_view type, const json &context) { return note(type, context); },
+                                  make);
+      endpoint_ = opened.endpoint;
+      session(opened);
+      auto &engine = *opened.engine;
+      engine.stop();
+      counters = engine.counters();
+      sequence_ = engine.sequence();
+      arrivals_ = engine.arrivals();
+      drain_session(engine);
     }
-    engine.stop();
-    counters = engine.counters();
-    sequence_ = engine.sequence();
-    drain_session(engine);
   }
   book = ledger_.book();
   if (const auto state = journal_.write_json("broker_state.json", broker_state(book)); state) {
@@ -2469,7 +2573,22 @@ ServeOutcome ScenarioRun::execute() {
   if (!internal_error_.empty() && outcome.status == Status::error) {
     outcome.summary = std::format("serve: {}", internal_error_);
   }
-  outcome.diagnosis = diagnosis();
+  outcome.diagnosis = diagnosis(outcome.status);
+  if (outcome.status == Status::error && termination_ == Termination::ended_by_policy && unmatched_count_ > 0
+      && !outcome.diagnosis.empty()) {
+    // The order that ended the run is the whole story; say it in the headline.
+    // With several scripts free, no single one is named as the intended.
+    std::string headline = outcome.diagnosis.front();
+    if (headline.ends_with(':')) {
+      const auto &candidates = unmatched_.front().at("candidates");
+      if (candidates.size() == 1 && outcome.diagnosis.size() > 1) {
+        headline += outcome.diagnosis.at(1).substr(1);
+      } else {
+        headline.pop_back();
+      }
+    }
+    outcome.summary = std::format("serve: no verdict -- {}", headline);
+  }
   outcome.warnings = warnings(outcome.status, counters);
 
   std::error_code ec;

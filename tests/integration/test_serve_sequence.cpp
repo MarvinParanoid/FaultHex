@@ -899,7 +899,7 @@ TEST_CASE("F-M42: a scenario run ends at once when its first Logon is refused",
     CHECK_FALSE(has_event(run.out(), "logon_timeout"));
     CHECK_FALSE(has_event(run.out(), "session_established"));
     CHECK(run.printed("Logon rejected"));
-    CHECK_FALSE(run.printed("No Logon before the logon timeout"));
+    CHECK_FALSE(run.printed("No FIX session was established before the Logon timeout"));
     const auto seq = sequence_of(run);
     CHECK(seq.at("decision") == "rejected");
     CHECK(seq.at("reason") == json(reason)); // json == string_view is ambiguous on MSVC (C2666)
@@ -940,7 +940,7 @@ TEST_CASE("F-M42: a scenario run with no Logon still waits out the logon timeout
   CHECK(outcome.termination == Termination::logon_timeout);
   CHECK(has_event(run.out(), "logon_timeout"));
   CHECK_FALSE(has_event(run.out(), "logon_rejected"));
-  CHECK(run.printed("No Logon before the logon timeout"));
+  CHECK(run.printed("No FIX session was established before the Logon timeout"));
   CHECK_FALSE(run.printed("Logon rejected"));
   CHECK(sequence_of(run).at("decision") == "none");
   check_artifacts_agree(outcome, run.out());

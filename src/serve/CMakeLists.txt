@@ -10,6 +10,7 @@ add_library(faulthex_serve STATIC
   profile.cpp
   config.cpp
   run_support.cpp
+  endpoint.cpp
   runner.cpp
   scenario.cpp
   request_routing.cpp

@@ -44,7 +44,7 @@ struct SessionTuning {
 struct AcceptorSession {
   std::string sender_comp_id;  ///< the broker's own CompID (49 on what it sends)
   std::string target_comp_id;  ///< the initiator's CompID
-  std::uint16_t listen_port{}; ///< fixed; 0 is refused by the configuration
+  std::uint16_t listen_port{}; ///< the port to bind; never 0, which QuickFIX cannot route
   /// ValidateUserDefinedFields=N when true: tags of 5000 and above that the
   /// dictionary does not define are accepted. Standard fields stay validated
   /// either way, and required fields stay required.

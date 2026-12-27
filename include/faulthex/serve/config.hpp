@@ -25,7 +25,8 @@ struct SessionConfig {
   std::string begin_string;    ///< "FIX.4.4", and nothing else
   std::string sender_comp_id;  ///< the simulated broker
   std::string target_comp_id;  ///< the external initiator
-  std::uint16_t listen_port{}; ///< on 127.0.0.1 only
+  /// On 127.0.0.1 only. 0: the run takes a free port itself and says which.
+  std::uint16_t listen_port{};
   bool allow_user_defined_fields{};
   bool check_latency{};
 };

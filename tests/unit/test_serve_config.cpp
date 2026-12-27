@@ -149,7 +149,11 @@ TEST_CASE("every value has exactly one type", "[serve][config][p1.1]") {
   const auto c = GENERATE(
       Case{"/session/listen_port", "19876"},     // a numeric string
       Case{"/session/listen_port", 19876.0},     // a float, even a whole one
+      Case{"/session/listen_port", 0.0},
+      Case{"/session/listen_port", "0"},
       Case{"/session/listen_port", true},
+      Case{"/session/listen_port", false},
+      Case{"/session/listen_port", nullptr},
       Case{"/session/allow_user_defined_fields", "true"},
       Case{"/session/allow_user_defined_fields", 1},
       Case{"/session/check_latency", nullptr},
@@ -177,7 +181,6 @@ TEST_CASE("values out of range are refused, not clamped", "[serve][config][p1.1]
   const auto c = GENERATE(
       Case{"/session/begin_string", "FIX.4.2"},
       Case{"/session/begin_string", "FIXT.1.1"},
-      Case{"/session/listen_port", 0},
       Case{"/session/listen_port", 65536},
       Case{"/session/listen_port", -1},
       Case{"/session/listen_port", 18446744073709551615ULL},
@@ -240,6 +243,24 @@ TEST_CASE("the boundaries themselves are accepted", "[serve][config][p1.1]") {
   CHECK(config->session.listen_port == 65535);
   CHECK(config->profile.accept.max_qty == 1'000'000'000'000);
   CHECK(config->profile.accept.ord_types.size() == 1);
+}
+
+TEST_CASE("listen_port 0 asks for any free port, in every profile", "[serve][config][m1.2]") {
+  auto document = example();
+  document["session"]["listen_port"] = 0;
+  SECTION("new-then-fill") {}
+  SECTION("session-only") {
+    document["profile"] = {{"name", "session-only"}, {"hold_seconds", 1}};
+    document["timeouts_seconds"].erase("order");
+  }
+  SECTION("scenario") {
+    document["profile"] = {{"name", "scenario"}};
+    document["timeouts_seconds"].erase("order");
+    document["timeouts_seconds"]["scenario"] = 5;
+  }
+  const auto config = parse_config(document.dump());
+  REQUIRE(config.has_value());
+  CHECK(config->session.listen_port == 0);
 }
 
 TEST_CASE("a max_qty whose cost the ledger cannot hold is refused", "[serve][config][p1.1]") {

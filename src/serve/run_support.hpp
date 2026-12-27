@@ -29,6 +29,11 @@ using nlohmann::json;
 
 inline constexpr const char *kListenAddress = "127.0.0.1";
 
+/// F-M46A: what is established when the Logon timeout passes. Not that no
+/// Logon came: the FIX engine can drop one without telling the application.
+inline constexpr const char *kNoSessionBeforeTimeout =
+    "No FIX session was established before the Logon timeout. Check the FIX engine logs for additional diagnostics.";
+
 /// Takes the run's directory for this process alone (see runner.cpp history).
 [[nodiscard]] std::expected<void, std::string> claim(const std::filesystem::path &out);
 /// A millisecond time stamp naming this run's broker-side ids.
@@ -76,7 +81,7 @@ private:
 /// One Logon decision, and summary.session.sequence (SC-4).
 [[nodiscard]] json decision_json(const fixtures::LogonDecision &d, TextNotes &text);
 [[nodiscard]] json sequence_json(const fixtures::SequenceObservation &sequence, const fixtures::EngineCounters &c,
-                                 std::uint64_t decision_event_id, TextNotes &text);
+                                 std::uint64_t decision_event_id, bool logon_timed_out, TextNotes &text);
 
 // ---------------------------------------------------------------------------
 // Session-level evidence (F-M15, F-M16, F-M17)

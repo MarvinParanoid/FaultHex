@@ -5,6 +5,7 @@
 add_library(faulthex_fixtures STATIC
   run_directory.cpp
   ephemeral_port.cpp
+  listen.cpp
   session_config.cpp
   fix44_mapping.cpp
   engine.cpp

@@ -247,6 +247,22 @@ struct SequenceObservation {
   std::vector<LogonDecision> decisions;
 };
 
+/// Complete FIX messages as the FIX engine logged them on arrival, before it
+/// judged them. Counts and comparisons only; no value from the wire is kept.
+/// This separates "a message reached the engine" from "a Logon reached the
+/// application" (SequenceObservation::decisions) and "a session exists"
+/// (EngineCounters::logons). A connection that sent no complete message, or
+/// whose first message was not a Logon, is not seen here.
+struct ArrivalObservation {
+  std::size_t for_session{};    ///< named this broker's session
+  std::size_t for_no_session{}; ///< named no session the engine could give it to
+  /// The first of `for_no_session`: which of its identifiers are not the
+  /// configured ones. All false: they are, or it could not be read.
+  bool begin_string_differs{};
+  bool sender_comp_id_differs{}; ///< its 49 is not the configured initiator
+  bool target_comp_id_differs{}; ///< its 56 is not this broker
+};
+
 /// An outbound application message the engine retransmitted by itself.
 struct ResentMessage {
   std::uint64_t seq_num{};
@@ -397,6 +413,9 @@ public:
   [[nodiscard]] std::optional<LogonDetails> logon_details() const;
   /// The session's sequence state and every Logon decision so far.
   [[nodiscard]] SequenceObservation sequence() const;
+  /// What arrived, as the FIX engine logged it. Recorded only under the run
+  /// session policy.
+  [[nodiscard]] ArrivalObservation arrivals() const;
   /// The run's first Logon decision, if one has been taken.
   [[nodiscard]] std::optional<LogonDecision> first_logon_decision() const;
   /// Whether the session is logged on right now: a Logon happened and no
@@ -476,6 +495,8 @@ private:
   /// What was handed to the session, for matching inbound BusinessMessageRejects.
   std::deque<OutboundAppMessage> outbound_app_;
   std::size_t outbound_app_dropped_{};
+  ArrivalObservation arrivals_;
+  void note_arrival(bool for_session, const std::string &message);
   void match_reference(SessionMessageRecord &record, const std::optional<std::string> &ref_id) const;
 };
 

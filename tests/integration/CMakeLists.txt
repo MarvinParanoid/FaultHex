@@ -18,10 +18,15 @@ add_executable(faulthex_integration_tests
   test_serve_journal.cpp
   test_serve_scenario.cpp
   test_serve_interactive.cpp
+  test_serve_endpoint.cpp
   test_wakeup.cpp
 )
 faulthex_add_target_defaults(faulthex_integration_tests)
 target_include_directories(faulthex_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+# test_serve_endpoint.cpp reaches into src/: how a run becomes ready is
+# internal to the serve module, and its failures cannot be provoked from
+# outside at a chosen moment.
+target_include_directories(faulthex_integration_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 
 # The experiments run against the stock FIX 4.4 dictionary the build stages.
 # Validation is never switched off to make a test pass.
