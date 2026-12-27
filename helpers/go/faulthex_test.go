@@ -2,7 +2,7 @@ package faulthex
 
 // Three kinds of tests live here, and only the last says anything about FaultHex:
 //
-//	pure functions          TestExplain..., TestRejects...
+//	pure functions          TestRejects...
 //	an imitated process     everything that uses fake(): the test binary runs
 //	                        itself in place of FaultHex, to produce the crashes
 //	                        and damage a sound binary does not
@@ -58,17 +58,27 @@ func imitate() int {
 	mode, extra, _ := strings.Cut(string(text), " ")
 	var config struct {
 		Session struct {
-			Port int `json:"listen_port"`
+			Port      int    `json:"listen_port"`
+			Broker    string `json:"sender_comp_id"`
+			Initiator string `json:"target_comp_id"`
 		}
 	}
 	text, _ = os.ReadFile(arg["--config"])
 	if json.Unmarshal(text, &config) != nil || os.MkdirAll(out, 0o755) != nil {
 		return 64
 	}
+	if config.Session.Port == 0 && mode != "old" {
+		config.Session.Port = 40000 // nobody connects to it
+	}
 	ready := fmt.Sprintf("Listening: 127.0.0.1:%d\n", config.Session.Port)
-	refuse := func(errno string) int {
-		_ = os.WriteFile(filepath.Join(out, "events.jsonl"), []byte(`{"type":"listen_failed","error":"bind errno[`+errno+`]"}`+"\n"), 0o644)
-		return 2
+	publish := func(change func(r map[string]any)) {
+		r := map[string]any{"schema": "faulthex.ready/1", "address": "127.0.0.1", "port": config.Session.Port,
+			"broker_comp_id": config.Session.Broker, "initiator_comp_id": config.Session.Initiator}
+		if change != nil {
+			change(r)
+		}
+		text, _ := json.Marshal(r)
+		_ = os.WriteFile(filepath.Join(out, "ready.json"), text, 0o644)
 	}
 	finish := func(code int, change func(s map[string]any)) int {
 		s := map[string]any{
@@ -99,15 +109,26 @@ func imitate() int {
 	case "wrong-endpoint":
 		fmt.Println("Listening: 127.0.0.1:1")
 		time.Sleep(time.Minute)
-	case "conflict-once":
-		if _, err := os.Stat(extra); err != nil {
-			_ = os.WriteFile(extra, nil, 0o644)
-			return refuse("98")
+	case "old": // as before listen_port 0 and ready.json
+		if config.Session.Port == 0 {
+			fmt.Println("faulthex serve: config.json: session.listen_port must be between 1 and 65535")
+			return 64
 		}
-	case "conflict-always":
-		return refuse("98")
-	case "not-a-conflict":
-		return refuse("99")
+	case "listens-without-file":
+	case "broken-file":
+		_ = os.WriteFile(filepath.Join(out, "ready.json"), []byte(`{"schema":"faulthex.re`), 0o644)
+	case "stale-file":
+		publish(func(r map[string]any) { r["port"] = 40001 })
+	case "foreign-file":
+		publish(func(r map[string]any) { r["initiator_comp_id"] = "SOMEBODY_ELSE" })
+	case "file-only": // left by another run; this process says nothing
+		publish(nil)
+		time.Sleep(time.Minute)
+	default:
+		publish(nil)
+	}
+
+	switch mode {
 	case "crlf":
 		ready = "FaultHex\r\nlog: Listening: 1.2.3.4:5\r\n" + strings.TrimSpace(ready) + "\r\n"
 	case "split":
@@ -245,9 +266,17 @@ func TestInfrastructureProblemsAlwaysFail(t *testing.T) {
 	}
 	red(t, "exit before readiness", expectError("exit-early"), "ended before it listened", "something is wrong")
 	red(t, "never ready", short("never-ready"), "did not listen within")
-	red(t, "wrong endpoint", expectError("wrong-endpoint"), "listens on 127.0.0.1:1, not on")
-	red(t, "every port taken", expectError("conflict-always"), "the port is in use")
-	red(t, "another bind error", expectError("not-a-conflict"), "ended before it listened")
+	red(t, "wrong endpoint", func(t *testing.T) {
+		scenario, o := fake(t, "wrong-endpoint")
+		o.Port = 40000
+		Start(t, scenario, o)
+	}, "listens on 127.0.0.1:1, not on 127.0.0.1:40000")
+	red(t, "a ready file without the line", short("file-only"), "did not listen within")
+	red(t, "the line without a ready file", short("listens-without-file"), "ready.json is missing or damaged")
+	red(t, "broken ready file", short("broken-file"), "ready.json is missing or damaged")
+	red(t, "ready file with another port", short("stale-file"), "ready.json does not describe this run")
+	red(t, "ready file of another session", short("foreign-file"), "ready.json does not describe this run")
+	red(t, "a FaultHex without listen_port 0", short("old"), "older than this helper", "Options.Port")
 	red(t, "no summary", expectError("no-summary"), "without summary.json")
 	red(t, "damaged summary", expectError("damaged"), "summary.json is damaged")
 	red(t, "exit code and summary disagree", expectPass("contradiction"), `contradicts the status "pass"`)
@@ -353,11 +382,17 @@ func TestExpectedOutcomes(t *testing.T) {
 	startFake(t, "error logon_timeout").Wait(t).RequireError(t, "logon_timeout")
 }
 
-func TestPortConflictIsRetried(t *testing.T) {
-	b := startFake(t, "conflict-once "+filepath.Join(t.TempDir(), "seen"))
-	b.Wait(t).RequirePass(t)
-	if filepath.Base(filepath.Dir(b.Dir)) != "2" {
-		t.Errorf("run directory %s, want the second attempt's", b.Dir)
+func TestEndpoint(t *testing.T) {
+	scenario, o := fake(t, "pass")
+	if b := Start(t, scenario, o); b.Address() != "127.0.0.1:40000" {
+		t.Errorf("address %s, want the one FaultHex names", b.Address())
+	}
+	for _, mode := range []string{"pass", "old"} { // an older FaultHex works with a given port
+		scenario, o := fake(t, mode)
+		o.Port = 40002
+		if b := Start(t, scenario, o); b.Address() != "127.0.0.1:40002" {
+			t.Errorf("%s: address %s, want the given one", mode, b.Address())
+		}
 	}
 }
 
@@ -387,7 +422,7 @@ func TestNamedDirectoriesAreKept(t *testing.T) {
 			}
 			Start(t, scenario, o).Wait(t).RequirePass(t)
 		})
-		if found, _ := filepath.Glob(filepath.Join(dir, "*", "1", "run", "summary.json")); len(found) != 1 {
+		if found, _ := filepath.Glob(filepath.Join(dir, "*", "run", "summary.json")); len(found) != 1 {
 			t.Errorf("%s: kept %v, want one run", how, found)
 		}
 	}
@@ -419,25 +454,6 @@ func TestExplicitBinaryMustExist(t *testing.T) {
 }
 
 // ---- pure functions ----
-
-func TestExplainUnmatchedNamesNoIntendedScript(t *testing.T) {
-	var s summary
-	err := json.Unmarshal([]byte(`{"unmatched_orders":{"listed":[
-	 {"candidates":[{"script":"a","result":"mismatch","mismatches":[{"name":"OrderQty","expected":"100","observed":"7"}]},
-	                {"script":"b","result":"already_used","mismatches":[]}]},
-	 {"candidates":[{"script":"a","result":"mismatch","mismatches":[{"name":"Side","expected":"1","observed":"2"}]}]}]}}`), &s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "An order matched none of the 2 scripts:\n" +
-		"  script a: OrderQty expected 100, observed 7\n" +
-		"  script b: already used\n" +
-		"An order did not match the scenario:\n" +
-		"  script a: Side expected 1, observed 2"
-	if got := strings.Join(explainUnmatched(s.Unmatched.Listed), "\n"); got != want {
-		t.Errorf("got\n%s\nwant\n%s", got, want)
-	}
-}
 
 func TestRejectsBeyondTheListAreCounted(t *testing.T) {
 	got := rejects{Inbound: 2, Outbound: 1}.list("BusinessMessageReject")
@@ -506,7 +522,7 @@ func TestRealProblems(t *testing.T) {
 		scenario, o := real(t, realScenario)
 		o.Port = l.Addr().(*net.TCPAddr).Port
 		Start(t, scenario, o)
-	}, "the port is in use: 127.0.0.1:")
+	}, "ended before it listened", "Another process has this port")
 	red(t, "forgotten Wait", func(t *testing.T) {
 		scenario, o := real(t, realScenario)
 		Start(t, scenario, o)

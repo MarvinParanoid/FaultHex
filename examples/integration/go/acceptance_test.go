@@ -32,7 +32,7 @@ func red(t *testing.T, body func(t *testing.T), want ...string) {
 			t.Errorf("the output lacks %q:\n%s", w, out)
 		}
 	}
-	if kept, _ := filepath.Glob(filepath.Join(tmp, "faulthex-*", "1", "run", "summary.json")); len(kept) != 1 {
+	if kept, _ := filepath.Glob(filepath.Join(tmp, "faulthex-*", "run", "summary.json")); len(kept) != 1 {
 		t.Errorf("kept %v, want the evidence of one run", kept)
 	}
 	t.Logf("the child failed as it must:\n%s", out)
@@ -55,17 +55,17 @@ func TestRedForgottenWait(t *testing.T) {
 		trader := connect(t, faulthex.Start(t, "../scenarios/filled.json"))
 		t.Cleanup(trader.Close)
 		_ = trader.Buy("A1", "SYNX", dec("7"))
-	}, "FaultHex scenario: ERROR", "script o1: OrderQty expected 100, observed 7", "reason: ended_by_policy")
+	}, "FaultHex scenario: ERROR", "script o1: OrderQty (38) expected 100, observed 7", "reason: ended_by_policy")
 }
 
 func TestRedWrongSenderCompID(t *testing.T) {
 	red(t, func(t *testing.T) { connectAs(t, "SOMEBODY", "SIM_BROKER") },
-		"no Logon", "before the run ended", "possible session identifier mismatch", "SenderCompID SIM_INITIATOR")
+		"no Logon", "before the run was interrupted", "not the expected SenderCompID (49)", "SenderCompID SIM_INITIATOR")
 }
 
 func TestRedWrongTargetCompID(t *testing.T) {
 	red(t, func(t *testing.T) { connectAs(t, "SIM_INITIATOR", "SOMEBODY") },
-		"no Logon", "possible session identifier mismatch", "TargetCompID SIM_BROKER")
+		"no Logon", "not the expected TargetCompID (56)", "TargetCompID SIM_BROKER")
 }
 
 // connectAs gives up before the broker does, as an impatient client would.
@@ -80,5 +80,5 @@ func connectAs(t *testing.T, sender, target string) {
 func TestRedNoClient(t *testing.T) {
 	red(t, func(t *testing.T) {
 		faulthex.Start(t, "../scenarios/filled.json", faulthex.Options{LogonTimeout: time.Second}).Wait(t).RequirePass(t)
-	}, "No FIX session was established before the Logon timeout.", "check that your client connects to")
+	}, "No FIX session was established before the Logon timeout.", "Check that the client connects to")
 }

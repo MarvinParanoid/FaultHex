@@ -74,7 +74,7 @@ type Result struct {
 	// ("broker_invariant", "client_expectation").
 	Reason   string
 	Summary  string
-	Details  []string // which order did not match and why, or what is known about a missing Logon
+	Details  []string // what happened, for an outcome other than PASS: FaultHex's own diagnosis
 	Warnings []string
 	Rejects  []Reject // every Session Reject and BusinessMessageReject FaultHex observed
 	Dir      string
@@ -121,20 +121,12 @@ func Start(t testing.TB, scenario string, options ...Options) *Broker {
 		t.Fatal(err)
 	}
 	root := newRunRoot(t, o.Dir)
-	attempts := 1
-	if o.Port == 0 {
-		attempts = 5
+	b, err := launch(binary, scenario, root, o)
+	if err != nil {
+		t.Fatalf("%v\nevidence: %s", err, root)
 	}
-	for n := 1; ; n++ {
-		b, err := launch(binary, scenario, filepath.Join(root, strconv.Itoa(n)), o)
-		if err == nil {
-			t.Cleanup(func() { b.cleanup(t) })
-			return b
-		}
-		if n >= attempts || !errors.Is(err, errPortTaken) {
-			t.Fatalf("%v\nevidence: %s", err, root)
-		}
-	}
+	t.Cleanup(func() { b.cleanup(t) })
+	return b
 }
 
 // Address is host:port for your FIX client.
@@ -327,21 +319,9 @@ type summary struct {
 		ID, Observed string
 		Satisfied    bool
 	}
-	Unmatched struct{ Listed []unmatchedOrder } `json:"unmatched_orders"`
-	Session   *struct {
+	Session *struct {
 		Session  rejects `json:"session_rejects"`
 		Business rejects `json:"business_message_rejects"`
-	}
-}
-
-type unmatchedOrder struct {
-	Candidates []struct {
-		Script     string
-		Result     string
-		Mismatches []struct {
-			Name               string
-			Expected, Observed any
-		}
 	}
 }
 
@@ -372,18 +352,12 @@ func (b *Broker) readResult() (*Result, error) {
 	if verdict == "" || verdict != strings.ToUpper(s.Status) {
 		return nil, fmt.Errorf("%s contradicts the status %q in summary.json", exit, s.Status)
 	}
-	r := &Result{Verdict: verdict, Reason: s.Termination.Reason, Summary: s.Summary, Warnings: s.Warnings, Dir: b.Dir, broker: b}
+	r := &Result{Verdict: verdict, Reason: s.Termination.Reason, Summary: s.Summary, Details: s.Diagnosis, Warnings: s.Warnings, Dir: b.Dir, broker: b}
 	if verdict == "FAIL" {
 		setDefault(&s.Failure.Kind, "broker_invariant")
 		r.Reason = s.Failure.Kind
 	}
 	r.Rejects = append(s.Session.Session.list("Session Reject"), s.Session.Business.list("BusinessMessageReject")...)
-	r.Details = append(explainUnmatched(s.Unmatched.Listed), s.Diagnosis...)
-	for _, c := range s.Checks {
-		if c.ID == "serve.session_established" && !c.Satisfied {
-			r.Details = append(r.Details, b.explainNoLogon(r.Reason)...)
-		}
-	}
 	r.unsound = s.unsound()
 	if verdict == "PASS" && len(r.unsound) > 0 {
 		return nil, fmt.Errorf("PASS with unreliable evidence: %s", strings.Join(r.unsound, "; "))
@@ -431,56 +405,18 @@ func (r rejects) list(kind string) (out []Reject) {
 	return out
 }
 
-// explainUnmatched compares each refused order with every script it could have
-// matched. With several scripts, none is presented as the intended one.
-func explainUnmatched(orders []unmatchedOrder) (lines []string) {
-	for i, order := range orders {
-		if i == 5 {
-			return append(lines, fmt.Sprintf("... and %d more unmatched orders in summary.json", len(orders)-i))
-		}
-		if len(order.Candidates) == 1 {
-			lines = append(lines, "An order did not match the scenario:")
-		} else {
-			lines = append(lines, fmt.Sprintf("An order matched none of the %d scripts:", len(order.Candidates)))
-		}
-		for _, c := range order.Candidates {
-			if len(c.Mismatches) == 0 {
-				lines = append(lines, fmt.Sprintf("  script %s: %s", c.Script, strings.ReplaceAll(c.Result, "_", " ")))
-			}
-			for _, m := range c.Mismatches {
-				lines = append(lines, fmt.Sprintf("  script %s: %s expected %v, observed %v", c.Script, m.Name, m.Expected, m.Observed))
-			}
-		}
-	}
-	return lines
-}
+// ---- the beginning of a run ----
 
-// ---- the current command line: replaced when FaultHex offers listen_port 0 and ready.json ----
-
-var (
-	errPortTaken  = errors.New("the port is in use")
-	listeningLine = regexp.MustCompile(`(?m)^Listening: (\S+):(\d+)\r?\n`)
-	addressInUse  = regexp.MustCompile(`errno\[(98|48|10048|10013)\]`) // Linux, macOS, Windows (two codes)
-)
+var listeningLine = regexp.MustCompile(`(?m)^Listening: (\S+):(\d+)\r?\n`)
 
 func launch(binary, scenario, dir string, o Options) (*Broker, error) {
-	port := o.Port
-	if port == 0 {
-		// Another process may take this port before FaultHex binds it. Then
-		// FaultHex says so, and Start tries another one.
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
-		}
-		port = l.Addr().(*net.TCPAddr).Port
-		l.Close()
-	}
-	b := &Broker{Host: "127.0.0.1", Port: port, Initiator: o.Initiator, BrokerCompID: o.BrokerCompID,
+	b := &Broker{Host: "127.0.0.1", Port: o.Port, Initiator: o.Initiator, BrokerCompID: o.BrokerCompID,
 		Dir: filepath.Join(dir, "run"), log: filepath.Join(dir, "faulthex.txt"), exited: make(chan struct{}),
 		limit: o.LogonTimeout + o.ScenarioTimeout + o.LogoutTimeout + 30*time.Second}
 	config, err := json.MarshalIndent(map[string]any{
 		"session": map[string]any{"begin_string": "FIX.4.4", "sender_comp_id": o.BrokerCompID, "target_comp_id": o.Initiator,
-			"listen_port": port, "allow_user_defined_fields": true, "check_latency": true},
+			"listen_port":               o.Port, // 0: FaultHex takes any free port and names it
+			"allow_user_defined_fields": true, "check_latency": true},
 		"profile": map[string]any{"name": "scenario"},
 		"timeouts_seconds": map[string]any{"logon": seconds(o.LogonTimeout), "scenario": seconds(o.ScenarioTimeout),
 			"logout": seconds(o.LogoutTimeout)},
@@ -510,9 +446,9 @@ func launch(binary, scenario, dir string, o Options) (*Broker, error) {
 	return b, nil
 }
 
-// waitReady waits for the line FaultHex prints after it has bound its port.
-// Neither a TCP connection nor a file's existence would prove the same: the
-// port may belong to somebody else.
+// waitReady waits for the line this very process prints after it has bound its
+// port. Neither a TCP connection nor a file's existence would prove the same:
+// the port may belong to somebody else.
 func (b *Broker) waitReady(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -523,19 +459,15 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 		default:
 		}
 		if m := listeningLine.FindStringSubmatch(b.output(0)); m != nil {
-			if m[1] != b.Host || m[2] != strconv.Itoa(b.Port) {
-				return fmt.Errorf("FaultHex listens on %s:%s, not on %s", m[1], m[2], b.Address())
-			}
-			return nil
+			return b.takeEndpoint(m[1], m[2])
 		}
 		if ended {
-			events, _ := os.ReadFile(filepath.Join(b.Dir, "events.jsonl"))
-			for _, event := range strings.Split(string(events), "\n") {
-				if strings.Contains(event, `"type":"listen_failed"`) && addressInUse.MatchString(event) {
-					return fmt.Errorf("%w: %s\n%s", errPortTaken, b.Address(), b.output(-4096))
-				}
+			output := b.output(-4096)
+			if b.Port == 0 && b.cmd.ProcessState.ExitCode() == 64 && strings.Contains(output, "session.listen_port") {
+				return fmt.Errorf("this FaultHex is older than this helper and cannot choose a free port: "+
+					"use a newer FaultHex, or give it a port with Options.Port:\n%s", output)
 			}
-			return fmt.Errorf("FaultHex ended before it listened (%s):\n%s", b.cmd.ProcessState, b.output(-4096))
+			return fmt.Errorf("FaultHex ended before it listened (%s):\n%s", b.cmd.ProcessState, output)
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("FaultHex did not listen within %s:\n%s", timeout, b.output(-4096))
@@ -544,28 +476,35 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 	}
 }
 
-// explainNoLogon adds what little is known. That no session was established
-// is FaultHex's finding, and so is a refused Logon; the rest is a hint from the
-// FIX engine's log text, never an outcome.
-func (b *Broker) explainNoLogon(reason string) []string {
-	before := "the Logon timeout"
-	if reason != "logon_timeout" {
-		before = "the run ended"
+// takeEndpoint takes the port from the line, provided that ready.json names the
+// same run. An older FaultHex, which needs a given port, does not write it.
+func (b *Broker) takeEndpoint(host, port string) error {
+	type endpoint struct {
+		Schema, Address string
+		Port            int
+		Broker          string `json:"broker_comp_id"`
+		Initiator       string `json:"initiator_comp_id"`
 	}
-	lines := []string{"No FIX session was established before " + before + ".",
-		fmt.Sprintf("  expected from your client: FIX.4.4, SenderCompID %s, TargetCompID %s", b.Initiator, b.BrokerCompID)}
-	if reason == "logon_rejected" {
-		return append(lines, "  the broker refused the Logon: it does not begin a new session (MsgSeqNum 1, or ResetSeqNumFlag=Y);",
-			"  events.jsonl, logon_rejected, has the numbers")
+	asked := b.Port
+	b.Port, _ = strconv.Atoi(port)
+	if host != b.Host || b.Port == 0 || asked != 0 && asked != b.Port {
+		return fmt.Errorf("FaultHex listens on %s:%s, not on %s:%d", host, port, b.Host, asked)
 	}
-	log, _ := os.ReadFile(filepath.Join(b.Dir, "quickfix", "log", "GLOBAL.event.current.log"))
-	switch {
-	case strings.Contains(string(log), "Session not found"):
-		return append(lines, "  possible session identifier mismatch: a client connected, and its Logon named no known session")
-	case strings.Contains(string(log), "Accepted connection"):
-		return append(lines, "  a client connected, but no Logon was accepted; check the FIX engines' logs")
+	text, err := os.ReadFile(filepath.Join(b.Dir, "ready.json"))
+	if asked != 0 && errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return append(lines, "  check that your client connects to "+b.Address()+", and its log")
+	var ready endpoint
+	if err == nil {
+		err = json.Unmarshal(text, &ready)
+	}
+	if err != nil {
+		return fmt.Errorf("FaultHex listens, but its ready.json is missing or damaged: %w", err)
+	}
+	if want := (endpoint{"faulthex.ready/1", b.Host, b.Port, b.BrokerCompID, b.Initiator}); ready != want {
+		return fmt.Errorf("ready.json does not describe this run: %+v, want %+v", ready, want)
+	}
+	return nil
 }
 
 // output returns the first 64 KiB of what FaultHex printed, or its last -from bytes.
