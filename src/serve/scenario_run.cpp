@@ -459,6 +459,7 @@ private:
   /// ordinal and MsgSeqNum. Not bounded by the session message log.
   std::map<std::pair<std::size_t, std::uint64_t>, Transmission> transmissions_;
   std::vector<std::string> repeat_failures_;
+  std::size_t retained_messages_{};
   std::vector<std::uint64_t> repeat_failure_events_;
   /// What the latest send_cancel_reject sent, and what toApp saw of it.
   fixtures::CancelReject last_cancel_reject_;
@@ -1795,7 +1796,9 @@ void ScenarioRun::answer_request_step(fixtures::BrokerEngine &engine, std::size_
   const auto hand_off = send_cancel_reject(engine, i, facts, reason, text, logged, script.next,
                                           script.referenced.at(script.next));
   record.receipt = last_cancel_reject_receipt_;
-  record.cancel_reject = last_cancel_reject_;
+  if (script.referenced.at(script.next)) {
+    record.cancel_reject = last_cancel_reject_; // only a repeat's source keeps it
+  }
   script.refused_cl_ord_ids.push_back(refusal->cl_ord_id);
   record.report = json{{"msg_type", "9"},
                        {"cl_ord_id", logged.cl_ord_id},
@@ -2939,6 +2942,7 @@ ServeOutcome ScenarioRun::execute() {
       auto &engine = *opened.engine;
       engine.stop();
       counters = engine.counters();
+      retained_messages_ = engine.retained_messages();
       sequence_ = engine.sequence();
       arrivals_ = engine.arrivals();
       drain_session(engine);
@@ -2962,6 +2966,7 @@ ServeOutcome ScenarioRun::execute() {
     completeness_detail_ = text_.put("evidence.detail", finished.error(), kMaxDetailText);
   }
   ServeOutcome outcome;
+  outcome.retained_messages = retained_messages_;
   outcome.artifacts = options_.out;
   outcome.termination = termination_;
   outcome.checks = checks(counters, book, finished.has_value(),

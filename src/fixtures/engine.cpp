@@ -485,7 +485,21 @@ std::expected<SendReceipt, std::string> BrokerEngine::replay(std::size_t retaine
   if (options.poss_resend) {
     header.setField(FIX::FIELD::PossResend, "Y");
   }
+  // F-M119: the message as prepared, before the FIX engine gets it. The
+  // engine would drop 43 and 122 itself; a prepared message that carries
+  // either, or 97 other than asked, is a defect here and is not sent.
+  const bool resend_flag =
+      header.isSetField(FIX::FIELD::PossResend) && header.getField(FIX::FIELD::PossResend) == "Y";
+  if (header.isSetField(FIX::FIELD::PossDupFlag) || header.isSetField(FIX::FIELD::OrigSendingTime)
+      || resend_flag != options.poss_resend || (!options.poss_resend && header.isSetField(FIX::FIELD::PossResend))) {
+    return std::unexpected("the replayed message was prepared with PossDupFlag(43), OrigSendingTime(122) or a "
+                           "PossResend(97) other than asked");
+  }
   return send_watched(*copy, false, retained, options.poss_resend, "the replayed message");
+}
+
+std::size_t BrokerEngine::retained_messages() const {
+  return with_lock([&] { return impl_->retained.size(); });
 }
 
 std::expected<SendReceipt, std::string> BrokerEngine::send_watched(FIX::Message &message, bool retain,

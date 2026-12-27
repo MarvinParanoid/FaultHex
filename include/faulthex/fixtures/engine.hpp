@@ -424,6 +424,8 @@ public:
   /// retained body and its header carries no 43 or 122 and 97 only as asked;
   /// otherwise the FIX engine is told not to send it, and this fails.
   [[nodiscard]] std::expected<SendReceipt, std::string> replay(std::size_t retained, ReplayOptions options);
+  /// How many messages are retained for replay.
+  [[nodiscard]] std::size_t retained_messages() const;
   /// Every OrderCancelRequest and OrderCancelReplaceRequest recorded.
   [[nodiscard]] std::vector<InboundRequest> inbound_requests() const;
   /// The session-level messages seen so far, and how many did not fit.

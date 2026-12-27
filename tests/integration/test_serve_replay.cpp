@@ -704,6 +704,7 @@ TEST_CASE("M1.3 T14: a scenario without repeat_report has no repeat evidence at 
   initiator->stop();
   CHECK(outcome.status == Status::pass);
   CHECK(find_check(outcome, "scenario.repeats_sent") == nullptr);
+  CHECK(outcome.retained_messages == 0);
   const auto summary = read_json(run.out() / "summary.json");
   CHECK_FALSE(summary.contains("repeats"));
   for (const auto &step : summary.at("scripts").at(0).at("steps")) {
@@ -864,6 +865,31 @@ TEST_CASE("M1.3 T20: an expectation that fails before the repeat: FAIL, the repe
   CHECK(answers(*initiator).size() == 1);
 }
 
+// T20b (NC-16): a repeat sent before a failed expectation; the verdict FAIL
+// stands on every evidence check, the repeat's included.
+TEST_CASE("M1.3 T20b: a repeat sent, then an expectation fails: FAIL with the repeat on record",
+          "[serve][replay][m1.3]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {}, "label": "new" },
+                               { "repeat_report": { "step": "new" }, "after_ms": 100 },
+                               { "expect": { "request": "cancel", "within_ms": 500 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-M13-20B", "100", "100.00")));
+  REQUIRE_ANSWERS(initiator, 2);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  INFO(outcome.summary);
+  CHECK(outcome.status == Status::fail);
+  const auto *repeats = find_check(outcome, "scenario.repeats_sent");
+  REQUIRE(repeats != nullptr);
+  CHECK(repeats->satisfied);
+  check_repeats_summary(read_json(run.out() / "summary.json"), 1, 1, 0, 0, 0);
+  const auto ms = answers(*initiator);
+  REQUIRE(ms.size() == 2);
+  CHECK(frame_difference(ms[0], ms[1], false) == "");
+}
+
 // T21: a run that ends before its repeat is not a PASS.
 TEST_CASE("M1.3 T21: a repeat skipped because the run ended early: never PASS", "[serve][replay][m1.3]") {
   ServeRun run(Timeouts{}, std::nullopt, {}, {}, R"({ "schema": "faulthex.scenario/1", "name": "m13-t21",
@@ -945,12 +971,79 @@ TEST_CASE("M1.3 T23: an OrderCancelReject repeated after later requests is the f
   const auto ms = answers(*initiator);
   REQUIRE(ms.size() == 6);
   CHECK(shape(ms) == "8:0/0 9:r2/0 9:r2/0 9:r2/0 9:r2/0 8:F/2");
+  CHECK(outcome.retained_messages == 1); // r1 only, not the two later refusals
   CHECK(frame_difference(ms[1], ms[4], false) == "");
   CHECK(frame_difference(ms[3], ms[4], false) != "");
   CHECK(tag(ms[4], 11) == "SYN-M13-23-Y1");
   CHECK(tag(ms[4], 434) == "1");
   CHECK(outcome.status == Status::pass);
   CHECK(read_json(run.out() / "broker_state.json").at("orders").at(0).at("cancel_rejects").size() == 3);
+}
+
+// Stage E / D-M13-05: a repeat between a report and the next expect does not
+// move the causal boundary. The client cancels as soon as it sees the trade;
+// the repeat follows; the cancel is held for the expect, not premature.
+TEST_CASE("M1.3 F-M48: a cancel sent right after the trade, before its repeat, is held for the expect",
+          "[serve][replay][m1.3]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+                               { "repeat_report": { "step": "fill1" }, "after_ms": 300 },
+                               { "expect": { "request": "cancel", "within_ms": 5000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-M13-48-A", "100", "100.00")));
+  REQUIRE_ANSWERS(initiator, 2);
+  REQUIRE(initiator->send(cancel_of("SYN-M13-48-A", "SYN-M13-48-B")));
+  REQUIRE_ANSWERS(initiator, 4);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  const auto ms = answers(*initiator);
+  REQUIRE(ms.size() == 4);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:F/1 8:4/4");
+  CHECK(frame_difference(ms[1], ms[2], false) == "");
+  INFO(outcome.summary);
+  CHECK(outcome.status == Status::pass);
+  CHECK(events_of(run, "request_held").size() == 1);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(text_of(summary.at("client_expectations").at("listed").at(0).at("result")) == "met");
+}
+
+// Stage E: repeats of an ExecutionReport Rejected and of an Expired.
+TEST_CASE("M1.3 E: the Rejected and the Expired report repeated after the order ended", "[serve][replay][m1.3]") {
+  SECTION("Rejected") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {},
+                 scenario_one(R"({ "reject": { "reason": "other" }, "label": "r" },
+                                 { "repeat_report": { "step": "r" }, "after_ms": 100 })"));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(limit_order("SYN-M13-E-R", "100", "100.00")));
+    REQUIRE_ANSWERS(initiator, 2);
+    const auto &outcome = run.finish();
+    initiator->stop();
+    const auto ms = answers(*initiator);
+    REQUIRE(ms.size() == 2);
+    CHECK(shape(ms) == "8:8/8 8:8/8");
+    CHECK(frame_difference(ms[0], ms[1], false) == "");
+    CHECK(outcome.status == Status::pass);
+    CHECK(text_of(read_json(run.out() / "broker_state.json").at("orders").at(0).at("status")) == "Rejected");
+  }
+  SECTION("Expired") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {},
+                 scenario_one(R"({ "ack": {} },
+                                 { "expire": {}, "label": "x" },
+                                 { "repeat_report": { "step": "x" }, "after_ms": 100 })"));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(limit_order("SYN-M13-E-X", "100", "100.00")));
+    REQUIRE_ANSWERS(initiator, 3);
+    const auto &outcome = run.finish();
+    initiator->stop();
+    const auto ms = answers(*initiator);
+    REQUIRE(ms.size() == 3);
+    CHECK(shape(ms) == "8:0/0 8:C/C 8:C/C");
+    CHECK(frame_difference(ms[1], ms[2], false) == "");
+    CHECK(outcome.status == Status::pass);
+    CHECK(text_of(read_json(run.out() / "broker_state.json").at("orders").at(0).at("status")) == "Expired");
+  }
 }
 
 } // namespace faulthex::test

@@ -149,6 +149,10 @@ struct ServeOutcome {
   /// True when the run never started because the output directory could
   /// not be taken: the caller reports that as a usage error, not a run.
   bool refused_output{};
+  /// M1.3: messages the broker's engine kept a copy of for repeat_report --
+  /// one per step a repeat names, none in a scenario without repeats. In
+  /// memory only; never written.
+  std::size_t retained_messages{};
 };
 
 /// Human-readable progress, one line per call, for the terminal. Called on

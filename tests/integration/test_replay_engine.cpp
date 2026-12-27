@@ -31,6 +31,7 @@ TEST_CASE("M1.3 T16: a replay after the outbound record has dropped its source",
   REQUIRE(source.has_value());
   REQUIRE(source->observed);
   REQUIRE(source->retained.has_value());
+  CHECK(fx.broker().retained_messages() == 1); // the plain sends before it kept nothing
   constexpr std::size_t kMore = fixtures::SessionMessageLog::kCapacity + 8;
   for (std::size_t k = 0; k < kMore; ++k) {
     REQUIRE(fx.broker().repeat("TRADE-M13").has_value());
@@ -41,6 +42,7 @@ TEST_CASE("M1.3 T16: a replay after the outbound record has dropped its source",
   CHECK(replay->session_ordinal == source->session_ordinal);
   CHECK(replay->msg_seq_num == source->msg_seq_num + kMore + 1);
   CHECK(fx.broker().retained_mismatch(*source->retained, *issued) == "");
+  CHECK(fx.broker().retained_messages() == 1); // repeats and the replay keep nothing new
   // Trade reports only: the fill, the observed send, kMore repeats, the replay.
   REQUIRE(fx.client().wait_reports(kMore + 3, kEventTimeout));
   const auto frames = fx.observer().frames(wire::Direction::BrokerToClient, "8");
