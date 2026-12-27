@@ -18,6 +18,7 @@
 #include <format>
 #include <functional>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 namespace faulthex::fixtures {
@@ -90,6 +91,25 @@ private:
 struct BrokerEngine::Impl : EngineParts<FIX::SocketAcceptor> {
   using EngineParts::EngineParts;
   std::unique_ptr<WatchedLogFactory> watched_log;
+
+  // M1.3, all under the engine's mutex.
+  /// A message kept for replay, as toApp saw it when it was first handed over.
+  struct Retained {
+    FIX::Message message;
+    std::vector<BodyField> body;
+  };
+  /// One send the caller is watching for: toApp, on the caller's thread,
+  /// fills in the receipt (and, for a replay, checks the message first).
+  struct Capture {
+    std::thread::id thread;
+    bool retain{};
+    std::optional<std::size_t> replay; ///< the retained message being sent again
+    bool poss_resend{};
+    SendReceipt receipt;
+    std::string violation;             ///< why toApp refused a replay
+  };
+  std::vector<Retained> retained;
+  std::optional<Capture> capture;
 };
 
 struct ClientEngine::Impl : EngineParts<FIX::SocketInitiator> {
@@ -375,11 +395,34 @@ std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusa
   return {};
 }
 
-std::expected<void, std::string> BrokerEngine::send_cancel_reject(const CancelReject &reject) {
-  const auto session = with_lock([&] { return session_; });
-  if (!session) {
-    return std::unexpected("no session has been created");
+namespace {
+
+void collect(const FIX::FieldMap &map, const std::string &prefix, std::vector<BodyField> &out);
+
+/// The first difference between two bodies, by field path; values are not
+/// shown. For a path in `value_free`, only presence is compared.
+std::string body_mismatch(const std::vector<BodyField> &have, const std::vector<BodyField> &want,
+                          std::initializer_list<std::string_view> value_free) {
+  const auto n = std::min(have.size(), want.size());
+  for (std::size_t k = 0; k < n; ++k) {
+    if (have[k].path != want[k].path) {
+      return std::format("field {} where {} was expected", have[k].path, want[k].path);
+    }
+    const bool free = std::ranges::find(value_free, std::string_view{have[k].path}) != value_free.end();
+    if (!free && have[k].value != want[k].value) {
+      return std::format("field {} differs", have[k].path);
+    }
   }
+  if (have.size() != want.size()) {
+    return have.size() > want.size() ? std::format("field {} is extra", have[n].path)
+                                     : std::format("field {} is missing", want[n].path);
+  }
+  return {};
+}
+
+/// The one place an OrderCancelReject is built, for sending and for checking
+/// a retained copy against.
+std::expected<FIX::Message, std::string> cancel_reject_message(const CancelReject &reject) {
   if (reject.order_id.empty() || reject.cl_ord_id.empty() || reject.orig_cl_ord_id.empty()) {
     return std::unexpected("an OrderCancelReject needs OrderID, ClOrdID and OrigClOrdID");
   }
@@ -390,11 +433,136 @@ std::expected<void, std::string> BrokerEngine::send_cancel_reject(const CancelRe
   if (!reject.text.empty()) {
     message.setField(FIX::FIELD::Text, reject.text);
   }
-  with_lock([this] { return counters_.app_messages_requested += 1; });
-  if (!FIX::Session::sendToTarget(message, *session)) {
-    return std::unexpected("sendToTarget refused the OrderCancelReject");
+  return FIX::Message{message};
+}
+
+} // namespace
+
+std::expected<void, std::string> BrokerEngine::send_cancel_reject(const CancelReject &reject) {
+  const auto sent = send_cancel_reject_observed(reject, false);
+  if (!sent) {
+    return std::unexpected(sent.error());
   }
   return {};
+}
+
+std::expected<SendReceipt, std::string> BrokerEngine::send_cancel_reject_observed(const CancelReject &reject,
+                                                                                  bool retain) {
+  auto message = cancel_reject_message(reject);
+  if (!message) {
+    return std::unexpected(message.error());
+  }
+  return send_watched(*message, retain, std::nullopt, false, "the OrderCancelReject");
+}
+
+std::expected<SendReceipt, std::string> BrokerEngine::send_report_observed(const model::ExecutionReport &report,
+                                                                           bool retain) {
+  auto mapped = to_fix(report);
+  if (!mapped) {
+    return std::unexpected(std::format("ExecID {}: {}", report.exec_id, mapped.error()));
+  }
+  return send_watched(*mapped, retain, std::nullopt, false, std::format("ExecID {}", report.exec_id));
+}
+
+std::expected<SendReceipt, std::string> BrokerEngine::replay(std::size_t retained, ReplayOptions options) {
+  auto copy = with_lock([&]() -> std::optional<FIX::Message> {
+    if (retained >= impl_->retained.size()) {
+      return std::nullopt;
+    }
+    return impl_->retained[retained].message;
+  });
+  if (!copy) {
+    return std::unexpected("no message is retained under that handle");
+  }
+  // The header is the session's to fill again: a new 34 and 52. The engine
+  // also drops 43 and 122 from an application message it sends; toApp checks
+  // that neither is there and that 97 is exactly as asked.
+  auto &header = copy->getHeader();
+  for (const int tag : {FIX::FIELD::MsgSeqNum, FIX::FIELD::SendingTime, FIX::FIELD::PossDupFlag,
+                        FIX::FIELD::OrigSendingTime, FIX::FIELD::PossResend}) {
+    header.removeField(tag);
+  }
+  if (options.poss_resend) {
+    header.setField(FIX::FIELD::PossResend, "Y");
+  }
+  return send_watched(*copy, false, retained, options.poss_resend, "the replayed message");
+}
+
+std::expected<SendReceipt, std::string> BrokerEngine::send_watched(FIX::Message &message, bool retain,
+                                                                   std::optional<std::size_t> replay,
+                                                                   bool poss_resend, const std::string &what) {
+  const auto session = with_lock([&] { return session_; });
+  if (!session) {
+    return std::unexpected("no session has been created");
+  }
+  const bool free = with_lock([&] {
+    if (impl_->capture) {
+      return false;
+    }
+    impl_->capture = Impl::Capture{.thread = std::this_thread::get_id(),
+                                   .retain = retain,
+                                   .replay = replay,
+                                   .poss_resend = poss_resend,
+                                   .receipt = {},
+                                   .violation = {}};
+    counters_.app_messages_requested += 1;
+    return true;
+  });
+  if (!free) {
+    return std::unexpected("another observed send is in progress");
+  }
+  bool handed = false;
+  try {
+    // A false return means the message was not handed to the session at all.
+    handed = FIX::Session::sendToTarget(message, *session);
+  } catch (...) {
+    with_lock([&] { impl_->capture.reset(); });
+    throw;
+  }
+  auto capture = with_lock([&] {
+    auto taken = std::move(*impl_->capture);
+    impl_->capture.reset();
+    return taken;
+  });
+  if (!handed) {
+    if (!capture.violation.empty()) {
+      return std::unexpected(std::format("{} was stopped before it left: {}", what, capture.violation));
+    }
+    return std::unexpected(std::format("sendToTarget refused {}", what));
+  }
+  return capture.receipt;
+}
+
+std::string BrokerEngine::retained_mismatch(std::size_t retained, const model::ExecutionReport &report) const {
+  const auto mapped = to_fix(report);
+  if (!mapped) {
+    return std::format("the report has no FIX form: {}", mapped.error());
+  }
+  std::vector<BodyField> expected;
+  collect(*mapped, "", expected);
+  return with_lock([&]() -> std::string {
+    if (retained >= impl_->retained.size()) {
+      return "no message is retained under that handle";
+    }
+    // TransactTime(60) is stamped when a report is mapped: its presence must
+    // match, its value is the one first sent.
+    return body_mismatch(impl_->retained[retained].body, expected, {"60"});
+  });
+}
+
+std::string BrokerEngine::retained_mismatch(std::size_t retained, const CancelReject &reject) const {
+  const auto message = cancel_reject_message(reject);
+  if (!message) {
+    return message.error();
+  }
+  std::vector<BodyField> expected;
+  collect(*message, "", expected);
+  return with_lock([&]() -> std::string {
+    if (retained >= impl_->retained.size()) {
+      return "no message is retained under that handle";
+    }
+    return body_mismatch(impl_->retained[retained].body, expected, {});
+  });
 }
 
 std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport &report) {
@@ -479,6 +647,7 @@ void BrokerEngine::emit(InboundKind kind, std::size_t index) const {
 
 void BrokerEngine::keep(SessionMessageRecord record) {
   record.ordinal = session_log_.records.size() + session_log_.dropped + 1;
+  record.session_ordinal = counters_.logons;
   record.t_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - created_)
                     .count();
   if (session_log_.records.size() < SessionMessageLog::kCapacity) {
@@ -770,6 +939,48 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
   }
 
   const std::lock_guard lock(mutex_);
+  // M1.3: a send the caller is watching, on its own thread. A message
+  // QuickFIX sends from its own thread, a resend included, is never taken
+  // for it.
+  if (impl_->capture && !poss_dup && impl_->capture->thread == std::this_thread::get_id()) {
+    auto &capture = *impl_->capture;
+    std::vector<BodyField> body;
+    collect(message, "", body);
+    if (capture.replay) {
+      // The last check before a replay leaves: what the session is about to
+      // send is the retained message, under a new header.
+      const auto &kept = impl_->retained.at(*capture.replay);
+      std::string violation = body_mismatch(body, kept.body, {});
+      if (violation.empty() && msg_type_of(message) != msg_type_of(kept.message)) {
+        violation = "MsgType differs";
+      }
+      if (violation.empty() && header.isSetField(FIX::FIELD::PossDupFlag)) {
+        violation = "PossDupFlag(43) is set";
+      }
+      if (violation.empty() && header.isSetField(FIX::FIELD::OrigSendingTime)) {
+        violation = "OrigSendingTime(122) is set";
+      }
+      const bool poss_resend =
+          header.isSetField(FIX::FIELD::PossResend) && header.getField(FIX::FIELD::PossResend) == "Y";
+      if (violation.empty() && (poss_resend != capture.poss_resend
+                                || (!capture.poss_resend && header.isSetField(FIX::FIELD::PossResend)))) {
+        violation = capture.poss_resend ? "PossResend(97)=Y is missing" : "PossResend(97) is set";
+      }
+      if (!violation.empty()) {
+        capture.violation = std::move(violation);
+        throw FIX::DoNotSend();
+      }
+    }
+    capture.receipt = SendReceipt{.observed = true,
+                                  .session_ordinal = counters_.logons,
+                                  .msg_seq_num = seq_num_of(message),
+                                  .msg_type = msg_type_of(message),
+                                  .retained = std::nullopt};
+    if (capture.retain) {
+      capture.receipt.retained = impl_->retained.size();
+      impl_->retained.push_back(Impl::Retained{.message = message, .body = std::move(body)});
+    }
+  }
   counters_.app_messages_out += 1;
   if (!poss_dup) {
     // A retransmission goes out under the number it was first sent with,
