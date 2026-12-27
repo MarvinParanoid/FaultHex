@@ -36,6 +36,17 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
+      "name": "user-release",
+      "inherits": "base",
+      "displayName": "Release, program only (for using FaultHex)",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "FAULTHEX_BUILD_TESTING": "OFF",
+        "FAULTHEX_WERROR": "OFF"
+      }
+    },
+    {
       "name": "clang",
       "inherits": "base",
       "displayName": "Clang / RelWithDebInfo",
@@ -84,6 +95,16 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
+      "name": "msvc-user-release",
+      "inherits": "msvc",
+      "displayName": "MSVC / Release, program only (for using FaultHex)",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "FAULTHEX_BUILD_TESTING": "OFF",
+        "FAULTHEX_WERROR": "OFF"
+      }
+    },
+    {
       "name": "msvc-asan",
       "inherits": "msvc",
       "displayName": "MSVC / AddressSanitizer",
@@ -105,7 +126,9 @@
     { "name": "msvc", "configurePreset": "msvc" },
     { "name": "msvc-debug", "configurePreset": "msvc-debug" },
     { "name": "msvc-release", "configurePreset": "msvc-release" },
-    { "name": "msvc-asan", "configurePreset": "msvc-asan" }
+    { "name": "msvc-asan", "configurePreset": "msvc-asan" },
+    { "name": "user-release", "configurePreset": "user-release", "targets": ["faulthex"] },
+    { "name": "msvc-user-release", "configurePreset": "msvc-user-release", "targets": ["faulthex"] }
   ],
   "testPresets": [
     {

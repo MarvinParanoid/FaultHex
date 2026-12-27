@@ -1,6 +1,7 @@
 # FaultHex in Python tests
 
-1. [Build FaultHex](../../docs/building.md) and set `FAULTHEX_BIN` to the binary.
+1. [Build FaultHex](../../docs/quickstart.md#1-get-the-program) and set
+   `FAULTHEX_BIN` to the absolute path of the binary.
 2. Copy [faulthex.py](faulthex.py) and [pytest_faulthex.py](pytest_faulthex.py)
    next to your top `conftest.py`, and add to it:
 
@@ -8,40 +9,59 @@
 pytest_plugins = ["pytest_faulthex"]
 ```
 
-3. Write a scenario, `scenarios/filled.json`:
+   There is no package to install with pip.
+3. Write a scenario, `scenarios/partial-then-filled.json`:
 
 ```json
 {
   "schema": "faulthex.scenario/1",
-  "name": "filled",
+  "name": "partial-then-filled",
   "orders": [
     { "id": "o1",
-      "match": { "qty": "100" },
-      "steps": [ { "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } } ] }
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" } },
+        { "trade": { "qty": "rest", "px": "101.00" } }
+      ] }
   ],
   "unmatched_orders": "end_run",
   "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
 }
 ```
 
-4. Write the test. `connect`, `buy` and `wait_done` stand for your application's
-   own code; [test_trader.py](../../examples/integration/python/test_trader.py)
+4. Write the test. `connect`, `buy`, `wait_done` and the attributes of `order`
+   stand for your application's own code; [test_trader.py](../../examples/integration/python/test_trader.py)
    is the same test, complete, with asyncfix:
 
 ```python
-def test_filled(faulthex):
-    broker = faulthex("scenarios/filled.json")
+from decimal import Decimal
+
+def test_partial_fills(faulthex):
+    broker = faulthex("scenarios/partial-then-filled.json")
     with connect(broker.host, broker.port, broker.initiator, broker.broker_comp_id) as app:
         app.buy("A1", "SYNX", "100")
         order = app.wait_done("A1")
-    assert order.status == "filled"  # the with block has logged out
-    broker.wait().require_pass()
+    # the with block has logged out, which ends the scenario
+
+    # Your application's books. FaultHex cannot see them.
+    assert order.status == "filled"
+    assert order.cum_qty == Decimal("100")
+    assert order.avg_px == Decimal("100.6")
+    assert order.executions == 2
+
+    broker.wait().require_pass()  # the broker's side
 ```
 
-5. Run `python -m pytest`.
+5. Run `python -m pytest` from the directory with `scenarios/`: a relative path
+   counts from the current directory.
 
-Without pytest, use the context manager: `with faulthex.Broker("filled.json") as
-broker:`. It checks and cleans up in the same way.
+**The assertions in the middle are the test.** `require_pass()` alone stays green
+when your application books 60 of 100; see
+[what a PASS does not say](../README.md#what-a-pass-does-not-say).
+
+Without pytest, use the context manager: `with
+faulthex.Broker("partial-then-filled.json") as broker:`. It checks and cleans up in the same way.
 
 ## Your client's side
 
@@ -52,7 +72,7 @@ TargetCompID `broker.broker_comp_id`, FIX.4.4, and a new session: MsgSeqNum 1.
 already has. They are used as given, or the test fails:
 
 ```python
-broker = faulthex("scenarios/filled.json", port=15045, initiator="DESK1", broker_comp_id="VENUE")
+broker = faulthex("scenarios/partial-then-filled.json", port=15045, initiator="DESK1", broker_comp_id="VENUE")
 ```
 
 **asyncio.** `wait()` blocks. Inside a coroutine it would stop your client too:
@@ -62,7 +82,9 @@ result = await asyncio.to_thread(broker.wait)
 ```
 
 **Parallel tests.** Each broker has its own port, process and directory, so
-threads and pytest-xdist workers need no coordination.
+threads and pytest-xdist workers need no coordination. If your FIX engine keeps one
+registry of sessions per process, give each parallel test its own CompID:
+`faulthex(scenario, initiator="TRADER1")`.
 
 ## Checking the outcome
 
@@ -79,7 +101,8 @@ A wrong outcome raises `ScenarioError`, an `AssertionError`. `FaultHexError`
 means that there is no trustworthy result at all.
 
 **Partial fills and money.** Compare quantities and prices exactly, with
-`decimal.Decimal`, never as `float`. Compare what *your application* booked from
+`decimal.Decimal`, never as `float` or as text. `Decimal("100.6")` equals
+`Decimal("100.600000")`; the strings differ. Compare what *your application* booked from
 the ExecutionReports. FaultHex's own book, in `broker_state.json`, tells you what
 the broker did, not what you did.
 
@@ -100,8 +123,17 @@ FaultHex scenario: ERROR
 
 `summary.json` there explains the verdict, `events.jsonl` has every event, and
 `quickfix/` the FIX messages. The evidence of a failed test is kept, also when
-only your own assertion or another fixture's teardown failed. To keep every run,
-set `FAULTHEX_RUNS` or pass `dir=`.
+only your own assertion or another fixture's teardown failed. To choose the place
+and keep every run, set `FAULTHEX_RUNS` or pass `dir=`; see
+[daily use and CI](../README.md#daily-use-and-ci).
+
+The first sentence is formal: an ERROR here means that the scenario did not finish,
+not that FaultHex is broken. The cause is in the lines below it.
+
+Without the binary the test fails at once:
+`FaultHex not found: set FAULTHEX_BIN to its binary, or add its directory to PATH`.
+More causes are in the
+[troubleshooting table](../../docs/quickstart.md#7-troubleshooting).
 
 The broker's own time limits are `logon_timeout`, `scenario_timeout` and
 `logout_timeout`, in seconds.

@@ -1,9 +1,10 @@
 # FaultHex @FAULTHEX_VERSION@
 
-**A local laboratory for reproducible testing of FIX 4.4 integrations.**
-FaultHex breaks a FIX session on purpose, in a precisely specified way, and
-then checks whether the application on the other side got the right answer.
-It can also act as a simulated broker for a FIX initiator you run yourself.
+**A scriptable FIX 4.4 broker for integration testing trading applications.**
+Define execution scenarios in JSON, connect your real FIX client over TCP, and
+verify how your application handles fills, partial fills, rejections and
+cancellations, and whether it cancels or replaces its orders. Built-in experiments (`faulthex demo`) show duplicate and lost
+reports with a client of FaultHex's own.
 
 > **Alpha.** For experiments on your own machine with synthetic data. Not
 > production software: no stability guarantee, no supported upgrade path, no
@@ -35,8 +36,10 @@ The baseline ends with PASS (exit code 0). The second demo ends with FAIL
 (exit code 1), and that is the expected result: the client in it has a
 deliberate defect, and FaultHex finds it.
 
-`faulthex serve` is the simulated broker alone. It needs a FIX 4.4 initiator
-that you run yourself, and waits for it; the kit does not contain one.
+`faulthex serve` is the broker for your own client. It needs a FIX 4.4 initiator
+that you run yourself, and waits for it; the kit does not contain one. A PASS of
+`serve` is about the broker, and, with `expect`, about the requests your client
+sent; it is not about what your client booked. Check that in your application.
 
 ## Scripted broker: the scenario profile
 
@@ -67,10 +70,14 @@ evidence of the run is in `runs/scenario/`: `summary.json` (verdict, scenario
 outcome, every step), `broker_state.json` (the broker's book at the end),
 `events.jsonl` (the journal) and `manifest.json`.
 
+For automated tests in Go or pytest, the source repository has helpers that start
+and check the broker, with complete examples. They are not in this kit:
+<https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md>.
+
 ## Documentation
 
-- [Quickstart](@FAULTHEX_KIT_DOC@quickstart.md): first runs on Linux and Windows, and your own
-  initiator
+- [Quickstart](@FAULTHEX_KIT_DOC@quickstart.md): first runs on Linux and Windows, your own
+  FIX client, troubleshooting
 - [`faulthex serve` reference](@FAULTHEX_KIT_DOC@serve.md)
 - [Scenarios](@FAULTHEX_KIT_DOC@scenarios.md): the `scenario` profile, a scripted broker
 - [Order model](@FAULTHEX_KIT_DOC@order-model.md): order states, quantity invariants, `AvgPx`

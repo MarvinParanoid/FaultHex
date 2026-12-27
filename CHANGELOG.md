@@ -32,10 +32,15 @@ Not part of 0.2.0-alpha.1.
   verdict. `broker_state.json` lists each order's versions and the
   OrderCancelRejects sent. A scenario without `expect` gives the same
   results and exit codes as before.
+- **Presets `user-release` (Linux) and `msvc-user-release` (Windows)** build the
+  program alone, without FaultHex's own tests. The other presets are unchanged.
 - **Test helpers for Go and pytest** in `helpers/`: single files to copy into a
   project. They start `faulthex serve` for a test, fail the test unless the
   scenario had the expected outcome, and keep the evidence of a failure.
   Examples with QuickFIX/Go and asyncfix are in `examples/integration/`.
+  Both example applications can cancel, and their tests check a client's own
+  cancel after a partial fill, with what the application booked
+  (`partial-then-cancel-expected.json`, the scenario shown in the README).
 - **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
   JSON file (`faulthex.scenario/1`) describes, per expected order, what the
   broker does: acknowledge, execute in parts at given prices, reject, hold,
@@ -75,6 +80,13 @@ Not part of 0.2.0-alpha.1.
 
 ### Changed
 
+- **The documentation starts from what you can use FaultHex for**: a scripted
+  broker for tests of your own FIX client. README and quickstart begin with a
+  build from source, as there is no binary release, and lead to a first automated
+  test. New: a table of `serve` and `demo` features, an index of the example
+  scenarios, troubleshooting, daily use and CI, and `go get` for the Go helper.
+- **The example tests check what the application booked** (status, quantity,
+  average price, number of executions), not the broker's PASS alone.
 - **`faulthex serve` no longer waits for the FIX engine's one-second poll** to
   send its Logout or to stop listening, so runs end sooner. QuickFIX patch
   0007 lets the acceptor's thread be woken; the patch stack is now 0001-0007.

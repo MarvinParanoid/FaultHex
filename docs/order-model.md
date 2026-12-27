@@ -30,6 +30,29 @@ Any other pair is refused on the way out and on the way in. So is a pair that
 contradicts its own quantities: `Filled` with `LeavesQty > 0`, or
 `PartiallyFilled` with `LeavesQty = 0`.
 
+### In the `scenario` profile
+
+The scripted broker of `faulthex serve --scenario` has more states and reports.
+Its report check accepts these pairs, and no others:
+
+| Report | `ExecType` (150) | `OrdStatus` (39) |
+|--------|------------------|------------------|
+| acknowledgement | `0` New | `0` New, CumQty 0 |
+| execution | `F` Trade | `1` or `2` as above; `6` or `E` while a cancel or replace is pending, whatever is left |
+| reject | `8` Rejected | `8` Rejected, CumQty 0, with OrdRejReason |
+| cancel of the rest, by the broker or on request | `4` Canceled | `4` Canceled, LeavesQty 0 |
+| expiry | `C` Expired | `C` Expired |
+| cancel request pending | `6` Pending Cancel | `6` Pending Cancel |
+| replace request pending | `E` Pending Replace | `E` Pending Replace |
+| replace accepted | `5` Replaced | the status under the new terms: `0`, `1` or `2` |
+
+Pending Cancel and Pending Replace are statuses of a report, never of the
+broker's book: the book keeps New or PartiallyFilled, and a trade while a request
+is pending is reported with `6` or `E` under the order's current ClOrdID and old
+terms. Canceled, Rejected and Expired are terminal, like Filled. The scenario
+profile reports AvgPx at six decimals, half up, from the same exact cost (see
+[scenarios.md](scenarios.md#comparing-prices-and-averages)).
+
 ## Quantity invariants
 
 On both ledgers, at every moment:

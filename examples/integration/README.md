@@ -4,19 +4,29 @@ Two small applications and their tests: [go](go) uses QuickFIX/Go, [python](pyth
 uses asyncfix. Both use the scenarios in [scenarios](scenarios) and the
 [helpers](../../helpers).
 
+[Build FaultHex](../../docs/quickstart.md#1-get-the-program) first, and set
+`FAULTHEX_BIN` to the absolute path of the binary. Then, from the top directory of
+the repository:
+
 ```bash
-export FAULTHEX_BIN=/path/to/faulthex
+# Go 1.23+
+(cd examples/integration/go && go test ./...)
 
-cd go && go test ./...
-
-cd python && pip install -r requirements.txt && python -m pytest   # Python 3.11+
+# Python 3.11+
+python3 -m venv ~/faulthex-venv
+~/faulthex-venv/bin/python -m pip install -r examples/integration/python/requirements.txt
+(cd examples/integration/python && ~/faulthex-venv/bin/python -m pytest)
 ```
 
+The parentheses keep the change of directory to that one line.
+
 `trader.go` and `trader.py` are the applications; they do not know FaultHex.
-`trader_test.go` and `test_trader.py` are the examples to copy from: order state
+`trader_test.go` and `test_trader.py` are the examples to copy from. Every test
+checks what the application booked, not only the broker's PASS: order state
 after a fill, partial fills, a cancel and a reject, an order the scenario does
 not accept, an application with its own fixed configuration, parallel tests.
-`expect_test.go` and `test_expectations.py` test the application's own cancel:
-FaultHex waits for it (`scenarios/cancel-expected.json`), and a missing cancel,
-a replace instead of it, or a lost connection is told apart by its verdict and
-reason. The `acceptance` files check what a failing test prints.
+`expect_test.go` and `test_expectations.py` test the application's own cancel.
+After a partial fill FaultHex waits for it (`scenarios/partial-then-cancel-expected.json`),
+and the test checks what the application booked: Canceled, 40 executed at 100.
+With `scenarios/cancel-expected.json`, a missing cancel, a replace instead of it,
+or a lost connection is told apart by its verdict and reason. The `acceptance` files check what a failing test prints.

@@ -21,10 +21,10 @@ faulthex scenario validate new-partial-filled.json --config serve-scenario.json
 faulthex serve --config serve-scenario.json --scenario new-partial-filled.json --out run1
 ```
 
-The examples are in `examples/scenarios/` in the sources and in
-`share/doc/faulthex/examples/scenarios/` in a kit. `serve-scenario.json` is
-a configuration for them; change `listen_port`, `sender_comp_id` and
-`target_comp_id` to what your initiator uses.
+`faulthex` stands for the program you [built](quickstart.md#1-get-the-program);
+from another directory, use its path and the files' paths. In an automated test
+a helper starts it for you: see
+[quickstart.md](quickstart.md#5-write-an-automated-test).
 
 The configuration of the scenario profile names the profile only, and has
 three timeouts:
@@ -47,6 +47,53 @@ reported with its JSON path, for example
 matched order qty 100`. Exit codes: 0 valid (warnings may be printed), 2 a
 file cannot be read, 64 invalid. `faulthex serve --scenario` runs the same
 validation before it listens.
+
+## Examples
+
+The examples are in `examples/scenarios/` in the sources and in
+`share/doc/faulthex/examples/scenarios/` in a kit. `serve-scenario.json` is
+a configuration for them; change `listen_port`, `sender_comp_id` and
+`target_comp_id` to what your initiator uses. Take the one closest to your case
+and change it.
+
+| File | The broker | Send | Check in your application |
+|---|---|---|---|
+| `market-buy-fill.json` | fills in full at 100.00 | a market buy | Filled, one execution |
+| `limit-sell-fill.json` | fills in full at the order's limit | a limit sell | Filled at your limit price, position reduced |
+| `new-partial-filled.json` | fills 40 @ 100.00, then the rest @ 101.00 | an order for 100 | Filled 100, average 100.6, two executions |
+| `partials-different-prices.json` | fills three times 100, at 100.00, 100.01 and 100.02 | an order for 300 | Filled 300, average 100.01, three executions |
+| `explicit-reject.json` | rejects the order, with a text | any order | Rejected, nothing booked, the text kept. The run is a PASS |
+| `partial-then-venue-cancel.json` | fills 40 @ 10.00, then cancels the rest by itself | a limit buy for 100 | Canceled with 40 booked, and no second execution |
+| `new-hold.json` | acknowledges and never fills | any order, then your Logout | the order stays open; what your application does about it |
+| `delayed-execution.json` | fills 5 seconds after the acknowledgement | any order | the state in between, your own timeouts |
+| `two-sequential-orders.json` | fills the first order, fills 10 of the second and leaves it open | two orders, the second for more than 10 | the two orders do not mix |
+| `cross-sequence.json` | fills four orders in full | buy 100, buy 100, sell 50, sell 150 | the position after each fill; 0 at the end |
+| `fast-ci.json` | fills in full at 100.00 and waits for your Logout | any buy, then your Logout | Filled, one execution. For automated clients: see [Short runs in CI](#short-runs-in-ci) |
+
+Nine more wait for your application to cancel or replace the order
+([Cancel and replace on request](#cancel-and-replace-on-request)). Each has an
+`expect`: when your application does not send the request in time, or sends
+another one, the run ends FAIL.
+
+| File | The broker | Send | Check in your application |
+|---|---|---|---|
+| `client-cancel-new.json` | acknowledges, waits for a cancel, confirms it | a buy for 100, then a cancel | Canceled, nothing executed |
+| `partial-then-client-cancel.json` | fills 40 @ 100.00, waits for a cancel, confirms it | a buy for 100; a cancel after the fill | Canceled, 40 booked at 100.00 |
+| `client-cancel-rejected.json` | acknowledges, refuses the cancel, then fills the order | a limit buy for 100, then a cancel | the order stays working under its ClOrdID, then Filled |
+| `trade-during-pending-cancel.json` | fills 40, waits for a cancel, reports Pending Cancel, fills 20 more, confirms the cancel | a market buy for 100; a cancel after the fill | the trade during Pending Cancel is booked: 60, then Canceled |
+| `filled-during-pending-cancel.json` | fills part, waits for a cancel, reports Pending Cancel, fills the rest, refuses the cancel as too late | a buy for 100; a cancel after the fill | Filled 100; the refusal does not change that |
+| `client-replace-price.json` | acknowledges, waits for a new limit, confirms it, fills | a limit buy for 100 at 100.00, then a replace of the price | the new price applies only from Replaced |
+| `partial-then-replace-qty.json` | fills 40, waits for a replace to 150, confirms it, fills the rest | a limit buy for 100; a replace after the fill | a total of 150, not 100 + 150 |
+| `trade-during-pending-replace.json` | fills 40, reports Pending Replace, fills 20 on the old terms, confirms the replace, fills the rest | a limit buy for 100; a replace after the fill | the trade on the old terms is booked |
+| `replace-rejected-order-continues.json` | fills part, refuses the replace, fills the rest on the old terms | a limit buy for 100; a replace after the fill | the old terms and the old ClOrdID stay in force |
+
+The files' own `description` gives the quantities and prices.
+
+There is no example file for an expiry; the step is
+[`{ "expire": {} }`](#steps), in the place of `cancel`.
+
+Six more, already set up for automated tests, are in the repository with
+[complete Go and Python tests](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
 
 ## The file
 
@@ -160,14 +207,32 @@ expects, does not need the window. `fast-ci.json` is written for it:
 - What the client sends before its Logout is still recorded, a
   BusinessMessageReject included. A client that has something to say about the
   last report has to say it before it logs out.
+- The same `end` suits a scenario with `expect`: the client logs out once it has
+  the broker's answer to its cancel or replace. `fast-ci.json` itself expects no
+  request. A Logout while an `expect` is still waiting ends the run with ERROR,
+  not FAIL: the window was not watched to its end.
 
-Keep the default window for a client that does not log out by itself, or when
-you want to see what arrives late. With `"logout": "broker"` and a window of
-0, the broker logs out right after its last report, and a late reject may go
-unseen.
+The three ways to end a run:
+
+| `end` | Use it for | Cost |
+|---|---|---|
+| default: a window of 1000 ms, then the broker logs out | a client that does not log out by itself, or when you want to see what arrives late | a second per run |
+| `fast-ci.json`: window 0, `await_initiator` | an automated client that logs out once it has its reports | a client that forgets to log out waits for `timeouts_seconds.logout` |
+| window 0, `"logout": "broker"` | **avoid it in tests.** The broker logs out right after its last report | a Reject, BusinessMessageReject, cancel or replace your client sends after that report may come too late to be answered or seen |
+
+To check that your client **does** something, cancel or replace, write an
+[`expect`](#cancel-and-replace-on-request) with a window: the request is then
+part of the verdict, and a missing one is a FAIL. The end-of-run window is no
+substitute. With `"logout": "broker"`, a request that reaches the broker after
+the window, while it is logging out, is neither answered nor recorded; do not
+read its absence from the evidence as proof that the client sent nothing. A
+client that sends a request after the last scripted step and waits for the
+answer needs `"logout": "await_initiator"`. Adding sleeps or a longer window
+instead only moves the race.
+
 
 How long a whole run takes also depends on the client: some FIX engines act on
-a one-second timer of their own.
+a one-second timer of their own, and then `fast-ci.json` saves less.
 
 ## What the broker computes
 
@@ -182,6 +247,22 @@ a one-second timer of their own.
 Every report is checked before it is sent (identities, quantities, status
 and ExecType agree, AvgPx present, LastQty and LastPx on trades only). A
 report that fails the check is not sent, and the run ends with ERROR.
+
+### Comparing prices and averages
+
+AvgPx is often not exact. 20 @ 100.00, 30 @ 101.00 and 100 @ 102.00 make a
+notional of 15230 for a CumQty of 150: the exact average is 15230 / 150 =
+101.5333…, a repeating decimal. FaultHex reports it rounded to six decimals,
+half up: `101.533333`. So:
+
+- compare decimals **by value**: `100.6`, `100.600000` and `100.60` are the same
+  number; compare decimal types, never text and never floating point;
+- compare **AvgPx at six decimals**: round your own exact average half up to six
+  decimals first (Python `quantize(Decimal("0.000001"), ROUND_HALF_UP)`, Go
+  `shopspring/decimal` `DivRound(qty, 6)`), or compare what is exact: the
+  executed notional and CumQty. An exact 15230/150 is not equal to 101.533333;
+- quantities are whole numbers; prices have two decimals in a scenario file and
+  may carry zeros beyond them on the wire.
 
 ## Cancel and replace on request
 
@@ -348,22 +429,51 @@ when you have it.
 ### How requests are answered
 
 Every request is routed before the scenario sees it. The first rule that
-applies decides:
+applies decides. The Text (58) of an OrderCancelReject is a fixed code, so a
+test can match it:
 
-| Situation | Answer | Status of the rule |
-|-----------|--------|--------------------|
-| no ClOrdID or OrigClOrdID | recorded, not answered | FIX requirement (the FIX engine normally refuses it first) |
-| repeated delivery: same ClOrdID, same content | ignored | FaultHex policy, as for orders |
-| a ClOrdID already used, different content | 35=9, CxlRejReason 6 | FIX: ClOrdID is unique per session |
-| OrigClOrdID names no order of the run | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | FIX requirement |
-| the order already has a request open | 35=9, CxlRejReason 3 | **FaultHex policy**: one unresolved request per order. FIX allows a broker to accept more |
-| the order is filled, canceled or expired | 35=9, CxlRejReason 0 | FIX requirement |
-| OrigClOrdID is an earlier or a refused ClOrdID | 35=9, CxlRejReason 99, Text `stale_orig_cl_ord_id` | FIX: OrigClOrdID is the last accepted ClOrdID |
-| OrderID, Side or Symbol differ from the order | 35=9, CxlRejReason 99 | FIX: they must not change |
-| replace changes OrdType | 35=9, CxlRejReason 99 | **MVP limitation**: FIX allows it; this version does not |
-| replace quantity not a positive whole number, or unusable price | 35=9, CxlRejReason 99 | MVP limitation (whole quantities, two decimals) |
-| limit replace without Price | BusinessMessageReject, reason 5 | FIX: Price is conditionally required |
-| otherwise | the scenario decides | |
+| Situation | Answer | Text | Status of the rule |
+|-----------|--------|------|--------------------|
+| no ClOrdID or OrigClOrdID | recorded, not answered | | FIX requirement (the FIX engine normally refuses it first) |
+| repeated delivery: same ClOrdID, same content | ignored, recorded as `duplicate_delivery` | | FaultHex policy, as for orders |
+| a ClOrdID already used, different content | 35=9, CxlRejReason 6 | `duplicate_cl_ord_id` | FIX: ClOrdID is unique per session |
+| OrigClOrdID names no order of the run | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `unknown_order` | FIX requirement |
+| the order already has a request open | 35=9, CxlRejReason 3, OrdStatus = the pending status | `request_already_pending` | **FaultHex policy**: one unresolved request per order. FIX allows a broker to accept more |
+| the order is filled, canceled or expired | 35=9, CxlRejReason 0 | `order_already_done` | FIX requirement |
+| OrigClOrdID is an earlier or a refused ClOrdID | 35=9, CxlRejReason 99 | `stale_orig_cl_ord_id` | FIX: OrigClOrdID is the last accepted ClOrdID |
+| OrderID, Side or Symbol differ from the order | 35=9, CxlRejReason 99 | `order_id_mismatch`, `side_mismatch`, `symbol_mismatch` | FIX: they must not change |
+| replace changes OrdType | 35=9, CxlRejReason 99 | `ord_type_change_not_supported` | **MVP limitation**: FIX allows it; this version does not |
+| replace quantity not a positive whole number, or unusable price | 35=9, CxlRejReason 99 | `invalid_order_qty`, `unsupported_price` | MVP limitation (whole quantities, two decimals) |
+| limit replace without Price | BusinessMessageReject, reason 5 | | FIX: Price is conditionally required |
+| otherwise | the scenario decides, below | | |
+
+What the scenario decides for a valid request about one of its orders:
+
+| Situation | Answer | Text |
+|-----------|--------|------|
+| an `expect` takes it | the steps after the `expect`: `pending_*`, `accept_*`, or `reject_*` | `reject_*`: `too_late` (CxlRejReason 0), `broker_option` (2), `other` (99), or the step's own `text` |
+| the `expect` waits for something else (the other kind, other terms) | 35=9, CxlRejReason 2; the expectation fails (mismatch) | `scenario_expectation_mismatch` |
+| it comes before the report the `expect` reacts to | 35=9, CxlRejReason 2; the expectation fails (premature) | `scenario_request_before_expected_point` |
+| no `expect` of that order is left, or the scenario has none | 35=9: CxlRejReason 1 for an unknown order, 0 for a finished one, 99 otherwise | `cancel_requests_not_supported` or `replace_requests_not_supported` |
+
+**An OrderCancelReject is not a FAIL by itself.** A refused second request
+while one is pending (CxlRejReason 3), a request on a finished order
+(CxlRejReason 0), a `reject_*` step and a request the scenario does not handle
+leave the verdict as it was; the last adds a warning and is listed in
+`summary.json` under `unexpected`. A refusal fails the run only when it
+answers the request an open or next `expect` was waiting for: a wrong,
+premature or unusable request (stale OrigClOrdID, wrong Side or Symbol,
+unusable quantity or price) about that order.
+
+**Broker refusal and session refusal are different things.** An
+OrderCancelReject (35=9) is the broker's answer to a valid FIX message. A
+session Reject (35=3) is the FIX engine refusing a message that breaks the FIX
+4.4 dictionary, a missing required field for example, before the broker sees
+it; such a request is not routed at all, and is listed in `summary.json` under
+`session` → `session_rejects`.
+
+Every refusal is in `broker_state.json` (`cancel_rejects` of the order) and in
+`summary.json` (`requests`, when the scenario has an `expect`).
 
 Counterparty options, not FIX requirements: whether to report Pending
 Cancel or Pending Replace at all (`pending_*` is optional), whether to
@@ -409,6 +519,85 @@ ClOrdID with its quantity and price), the `request` still open at the end,
 if any, and its `cancel_rejects`. A scenario without `expect` gives the
 same results, files and exit codes as before.
 
+### The broker's book: `broker_state.json`
+
+The broker's own account of every order it held, written at the end of the
+run (also when the run ends early). It describes the broker, never your
+application. An excerpt from `trade-during-pending-replace.json`: the client
+sent order A (100 at 100.00), replace B (150 at 101.00) after the first fill,
+and cancel C while B was pending; the broker refused C, filled 20 on the old
+terms, confirmed B and filled the rest:
+
+```json
+{
+  "script": "o1",
+  "order_id": "SIM-ORD-20261227082629180-1",
+  "cl_ord_id": "B",
+  "status": "Filled",
+  "order_qty": 150,
+  "price": "101.00",
+  "cum_qty": 150,
+  "leaves_qty": 0,
+  "avg_px": "100.600000",
+  "executed_notional": 1509000,
+  "executions": 3,
+  "exec_ids": ["SIM-EXEC-20261227082629180-1", "SIM-EXEC-20261227082629180-2",
+               "SIM-EXEC-20261227082629180-3", "SIM-EXEC-20261227082629180-4",
+               "SIM-EXEC-20261227082629180-5", "SIM-EXEC-20261227082629180-6"],
+  "versions": [
+    { "cl_ord_id": "A", "exec_id": null, "order_qty": 100, "price": "100.00" },
+    { "cl_ord_id": "B", "exec_id": "SIM-EXEC-20261227082629180-5", "order_qty": 150, "price": "101.00" }
+  ],
+  "trades": [
+    { "event_id": 11, "exec_id": "SIM-EXEC-20261227082629180-2", "px": "100.00", "qty": 40 },
+    { "event_id": 18, "exec_id": "SIM-EXEC-20261227082629180-4", "px": "100.00", "qty": 20 },
+    { "event_id": 20, "exec_id": "SIM-EXEC-20261227082629180-6", "px": "101.00", "qty": 90 }
+  ],
+  "cancel_rejects": [
+    { "cl_ord_id": "C", "orig_cl_ord_id": "A", "cxl_rej_reason": 3, "ord_status": "E",
+      "text": "request_already_pending", "event_id": 17, "hand_off": "handed_to_session" }
+  ],
+  "request": null
+}
+```
+
+What each field says:
+
+- `script` is the scenario's order id (`o1`), `order_id` the OrderID (37) the
+  broker gave it.
+- `cl_ord_id` is the last ClOrdID the order took: the order's own, the last
+  accepted replace, or, for an order canceled on request, the cancel's ClOrdID
+  (the Canceled report carries it).
+- `versions` are the order's terms, oldest first: the original order, then each
+  accepted replace with the ExecID of its Replaced report. A cancel is not a
+  version, and a refused replace never becomes one. The last entry holds the
+  terms in force; `order_qty` and `price` at the top level say the same.
+- `trades` are the executions, in order, with ExecID, quantity and price.
+  `executions` counts them, `cum_qty` adds them up, `executed_notional` is the
+  sum of quantity × price in hundredths (1509000 = 15090.00), and `avg_px` is
+  that sum divided by `cum_qty`, at six decimals, half up.
+- `exec_ids` are the ExecIDs of all the order's reports, in the order they were
+  sent; `reports` (not shown) gives each one's ExecType and hand-off.
+- `cancel_rejects` are the OrderCancelRejects sent about the order, with the
+  ClOrdID and OrigClOrdID they answered.
+- `request` is a cancel or replace still pending at the end, `null` when none.
+
+What it cannot tell you:
+
+- A trade does not name the version it executed under. It was reported under
+  the ClOrdID in force at that moment: a trade whose ExecID comes before a
+  version's `exec_id` in `exec_ids` belongs to the earlier version. Above, the
+  20 at 100.00 executed while B was pending, under A, on the old terms.
+- It shows what the broker handed to its FIX engine (`hand_off`), not what your
+  application received.
+- It says nothing about your application's book.
+
+To check your application, compare its own figures with these: status,
+`cum_qty`, `avg_px` (at six decimals, see
+[Comparing prices and averages](#comparing-prices-and-averages)), the number of
+executions, and the ClOrdID it holds the order under. Your application has to
+expose those for the test to read; FaultHex cannot read them.
+
 ## Other messages
 
 - In a scenario without `expect`, a cancel request (F) or a cancel/replace
@@ -443,6 +632,31 @@ ERROR means the run could not establish a verdict. Exit codes: 0 PASS,
   sent, not what your application did with it.
 
 An explicit `reject` in a script is the scenario's outcome, not a FAIL.
+
+What each situation of an interactive scenario gives. The reason is
+`summary.json` `failure.kind` for a FAIL and `termination.reason` otherwise, as
+the helpers report it:
+
+| Situation | Result | Reason | What it says about your client |
+|---|---|---|---|
+| the expected request came in time | PASS | how the run ended, e.g. `initiator_logout` | it sent the request; not how it booked the answer |
+| no request in a window watched to its end | FAIL | `client_expectation` (`not_received`) | it did not send it |
+| the other kind, other terms, or a request the broker must refuse | FAIL | `client_expectation` (`mismatch`) | it sent the wrong request |
+| the request came before the report it should react to | FAIL | `client_expectation` (`premature`) | it did not wait for the report |
+| connection lost while an `expect` waits | ERROR | `connection_lost` | nothing: the window was not watched to its end |
+| the client logged out while an `expect` waits | ERROR | `initiator_logout` | nothing, as above |
+| the scenario refuses the replace (`reject_replace`) | PASS | how the run ended | the refusal was the script; check that your client kept the old terms |
+| a second request while one is pending | refused (CxlRejReason 3); the verdict does not change | | a warning; the first request goes on |
+| the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; see `unmatched_orders` |
+| a report could not be handed to the session | ERROR | `report_not_sent` | nothing about your client |
+| a request after the end-of-run window | not part of the verdict | | with `await_initiator` it is answered and recorded; with `"logout": "broker"` it may be neither |
+
+ERROR outranks FAIL: an expectation can fail for a missing request only when
+the broker watched its whole window, and no higher-ranking error happened.
+
+A PASS says the broker did its part and your client sent the requests the
+scenario expects. **It does not prove that your client received, processed or
+booked every execution correctly.** Your test checks that.
 
 Besides the artifacts of [serve.md](serve.md), the run directory holds:
 
@@ -486,6 +700,22 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
   sent (`reference`: `confirmed`, `conflicting` or `unknown`). Any of them
   adds a warning; none changes the scenario's result. See
   [serve.md](serve.md#businessmessagerejects-from-your-initiator).
+
+## One scenario, several clients
+
+A scenario file describes the broker only. It names no CompIDs, port or
+language: the same file works with any FIX 4.4 initiator, through the Go
+helper, the pytest helper or a plain `faulthex serve`. What stays with each
+client:
+
+- its configuration: host, port and CompIDs (the helpers set these);
+- the code that makes it act: when to send the cancel or replace, with which
+  ClOrdID;
+- the assertions on its own state, in its own language;
+- whether its FIX library can send the message at all. A library or an
+  application without an OrderCancelReplaceRequest, or that refuses a second
+  request while one is pending, cannot play every scenario, and FaultHex does
+  not change that.
 
 ## Limits of this version
 

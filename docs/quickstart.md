@@ -1,387 +1,398 @@
 # Quickstart
 
-This page starts from a downloaded FaultHex kit. No source code, no QuickFIX
-installation and no compiler are needed. To build from source instead, see
-`docs/building.md` in the [source repository](https://github.com/MarvinParanoid/FaultHex).
+From nothing to an automated test of your own FIX client. FaultHex plays the
+broker; your application is the FIX initiator that connects to it.
 
-FaultHex 0.2.0-alpha.1 is an **alpha**. Run it only on your own machine, with
-synthetic data.
+1. [Get the program](#1-get-the-program): build it, or use a kit you were given
+2. [First run](#2-first-run), without any FIX client
+3. [Check a scenario](#3-check-a-scenario)
+4. [Connect your FIX client](#4-connect-your-fix-client)
+5. [Write an automated test](#5-write-an-automated-test), and
+   [test your client's cancel behaviour](#test-your-clients-cancel-behaviour)
+6. [Read the result](#6-read-the-result)
+7. [Troubleshooting](#7-troubleshooting)
 
-- [Part 1: the built-in demonstration](#part-1-the-built-in-demonstration)
-- [Part 2: your own FIX initiator](#part-2-your-own-fix-initiator)
-- [Windows (PowerShell)](#windows-powershell)
+The commands are for Linux; [Windows](#windows-powershell) has its own section.
+FaultHex is an **alpha**. Run it on your own machine, with synthetic data only.
 
-Two commands do the work, and they answer different questions:
+## 1. Get the program
 
-| Command | Who is the FIX client | What the verdict is about |
-|---|---|---|
-| `faulthex demo` | FaultHex's own, built in | the built-in client, healthy or deliberately defective. It shows that the kit works and what a finding looks like; it says nothing about your software |
-| `faulthex serve` | **yours**: a FIX 4.4 initiator that you start | the simulated broker's side of a session with your initiator |
+There is **no published binary**. Build it (path A), unless somebody gave you a
+packaged kit (path B). Both paths end with the same two shell variables, and
+everything after them is the same.
 
-`serve` does not start a client, and the kit does not contain one. If you have
-no FIX initiator at hand, Part 1 is the way to check the kit.
+### Path A: build from source
 
-## The kit
+You need Git, CMake ≥ 3.25, Ninja, network access for the first configure, and
+GCC ≥ 14 or Clang ≥ 19 with the standard library of GCC ≥ 14.
 
+If your default compiler is older, install a newer one and name it first. On
+Ubuntu 24.04:
+
+```bash
+sudo apt-get install git cmake ninja-build g++-14
+export CC=gcc-14 CXX=g++-14
 ```
-faulthex-0.2.0-alpha.1/
-  bin/faulthex                     the program (faulthex.exe on Windows)
-  share/faulthex/FIX44.xml         the FIX 4.4 dictionary it loads
-  share/doc/faulthex/              documentation, example configurations,
-                                   licences, the QuickFIX patches
-  README.md  LICENSE  NOTICE  THIRD_PARTY_NOTICES.md  BUILD-INFO.txt
+
+Then, in the directory where the sources should go:
+
+```bash
+git clone https://github.com/MarvinParanoid/FaultHex.git
+cd FaultHex
+cmake --preset user-release
+cmake --build --preset user-release
 ```
 
-Keep the kit together. `faulthex` finds its dictionary at
-`share/faulthex/FIX44.xml` under the directory above `bin/`, wherever the kit
-is moved. Without it, `demo` and `serve` stop with exit code 2 and say which
-file is missing.
+This builds the program and nothing else: an optimised build, without FaultHex's
+own tests. Most of the time goes into QuickFIX. If the machine runs short of
+memory, add `-j2` to the second `cmake`.
 
-## Part 1: the built-in demonstration
+Still in the `FaultHex` directory, set the two variables:
 
-A demo runs both sides itself: a client FIX engine with its own ledger, a
-relay that can inject one fault, and a simulated broker. It then judges the
-client.
+```bash
+export FAULTHEX_BIN="$PWD/build/user-release/src/faulthex"
+export FAULTHEX_EXAMPLES="$PWD/examples"
+```
 
-### 1. Verify, extract and check the version
+`FAULTHEX_BIN` is also where the Go and Python helpers look for the program.
+`FAULTHEX_EXAMPLES` only shortens the commands on this page.
 
-In the directory with the downloaded archive and `SHA256SUMS`:
+### Path B: from a distribution kit
+
+A kit is an archive named `faulthex-<version>-linux-x86_64.tar.gz`, made with
+FaultHex's [packaging script](https://github.com/MarvinParanoid/FaultHex/blob/main/docs/building.md#distribution-kit).
+It needs no compiler. In the directory with the archive and its `SHA256SUMS`:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
+export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
+export FAULTHEX_EXAMPLES="$PWD/faulthex-0.2.0-alpha.1/share/doc/faulthex/examples"
 ```
 
-`SHA256SUMS` lists every archive of the release; `--ignore-missing` skips the
-ones you did not download. `faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz: OK`
-means the download is intact. It is not a signature.
+`OK` after the archive's name means that it is intact; it is not a signature.
+Keep the extracted directory together: the program finds its FIX dictionary,
+`share/faulthex/FIX44.xml`, relative to itself. A kit does not contain the Go and
+Python helpers.
+
+### Check it
 
 ```bash
-tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
-KIT=$PWD/faulthex-0.2.0-alpha.1
-"$KIT/bin/faulthex" --version
+"$FAULTHEX_BIN" --version
 ```
 
-```
+```text
 faulthex 0.2.0-alpha.1
   build          Release (GNU 16.2.1)
-  quickfix       2ce8a60667d95a55cdc57a210f165e19cb757126
-  quickfix patch 0001-0007 (7 patches, stack 13720798c18b3c2d8582181b02ce95af3521ddbf1232237e2f9063e8ca2015ec)
-  asio           1.39.0 (190a8d8daf1cc62909b4e0c72ff491ba264ca98e)
-  nlohmann/json  3.12.0 (55f93686c01528224f448c19128836e7df245f72)
-  FIX44 dict     /home/you/faulthex-0.2.0-alpha.1/share/faulthex/FIX44.xml
+  ...
+  FIX44 dict     /home/you/FaultHex/build/user-release/share/faulthex/FIX44.xml
 ```
 
-The compiler line depends on the build. The last line shows the dictionary in
-your copy of the kit.
+The last line is the dictionary it found. The version does not identify the
+features: every build of the current sources reports `0.2.0-alpha.1`.
 
-Work in a directory of your own; every run writes into the directory you give
-it with `--out`:
+## 2. First run
+
+Every run writes into the directory given with `--out`, which must be new or
+empty. Work in a directory of your own:
 
 ```bash
-mkdir faulthex-runs && cd faulthex-runs
+mkdir -p ~/faulthex-runs && cd ~/faulthex-runs
+"$FAULTHEX_BIN" demo baseline --out baseline; echo "exit=$?"
 ```
 
-### 2. Run the baseline
-
-```bash
-"$KIT/bin/faulthex" demo baseline --out runs/baseline ; echo "exit=$?"
-```
-
-```
+```text
 faulthex 0.2.0-alpha.1 | scenario baseline | client healthy | timeout 60s
   [ok] evidence  experiment.completed                     completed
-  [ok] evidence  wire.order_delivered                     NewOrderSingle frames forwarded c2b: 1
   ...
-  [ok] invariant client.counts_execution_once             applied=1 executed_qty=40 leaves_qty=60 received_reports=1 unique_exec_ids=1
   [ok] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=40 leaves=60
   ...
-  [ok] evidence  journal.complete                         37 events recorded
-
 PASS: baseline: every invariant held
-artifacts: runs/baseline
+artifacts: baseline
 exit=0
 ```
 
-An order is acknowledged and filled once; nothing is injected. Every check
-holds.
-
-### 3. Run a client with a business defect
+`demo` runs a client of its own against the simulated broker, so this works
+without any FIX client of yours, and says nothing about one. The next run uses a
+client with a deliberate defect:
 
 ```bash
-"$KIT/bin/faulthex" demo duplicate --client buggy --out runs/buggy ; echo "exit=$?"
+"$FAULTHEX_BIN" demo duplicate --client buggy --out buggy; echo "exit=$?"
 ```
 
-```
-faulthex 0.2.0-alpha.1 | scenario duplicate | client buggy | timeout 60s
-  [ok] evidence  wire.execution_reported_twice            ExecutionReport(TRADE-001) frames observed b2c: 2
-  [ok] evidence  duplicate.is_a_new_application_message   seq 3 then 4, poss_dup false then false
-  [ok] evidence  application.report_received_twice        trade reports delivered: 2
-  ...
-  [ok] invariant broker.executes_once                     executions=1 executed_qty=40 exec_ids=1
+```text
   [XX] invariant client.counts_execution_once             applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
-  [XX] invariant ledgers.agree                            broker executed=40 leaves=60 | client executed=80 leaves=20
   ...
-FAIL: duplicate: invariant client.counts_execution_once does not hold -- expected that the client application counted the execution exactly once; observed applied=2 executed_qty=80 leaves_qty=20 received_reports=2 unique_exec_ids=1
-artifacts: runs/buggy
+FAIL: duplicate: invariant client.counts_execution_once does not hold -- ...
 exit=1
 ```
 
-### 4. Why this FAIL is the expected result
+**This FAIL is the expected result.** The broker reported one execution twice, as
+two new messages with the same `ExecID`. The client does not check `ExecID`, so
+it booked 80 where 40 were executed.
 
-In `duplicate`, the broker reports the same execution (`ExecID` `TRADE-001`)
-twice, as two separate application messages with new sequence numbers. The
-FIX engine must deliver both: this is not a retransmission it could filter.
-The `buggy` client does not check `ExecID` before booking, so it counts 80
-where 40 were executed.
+These fault experiments work with the built-in client only. For your own client
+FaultHex is a scripted broker, and the rest of this page is about that.
 
-FaultHex is supposed to catch that, and it does:
+## 3. Check a scenario
 
-- every **evidence** check is `[ok]`: the run happened as described, the
-  duplicate really reached the application;
-- the failed checks are **invariants**, business properties of the client;
-- so the verdict is **FAIL** (exit code 1), not ERROR.
-
-Run `demo duplicate` without `--client buggy` and the same input gives PASS:
-the healthy client books the execution once.
-
-### 5. Find the results
-
-```
-runs/buggy/
-  summary.json    the verdict and every check, with the event ids behind it
-  events.jsonl    the journal: every evidence event, in order
-  manifest.json   what was run, with which version and dependency pins
-  wire.c2b.fix    raw bytes client -> broker, as they crossed the relay
-  wire.b2c.fix    raw bytes broker -> client
-  quickfix/       both engines' own stores and logs
-```
-
-`summary.json` has the same verdict as the terminal and the exit code. Each
-failed check there names what was expected, what was observed, and the events
-that show it.
-
-### 6. Verdicts
-
-| Exit | Verdict | Meaning |
-|---|---|---|
-| 0 | PASS | all evidence collected, every invariant holds |
-| 1 | FAIL | all evidence collected, a business invariant is violated |
-| 2 | ERROR | what happened could not be established: a timeout, missing evidence, an I/O error, a missing dictionary |
-| 64 | usage | the command line, configuration or output directory is unusable |
-
-An ERROR is never a PASS and never a FAIL. In particular, if the journal could
-not be written completely, the run is an ERROR.
-
-The other scenarios are `recovery` (a fill lost on the wire and recovered by
-the FIX engine's own resend; PASS) and `duplicate` with the healthy client
-(PASS). `faulthex --help` lists the commands and options.
-
-## Part 2: your own FIX initiator
-
-`faulthex serve` runs the simulated broker alone, on `127.0.0.1`, for a
-FIX 4.4 initiator that you run yourself. It takes one order, answers it with
-an ExecutionReport *New* and an ExecutionReport *Filled*, and waits for your
-Logout. Full reference: `share/doc/faulthex/serve.md` in the kit.
-
-### 1. Take an example configuration
+A scenario is a JSON file that says what the broker does with each order. This
+one acknowledges an order for 100, then fills 40 @ 100.00 and the rest @ 101.00:
 
 ```bash
-cp "$KIT/share/doc/faulthex/examples/serve/new-then-fill.json" my-broker.json
+cat "$FAULTHEX_EXAMPLES/scenarios/new-partial-filled.json"
+"$FAULTHEX_BIN" scenario validate "$FAULTHEX_EXAMPLES/scenarios/new-partial-filled.json" \
+  --config "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json"; echo "exit=$?"
 ```
 
-```json
-{
-  "session": {
-    "begin_string": "FIX.4.4",
-    "sender_comp_id": "SIM_BROKER",
-    "target_comp_id": "SIM_INITIATOR",
-    "listen_port": 19876,
-    ...
-  },
-  "profile": {
-    "name": "new-then-fill",
-    "accept": { "sides": ["buy"], "ord_types": ["market", "limit"], "max_qty": "1000" },
-    "fill_price": "100.00"
-  },
-  ...
-}
+```text
+.../new-partial-filled.json: valid (1 script(s), 3 step(s), sha256 ...)
+exit=0
 ```
 
-### 2. Set CompIDs and a port
+Nothing is started. A mistake is reported with its place in the file and, for a
+misspelt key, a suggestion. The format and more examples are in
+[scenarios.md](scenarios.md#examples).
 
-- `sender_comp_id` is the simulated broker, `target_comp_id` is your
-  initiator. Use made-up identifiers: 1–32 characters of `A-Z a-z 0-9 _ . -`.
-- `listen_port` is any free port; the broker listens on `127.0.0.1` only.
+## 4. Connect your FIX client
 
-Every key is required and unknown keys are refused. A mistake is reported with
-the parameter it is in, and nothing is started.
+**No client at hand?** The repository has two small ones with their tests, on
+QuickFIX/Go and asyncfix: see
+[examples/integration](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
 
-### 3. Start the broker
+Start the broker in one terminal:
 
 ```bash
-"$KIT/bin/faulthex" serve --config my-broker.json --out runs/serve-001
+cd ~/faulthex-runs
+"$FAULTHEX_BIN" serve --config "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json" \
+  --scenario "$FAULTHEX_EXAMPLES/scenarios/new-partial-filled.json" --out serve-001
 ```
 
-```
+```text
 FaultHex
 Mode: serve
-Profile: new-then-fill
+Profile: scenario
 
-Listening: 127.0.0.1:19876
+Listening: 127.0.0.1:19877
 Waiting for FIX Logon
 ```
 
-It now waits for your initiator, for up to `timeouts_seconds.logon` seconds,
-and does nothing until one logs on. Without a Logon in that time the run ends
-as an ERROR (`logon_timeout`). To stop it earlier, press Ctrl+C: the run ends
-as an ERROR (`interrupted`), exit code 2, with its artifacts written.
+It waits up to 10 minutes for a Logon (`timeouts_seconds.logon` in the
+configuration). Ctrl+C ends it earlier, as an ERROR.
 
-### 4. Connect your initiator
+Now start your client with these settings:
 
-| Setting | Value |
+| Your client's setting | Value |
 |---|---|
-| Host, port | `127.0.0.1`, the `listen_port` |
+| Role | initiator: your client opens the TCP connection |
+| Host and port | `127.0.0.1`, `19877` |
 | BeginString | `FIX.4.4` |
-| SenderCompID | the configuration's `target_comp_id` |
-| TargetCompID | the configuration's `sender_comp_id` |
-| Sequence numbers | Logon with MsgSeqNum 1, or with `ResetSeqNumFlag=Y` and MsgSeqNum 1 |
+| SenderCompID | `SIM_INITIATOR` (the configuration's `target_comp_id`) |
+| TargetCompID | `SIM_BROKER` (the configuration's `sender_comp_id`) |
+| Sequence numbers | a new session: Logon with MsgSeqNum 1. If your client keeps its store between runs, reset on Logon: `ResetSeqNumFlag=Y` **and** MsgSeqNum 1 |
+| HeartBtInt | any usual value, such as 30 |
+| Dictionary | standard FIX 4.4. The broker validates what it receives |
 
-Then send one NewOrderSingle and, after the two reports, a Logout.
+To use other CompIDs or another port, copy `serve-scenario.json` and change it.
 
-**Supported order:** Buy (`54=1`), Market (`40=1`) or Limit (`40=2`), a whole
-`OrderQty` from 1 to `max_qty`, `ClOrdID` and `Symbol` present, `TransactTime`
-as the FIX 4.4 dictionary requires. A Limit price must be at or above
-`fill_price`. `TimeInForce` may be Day, GTC, IOC or FOK. Nothing else: no
-Sell, no cancel or replace, no partial fills.
+Let the client:
 
-**Expected reports:** an ExecutionReport `150=0 39=0` (New), then
-`150=F 39=2` (Filled) with `LastQty` = `CumQty` = your quantity,
-`LeavesQty 0`, and `LastPx` = `AvgPx` = `fill_price`. Both carry the same
-`OrderID`, different `ExecID`s, and your `ClOrdID`.
+1. log on;
+2. send one NewOrderSingle: `OrderQty` 100, Market, or Limit with a price of at
+   most two decimals;
+3. wait for three ExecutionReports: New, Partially Filled (40 @ 100.00) and
+   Filled (60 @ 101.00);
+4. log out, or leave it to the broker, which logs out one second after its last
+   report.
 
-An order outside the profile is answered with an ExecutionReport *Rejected*
-and the run is a FAIL: the initiator broke the profile.
+The broker follows along and ends with its verdict:
 
-### 5. Sequence numbers: the fresh-store contract
-
-Every run starts a new FIX session: the broker expects your MsgSeqNum 1 and
-sends its own from 1. Nothing carries over between runs. A Logon with any
-other number is refused with a Logout that says why, and the run is an ERROR
-(`logon_rejected`). An initiator that keeps its message store between runs
-must log on with `ResetSeqNumFlag=Y` and MsgSeqNum 1.
-
-Only the run's own first order can be executed. A first order flagged
-`PossDupFlag=Y` or `PossResend=Y` is neither executed nor refused, and the
-run is an ERROR. Nothing is remembered between runs, so FaultHex cannot
-recognise an order your application already sent to an earlier run.
-
-### 6. Results
-
-While the run goes on, the terminal follows it. After your Logout it ends
-with the verdict:
-
-```
+```text
 Session established
-Waiting for order
-Order accepted
-  ClOrdID: SYN-ORD-0001
-  Symbol: SYNX
-  Quantity: 100
-Acknowledgement issued
-Execution issued
-  LastQty: 100
-  LastPx: 100.00
-  AvgPx: 100.00
-  CumQty: 100
-  LeavesQty: 0
-Waiting for Logout
+Running scenario 'new-partial-filled': 1 script(s)
+Order bound to script 'o1'
 
 Termination: initiator_logout
 Simulator result: PASS
 External business verdict: NOT EVALUATED
-serve: the simulator completed new-then-fill (ended by initiator_logout)
+serve: the scenario completed (ended by initiator_logout)
 
-Artifacts: runs/serve-001
+Artifacts: serve-001
 ```
 
-The exit codes are those of Part 1.
-`runs/serve-001/summary.json` holds the verdict, the session's sequence
-decisions, the order and the reports sent; `events.jsonl` is the journal.
+Now compare **your application's own state**. It should have booked, in two
+executions, a quantity of 100 at an average of (40 × 100 + 60 × 101) / 100 =
+100.6. FaultHex reports `AvgPx` as `100.600000`, the same number: compare
+decimals by value, not as text and not as floating point.
 
-**The verdict is about the simulator, not your application.** A `serve` PASS
-means the broker did its part correctly and has the evidence for it.
-`summary.json` → `external_business.status` is `not_evaluated`: what your
-application did with the reports happened in your process, where FaultHex
-cannot see it. A PASS does not confirm your application's position, and a
-message the FIX engine sent is not proof that your application processed it.
+For another run, choose another `--out`. Each run is a new FIX session and
+remembers nothing.
 
-### 7. The session-only profile
+## 5. Write an automated test
 
-`examples/serve/session-only.json` executes nothing. The broker establishes
-the session, holds it for the configured period, and logs out. Use it to check
-your initiator's session handling alone.
+The helpers do step 4 inside a test: they start the broker on a free port, wait
+until it listens, check its result, and stop it.
 
-### 8. The scenario profile
+| | Guide | Complete example |
+|---|---|---|
+| Go | [helpers/go](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/go/README.md) | [with QuickFIX/Go](https://github.com/MarvinParanoid/FaultHex/tree/main/examples/integration/go) |
+| pytest | [helpers/python](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/python/README.md) | [with asyncfix](https://github.com/MarvinParanoid/FaultHex/tree/main/examples/integration/python) |
 
-The `scenario` profile follows a script you write: many orders, Buy and Sell,
-partial fills at different prices, rejects, holds, venue cancels and expiries,
-with delays, and cancel or replace on request. The kit has twenty examples and a configuration for them:
+You write a scenario, the few lines that point your client at the broker, and the
+assertions about your application's state. A further case is another JSON file and
+a line in a table of tests; FaultHex is not rebuilt.
+
+In another language, start `faulthex serve` yourself, wait for the line
+`Listening: 127.0.0.1:PORT`, and check the exit code and `summary.json`.
+
+### Test your client's cancel behaviour
+
+A scenario can wait for your application to act. In
+`partial-then-client-cancel.json` the broker acknowledges a buy order for 100,
+fills 40 @ 100.00, and then expects an OrderCancelRequest for that order within
+10 seconds:
 
 ```bash
-EX="$KIT/share/doc/faulthex/examples/scenarios"
-"$KIT/bin/faulthex" scenario validate "$EX/new-partial-filled.json" --config "$EX/serve-scenario.json"
-"$KIT/bin/faulthex" serve --config "$EX/serve-scenario.json" \
-  --scenario "$EX/new-partial-filled.json" --out runs/scenario
+cd ~/faulthex-runs
+"$FAULTHEX_BIN" serve --config "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json" \
+  --scenario "$FAULTHEX_EXAMPLES/scenarios/partial-then-client-cancel.json" --out cancel-001
 ```
 
-For automated tests, `fast-ci.json` ends the run on your client's own Logout,
-without the default one-second window; see
-[scenarios.md](scenarios.md#short-runs-in-ci).
+Connect your client as in [step 4](#4-connect-your-fix-client) and send a buy order
+for 100. When the report of the partial fill arrives (CumQty 40, OrdStatus 1),
+send an OrderCancelRequest: OrigClOrdID = the order's ClOrdID, a new ClOrdID.
 
-Connect your initiator as in step 4 (port 19877). Besides the files of step 6,
-the run directory holds `broker_state.json`, the broker's book at the end.
-Reference: `share/doc/faulthex/scenarios.md` in the kit.
+- **It cancels in time.** The broker answers with Canceled, under the new
+  ClOrdID: CumQty 40, LeavesQty 0. Your client logs out, or the broker does a
+  second later. The run ends PASS, exit code 0:
 
-A scenario can also wait for your application to cancel or replace an order.
-`partial-then-client-cancel.json` sends New and a partial fill of 40, then
-expects an OrderCancelRequest for the order within 10 seconds:
+  ```text
+  Script 'o1': expecting a cancel request within 10000 ms
+  Script 'o1': the expected cancel request arrived
+  ...
+  Simulator result: PASS
+  Client expectations: PASS
+  Result: PASS
+  ```
 
-```bash
-"$KIT/bin/faulthex" serve --config "$EX/serve-scenario.json" \
-  --scenario "$EX/partial-then-client-cancel.json" --out runs/cancel
-```
+  Then check your application: the order is Canceled, with 40 executed at 100.00.
+- **It does not cancel.** After 10 seconds the run ends FAIL, exit code 1, and
+  says what was missing:
 
-Send a buy order for 100; when the report of the partial fill arrives, send an
-OrderCancelRequest with OrigClOrdID = the order's ClOrdID. The broker answers
-with Canceled (CumQty 40, LeavesQty 0) and the run ends PASS. If no request
-comes within the window, or a different one comes, the run ends FAIL (exit
-code 1) and prints what was expected and what was observed. The other
-interactive examples cover a cancel of a new order, refused cancels and
-replaces, trades during Pending Cancel and Pending Replace, and a replace of
-price or quantity.
+  ```text
+  Client expectations: FAIL
+    Script 'o1', step 2: expected OrderCancelRequest within 10000 ms
+    Observed: no request about this order in the window (1286 ms to 11286 ms)
+    Why: no OrderCancelRequest for this order within 10000 ms
+    Order then: status PartiallyFilled, cum 40, leaves 60
+  Result: FAIL
+  ```
 
-### 9. The output directory and privacy
+- **It sends something else**, a replace for example. The broker refuses it with
+  an OrderCancelReject (CxlRejReason 2, Text `scenario_expectation_mismatch`) and
+  the run ends FAIL, with `Observed: a replace request ...`.
+- **The connection is lost while the broker waits.** The run ends ERROR, exit code
+  2, `Termination: connection_lost`: the window was not watched to its end, so
+  nothing is said about your client. A Logout of your client during the window
+  gives ERROR too.
 
-- `--out` must not exist or must be empty; an earlier run is never
-  overwritten (exit 64).
-- Two runs cannot share one directory: the second is refused before it
-  listens.
-- `quickfix/` holds QuickFIX's own store and message logs: **the exact FIX
-  messages exchanged, every field as sent.** FaultHex's own artifacts record
-  some fields by tag only; the QuickFIX logs do not. Use synthetic data only,
-  and treat the run directory as containing everything your initiator sent.
+The reason is in the lines under `Client expectations:` and in `summary.json`
+under `client_expectations`; the broker's book, with every OrderCancelReject, is
+in `broker_state.json`. In an automated test the helper reports the same:
+`RequirePass` or `require_pass()` for a client that should cancel, and
+`RequireFail(t, "client_expectation")` for one that should not pass. The complete
+tests are `expect_test.go` and `test_expectations.py` in
+[examples/integration](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
+
+Eight more examples cover a cancel of a new order, refused cancels and replaces,
+trades during Pending Cancel and Pending Replace, and a replace of price or
+quantity: see [scenarios.md](scenarios.md#examples). The reference is
+[Cancel and replace on request](scenarios.md#cancel-and-replace-on-request).
+
+## 6. Read the result
+
+| Exit | Verdict | Meaning for `serve` |
+|---|---|---|
+| 0 | PASS | the broker did its whole part, and your client sent every request the scenario expects |
+| 1 | FAIL | a rule was broken, with proof. In a scenario: your client did not send an expected cancel or replace in time, or sent another request (`client_expectation`); or a rule of the broker's own book broke |
+| 2 | ERROR | no verdict: the scenario did not finish, or evidence is missing. A lost connection or a Logout while the broker waits for a request is an ERROR too |
+| 64 | usage | the command line, a file or the output directory is unusable; nothing ran |
+
+**ERROR does not mean that FaultHex is broken.** When a client sends an order the
+scenario does not expect, the scenario cannot finish, and that is an ERROR too.
+The sentence `no verdict -- could not establish that ...` is formal. The cause is in
+the lines `Termination:` and `Warning:`, and in `summary.json`:
+
+- an order the scenario did not expect: `unmatched_orders` → `listed` →
+  `candidates` → `mismatches` has the field, the expected and the observed value.
+  The helpers print it: `script o1: OrderQty expected 100, observed 7`;
+- a message the FIX engine refused: `session` → `session_rejects`;
+- a refused Logon: `session` → `sequence`.
+
+**PASS is about the broker, and about the requests the scenario expects.** It
+does not prove that your client received, processed or booked every report
+correctly. `summary.json` has
+`external_business.status: not_evaluated`: what your application did with the
+reports happened in your process. Only your test can check that.
+
+The run directory, `serve-001` above, holds:
+
+| File | Contents |
+|---|---|
+| `summary.json` | the verdict, every check, `termination.reason`, orders that did not match, rejects; with `expect`, `client_expectations` and `requests` |
+| `events.jsonl` | every event, in order |
+| `broker_state.json` | the broker's book at the end: quantities, AvgPx, trades, versions of a replaced order, OrderCancelRejects ([fields](scenarios.md#the-brokers-book-broker_statejson)) |
+| `manifest.json` | what was run, with version and dependency pins |
+| `quickfix/log/` | the FIX messages and the FIX engine's own log |
+
+`quickfix/` holds **the exact FIX messages exchanged, every field as sent**. Use
+synthetic data only.
+
+## 7. Troubleshooting
+
+| Symptom | Possible cause | What to do |
+|---|---|---|
+| Your client: connection refused | the broker is not running yet, has already ended, or listens on another port | connect after the line `Listening:`; compare the port. One run takes one session and then ends |
+| `cannot listen on 127.0.0.1:PORT` | the port is in use, perhaps by an earlier broker that still waits | stop that one, or choose another `listen_port`. The helpers pick a free port |
+| exit 64, `already exists and is not empty` | `--out` names an earlier run; results are never overwritten | choose a new directory |
+| `logon_timeout` | **no session was established in time.** The connection may be missing, but the FIX engine may also have refused a Logon by itself, before FaultHex could see it: for unknown CompIDs, another BeginString, or a SendingTime that is malformed or far from this machine's clock | compare host, port, BeginString and CompIDs (your Sender is the broker's target), then read `quickfix/log/GLOBAL.event.current.log` and your client's log |
+| `Session not found` in that log | the CompIDs or BeginString do not match; often Sender and Target are swapped | see the table in [step 4](#4-connect-your-fix-client) |
+| `logon_rejected`, `MsgSeqNum N does not match the expected 1` | your client continues an earlier session from its message store | clear the store, or reset on Logon with `ResetSeqNumFlag=Y` and MsgSeqNum 1 |
+| The order is rejected with `no_matching_script` | quantity, side, type, symbol, price or TimeInForce differs from the scenario's `match`, or the script has already taken an order | `summary.json` and the helpers' output name the field: see [step 6](#6-read-the-result). Correct the client or the scenario |
+| The run waits long after a wrong order | by default the broker rejects the order and goes on waiting for the right one | set `"unmatched_orders": "end_run"` in the scenario |
+| The order is rejected with `unsupported_price` | the price has more than two decimals that are not zero: `100.005` is refused; `100.0000` is the same as `100.00` | send prices with at most two significant decimals. FIX engines often have a setting or a parameter for the scale |
+| FAIL, `client_expectation` | your client did not send the cancel or replace the scenario expects in time, sent another one, or sent it before the report it should react to | the lines under `Client expectations:` name the step, what was expected and what came; see [Test your client's cancel behaviour](#test-your-clients-cancel-behaviour) |
+| Your client gets a session Reject (`35=3`) | the message fails the FIX 4.4 dictionary: a missing required field such as `TransactTime`, or an undefined value | the reason is in `Text` and in `quickfix/log/` |
+| `Duplicate SessionID` in parallel Go tests | QuickFIX/Go keeps one registry of sessions per process | give each parallel test its own `Initiator` CompID |
+| PASS, but your application's position is wrong | PASS does not cover your application | assert its status, quantity and average price in the test; compare AvgPx at six decimals ([how](scenarios.md#comparing-prices-and-averages)) |
+| A test with QuickFIX/Go takes about a second | that engine connects on a one-second timer of its own | run tests in parallel |
+
+All refusals of a Logon are listed in
+[serve.md](serve.md#fix-session-sequence-numbers), with more symptoms in its
+[troubleshooting section](serve.md#troubleshooting).
 
 ## Windows (PowerShell)
 
-The same steps, for `faulthex-0.2.0-alpha.1-windows-x86_64.zip`. Windows
-PowerShell 5.1 or PowerShell 7 is enough: the kit needs no Visual C++
-Redistributable and no other tool. The commands use full paths in variables,
-so they work from any directory, also one with spaces in its name. Keep one
-PowerShell window open for all of them.
+The same steps. Keep one PowerShell window open: the variables live in it.
 
-### 1. Verify, extract and check the version
+### Get the program on Windows
 
-In the directory with the downloaded ZIP and `SHA256SUMS`:
+**Build from source.** You need Visual Studio 2022 17.14 or newer with the C++ x64
+tools, and Git. Open the *x64 Native Tools Command Prompt*, start `powershell` in
+it, and run, in the directory where the sources should go:
+
+```powershell
+git clone https://github.com/MarvinParanoid/FaultHex.git
+Set-Location FaultHex
+cmake --preset msvc-user-release
+cmake --build --preset msvc-user-release
+$env:FAULTHEX_BIN = Join-Path $PWD.Path 'build\msvc-user-release\src\faulthex.exe'
+$Examples = Join-Path $PWD.Path 'examples'
+```
+
+**From a kit you were given.** Windows PowerShell 5.1 or PowerShell 7 is enough;
+no Visual C++ Redistributable is needed. In the directory with the ZIP and its
+`SHA256SUMS`:
 
 ```powershell
 $Zip = 'faulthex-0.2.0-alpha.1-windows-x86_64.zip'
@@ -389,56 +400,54 @@ $Expected = (Select-String -LiteralPath SHA256SUMS -SimpleMatch "  $Zip").Line.S
 (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -eq $Expected
 ```
 
-`True` means the download is intact. On `False`, do not use the file.
+`True` means the archive is intact. On `False`, do not use the file.
 
 ```powershell
 Expand-Archive -LiteralPath $Zip -DestinationPath .
 $Kit = (Resolve-Path 'faulthex-0.2.0-alpha.1').Path
-$FaultHex = Join-Path $Kit 'bin\faulthex.exe'
-$Runs = Join-Path $PWD.Path 'faulthex-runs'
+$env:FAULTHEX_BIN = Join-Path $Kit 'bin\faulthex.exe'
+$Examples = Join-Path $Kit 'share\doc\faulthex\examples'
+```
+
+### Run it on Windows
+
+```powershell
+$Runs = Join-Path $HOME 'faulthex-runs'
 New-Item -ItemType Directory -Force $Runs | Out-Null
-& $FaultHex --version
+& $env:FAULTHEX_BIN --version
+& $env:FAULTHEX_BIN demo baseline --out (Join-Path $Runs 'baseline')
+"exit=$LASTEXITCODE"
+& $env:FAULTHEX_BIN demo duplicate --client buggy --out (Join-Path $Runs 'buggy')
+"exit=$LASTEXITCODE"
 ```
 
-The `&` runs the program whose path is in the variable.
+Expected: PASS and `exit=0`, then FAIL and `exit=1`, which is
+[the expected result](#2-first-run). The `&` runs the program whose path is in the
+variable. `$LASTEXITCODE` belongs to the last program that ran, so read it at
+once; a script that should pass it on ends with `exit $LASTEXITCODE`.
 
-### 2. Run the demonstration
+The scripted broker for [your own client](#4-connect-your-fix-client):
 
 ```powershell
-& $FaultHex demo baseline --out (Join-Path $Runs 'baseline')
-"exit=$LASTEXITCODE"
-& $FaultHex demo duplicate --client buggy --out (Join-Path $Runs 'buggy')
-"exit=$LASTEXITCODE"
-Get-ChildItem (Join-Path $Runs 'buggy')
+$Config = Join-Path $Examples 'scenarios\serve-scenario.json'
+$Scenario = Join-Path $Examples 'scenarios\new-partial-filled.json'
+& $env:FAULTHEX_BIN scenario validate $Scenario --config $Config
+& $env:FAULTHEX_BIN serve --config $Config --scenario $Scenario --out (Join-Path $Runs 'serve-001')
 ```
 
-Expected: PASS and `exit=0` for the baseline, FAIL and `exit=1` for the buggy
-client, with the same output as on Linux. The FAIL is
-[the expected result](#4-why-this-fail-is-the-expected-result).
-
-`$LASTEXITCODE` is the exit code of the last program PowerShell ran, so read
-it before you run another one. The codes are in [Verdicts](#6-verdicts). A
-script that should pass the code on has to end with `exit $LASTEXITCODE`.
-
-### 3. Run the simulated broker
+[Your client's cancel](#test-your-clients-cancel-behaviour), the same way:
 
 ```powershell
-$Config = Join-Path $Runs 'my-broker.json'
-Copy-Item (Join-Path $Kit 'share\doc\faulthex\examples\serve\new-then-fill.json') $Config
-& $FaultHex serve --config $Config --out (Join-Path $Runs 'serve-001')
+$Cancel = Join-Path $Examples 'scenarios\partial-then-client-cancel.json'
+& $env:FAULTHEX_BIN serve --config $Config --scenario $Cancel --out (Join-Path $Runs 'cancel-001')
+"exit=$LASTEXITCODE"
 ```
 
-It prints `Waiting for FIX Logon` and waits for **your** FIX 4.4 initiator,
-as [Part 2](#part-2-your-own-fix-initiator) describes. Without one there is
-nothing more to see here; the demonstration above already shows that the kit
-works.
-
-### 4. Stop a waiting broker
+### Stop a waiting broker
 
 Press **Ctrl+C** (or Ctrl+Break) in its window. The run ends as an ERROR,
 `Termination: interrupted`, writes its artifacts and exits with code 2. If an
-initiator is logged on, the broker sends it a Logout first; before a Logon
-there is no session and so no Logout.
+initiator is logged on, the broker sends it a Logout first.
 
 - Ctrl+C also reaches PowerShell, which stops a script, or the rest of a line
   with several commands. The exit code a wrapper script or a CI step reports

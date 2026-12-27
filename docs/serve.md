@@ -21,6 +21,10 @@ reports happens in your process, where FaultHex cannot see it, so `serve`
 judges **the simulator** and reports the business outcome as
 **NOT EVALUATED**. See [Two verdicts](#two-verdicts).
 
+To script partial fills, rejects, several orders or your application's own cancel
+and replace for automated tests, start with [quickstart.md](quickstart.md) and
+[scenarios.md](scenarios.md) instead.
+
 > Synthetic, local and trusted only. `serve` listens on the loopback address
 > and nowhere else. Use made-up identifiers, accounts and parties: everything
 > exchanged is stored in the run directory. There is no authentication and no
@@ -31,7 +35,7 @@ judges **the simulator** and reports the business outcome as
 From a build:
 
 ```bash
-./build/gcc/src/faulthex serve \
+./build/user-release/src/faulthex serve \
   --config examples/serve/new-then-fill.json \
   --out runs/serve-001
 ```
@@ -285,7 +289,7 @@ first; `serve` counts that as a rejection (see below).
 
 ### Later orders
 
-There is one order per run. A later NewOrderSingle is compared with the first
+In this profile there is one order per run. A later NewOrderSingle is compared with the first
 on its whole body as received, in raw bytes: every field, fields the
 simulator does not otherwise model, and repeating groups at any depth. An
 identifier alone proves nothing. The comparison has five outcomes, recorded
@@ -893,6 +897,9 @@ Eight behaviours changed on purpose. C5–C8 come with the sequence policy:
 | C8 | `session-only` with a Logon that does not agree | the session was confirmed; PASS possible | `logon_rejected`, ERROR |
 
 ## Limits of this version
+
+Of the two profiles described here; the `scenario` profile has
+[its own](scenarios.md#limits-of-this-version).
 
 - One session, one order, two profiles, Buy only, Market and Limit, whole
   shares, one complete fill at a fixed price. No market, no matching, no
