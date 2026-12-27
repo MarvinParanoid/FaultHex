@@ -88,6 +88,30 @@ func (c *cutter) cut() {
 	c.conns = nil
 }
 
+// The application cancels the rest after a partial fill, as the scenario
+// expects. FaultHex checks that the request came; the test checks what the
+// application booked, which FaultHex cannot see.
+func TestCancelAfterPartialFill(t *testing.T) {
+	broker := faulthex.Start(t, "../scenarios/partial-then-cancel-expected.json")
+	trader := connect(t, broker)
+	defer trader.Close()
+	if err := trader.Buy("A1", "SYNX", dec("100")); err != nil {
+		t.Fatal(err)
+	}
+	trader.WaitStatus("A1", enum.OrdStatus_PARTIALLY_FILLED, 5*time.Second)
+	if err := trader.Cancel("A1", "A2", "SYNX", dec("100")); err != nil {
+		t.Fatal(err)
+	}
+	order := trader.WaitDone("A1", 5*time.Second)
+	if order.Status != enum.OrdStatus_CANCELED || !order.Filled.Equal(dec("40")) ||
+		!order.AvgPx().Equal(dec("100")) || order.Executions != 1 {
+		t.Errorf("booked status %s, %s at %s in %d executions; want Canceled, 40 at 100 in 1",
+			order.Status, order.Filled, order.AvgPx(), order.Executions)
+	}
+	trader.Close() // logs out, which ends the scenario
+	broker.Wait(t).RequirePass(t)
+}
+
 func TestMissingCancelIsTheExpectedFail(t *testing.T) {
 	broker := faulthex.Start(t, cancelExpected)
 	session(t, broker, broker, nothing).RequireFail(t, "client_expectation")

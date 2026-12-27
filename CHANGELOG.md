@@ -38,6 +38,9 @@ Not part of 0.2.0-alpha.1.
   project. They start `faulthex serve` for a test, fail the test unless the
   scenario had the expected outcome, and keep the evidence of a failure.
   Examples with QuickFIX/Go and asyncfix are in `examples/integration/`.
+  Both example applications can cancel, and their tests check a client's own
+  cancel after a partial fill, with what the application booked
+  (`partial-then-cancel-expected.json`, the scenario shown in the README).
 - **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
   JSON file (`faulthex.scenario/1`) describes, per expected order, what the
   broker does: acknowledge, execute in parts at given prices, reject, hold,

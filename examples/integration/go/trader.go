@@ -13,6 +13,7 @@ import (
 	"github.com/quickfixgo/field"
 	"github.com/quickfixgo/fix44/executionreport"
 	"github.com/quickfixgo/fix44/newordersingle"
+	"github.com/quickfixgo/fix44/ordercancelrequest"
 	"github.com/quickfixgo/fix44/ordercancelreplacerequest"
 	"github.com/quickfixgo/quickfix"
 	"github.com/shopspring/decimal"
@@ -53,7 +54,8 @@ type Trader struct {
 
 	mu      sync.Mutex
 	orders  map[string]Order
-	changed chan struct{} // closed and replaced at every change
+	aliases map[string]string // the ClOrdID of a cancel or replace -> the order's own
+	changed chan struct{}     // closed and replaced at every change
 }
 
 // Connect starts the session the QuickFIX settings describe and waits for its Logon.
@@ -62,7 +64,7 @@ func Connect(settings io.Reader, timeout time.Duration) (*Trader, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Trader{loggedOn: make(chan struct{}), orders: map[string]Order{}, changed: make(chan struct{})}
+	t := &Trader{loggedOn: make(chan struct{}), orders: map[string]Order{}, aliases: map[string]string{}, changed: make(chan struct{})}
 	t.initiator, err = quickfix.NewInitiator(t, quickfix.NewMemoryStoreFactory(), parsed, quickfix.NewNullLogFactory())
 	if err != nil {
 		return nil, err
@@ -91,8 +93,29 @@ func (t *Trader) Buy(id, symbol string, quantity decimal.Decimal) error {
 	return quickfix.SendToTarget(m, t.session)
 }
 
+// Cancel asks the broker to cancel the rest of a buy order. The reports that
+// answer it carry the new id; the order stays under its own.
+func (t *Trader) Cancel(orig, id, symbol string, quantity decimal.Decimal) error {
+	t.alias(id, orig)
+	m := ordercancelrequest.New(field.NewOrigClOrdID(orig), field.NewClOrdID(id), field.NewSide(enum.Side_BUY),
+		field.NewTransactTime(time.Now().UTC()))
+	m.SetSymbol(symbol)
+	m.SetOrderQty(quantity, -quantity.Exponent())
+	return quickfix.SendToTarget(m, t.session)
+}
+
+func (t *Trader) alias(id, orig string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if own, ok := t.aliases[orig]; ok {
+		orig = own
+	}
+	t.aliases[id] = orig
+}
+
 // Replace asks the broker to change the quantity of a market order.
 func (t *Trader) Replace(orig, id, symbol string, quantity decimal.Decimal) error {
+	t.alias(id, orig)
 	m := ordercancelreplacerequest.New(field.NewOrigClOrdID(orig), field.NewClOrdID(id), field.NewSide(enum.Side_BUY),
 		field.NewTransactTime(time.Now().UTC()), field.NewOrdType(enum.OrdType_MARKET))
 	m.SetHandlInst(enum.HandlInst_AUTOMATED_EXECUTION_ORDER_PRIVATE_NO_BROKER_INTERVENTION)
@@ -157,6 +180,9 @@ func (t *Trader) FromApp(m *quickfix.Message, _ quickfix.SessionID) quickfix.Mes
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if own, ok := t.aliases[id]; ok {
+		id = own
+	}
 	order := t.orders[id]
 	if kind == enum.ExecType_TRADE {
 		quantity, err := report.GetLastQty()

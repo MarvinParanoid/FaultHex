@@ -9,7 +9,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from asyncfix import AsyncFIXClient, ConnectionState, FIXMessage, FMsg, FTag, Journaler
 from asyncfix.protocol import FIXProtocol44
 
-NEW, FILLED, CANCELED, REJECTED = "0", "2", "4", "8"
+NEW, PARTIALLY_FILLED, FILLED, CANCELED, REJECTED = "0", "1", "2", "4", "8"
 TRADE = "F"
 
 
@@ -35,6 +35,7 @@ class Trader(AsyncFIXClient):
         super().__init__(protocol=FIXProtocol44(), sender_comp_id=sender_comp_id, target_comp_id=target_comp_id,
                          journaler=Journaler(None), host=host, port=port, heartbeat_period=30)
         self._orders, self._logged_on = defaultdict(Order), asyncio.Event()
+        self._aliases = {}  # the ClOrdID of a cancel or replace -> the order's own
         self._changed = asyncio.Condition()
 
     async def __aenter__(self):
@@ -52,8 +53,18 @@ class Trader(AsyncFIXClient):
             FTag.ClOrdID: order_id, FTag.Symbol: symbol, FTag.Side: "1", FTag.TransactTime: now,
             FTag.OrderQty: str(quantity), FTag.OrdType: "1"}))
 
+    async def cancel(self, orig_id, order_id, symbol, quantity: Decimal):
+        """Asks the broker to cancel the rest of a buy order. The reports that answer it
+        carry the new id; the order stays under its own."""
+        self._aliases[order_id] = self._aliases.get(orig_id, orig_id)
+        now = datetime.now(timezone.utc).strftime("%Y%m%d-%H:%M:%S.%f")[:-3]
+        await self.send_msg(FIXMessage(FMsg.ORDERCANCELREQUEST, {
+            FTag.OrigClOrdID: orig_id, FTag.ClOrdID: order_id, FTag.Symbol: symbol,
+            FTag.Side: "1", FTag.TransactTime: now, FTag.OrderQty: str(quantity)}))
+
     async def replace(self, orig_id, order_id, symbol, quantity: Decimal):
         """Asks the broker to change the quantity of a market order."""
+        self._aliases[order_id] = self._aliases.get(orig_id, orig_id)
         now = datetime.now(timezone.utc).strftime("%Y%m%d-%H:%M:%S.%f")[:-3]
         await self.send_msg(FIXMessage(FMsg.ORDERCANCELREPLACEREQUEST, {
             FTag.OrigClOrdID: orig_id, FTag.ClOrdID: order_id, FTag.HandlInst: "1", FTag.Symbol: symbol,
@@ -93,7 +104,8 @@ class Trader(AsyncFIXClient):
         if msg.msg_type != FMsg.EXECUTIONREPORT:
             return
         async with self._changed:
-            order = self._orders[msg[FTag.ClOrdID]]
+            order_id = msg[FTag.ClOrdID]
+            order = self._orders[self._aliases.get(order_id, order_id)]
             if msg[FTag.ExecType] == TRADE:
                 quantity = Decimal(msg[FTag.LastQty])
                 order.filled += quantity

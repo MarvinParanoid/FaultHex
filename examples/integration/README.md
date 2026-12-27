@@ -25,7 +25,8 @@ The parentheses keep the change of directory to that one line.
 checks what the application booked, not only the broker's PASS: order state
 after a fill, partial fills, a cancel and a reject, an order the scenario does
 not accept, an application with its own fixed configuration, parallel tests.
-`expect_test.go` and `test_expectations.py` test the application's own cancel:
-FaultHex waits for it (`scenarios/cancel-expected.json`), and a missing cancel,
-a replace instead of it, or a lost connection is told apart by its verdict and
-reason. The `acceptance` files check what a failing test prints.
+`expect_test.go` and `test_expectations.py` test the application's own cancel.
+After a partial fill FaultHex waits for it (`scenarios/partial-then-cancel-expected.json`),
+and the test checks what the application booked: Canceled, 40 executed at 100.
+With `scenarios/cancel-expected.json`, a missing cancel, a replace instead of it,
+or a lost connection is told apart by its verdict and reason. The `acceptance` files check what a failing test prints.
