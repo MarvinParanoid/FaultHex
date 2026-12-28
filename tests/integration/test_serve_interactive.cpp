@@ -1013,6 +1013,147 @@ TEST_CASE("interactive S31: two replaces, then a cancel of the latest version", 
   CHECK(versions.at(2).at("price") == "102.00");
 }
 
+namespace {
+
+/// One string field of every entry, as strings: a test compares names, never
+/// a json value with a string (ambiguous on MSVC).
+std::vector<std::string> each(const json &entries, const char *field) {
+  std::vector<std::string> out;
+  for (const auto &e : entries) {
+    out.push_back(e.at(field).get<std::string>());
+  }
+  return out;
+}
+
+using Names = std::vector<std::string>;
+
+} // namespace
+
+// F-I45: each trade names the version it executed under, not the order's
+// latest ClOrdID: before a replace, while it is pending, after it, and after
+// a second one.
+TEST_CASE("interactive F-I45: a trade in the book names the version it executed under", "[serve][interactive][f-i45]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "10", "px": "100.00" } },
+                               { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 5000 } },
+                               { "pending_replace": {} },
+                               { "trade": { "qty": "20", "px": "limit" } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "30", "px": "limit" } },
+                               { "expect": { "request": "replace", "qty": "100", "limit_px": "102.00", "within_ms": 5000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "rest", "px": "limit" } })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-45-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->send(replace_of("SYN-45-A", "SYN-45-B", "100", "101.00")));
+  REQUIRE_ANSWERS(run, initiator, 6);
+  REQUIRE(initiator->send(replace_of("SYN-45-B", "SYN-45-C", "100", "102.00")));
+  REQUIRE_ANSWERS(run, initiator, 8);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto ms = answers(*initiator);
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:E/E 8:F/E 8:5/1 8:F/1 8:5/1 8:F/2");
+  const auto state = read_json(run.out() / "broker_state.json");
+  CHECK(state.at("schema").get<std::string>() == "faulthex.broker_state/1");
+  const auto &order = state.at("orders").at(0);
+  CHECK(order.at("cl_ord_id").get<std::string>() == "SYN-45-C");
+  CHECK(each(order.at("versions"), "cl_ord_id") == Names{"SYN-45-A", "SYN-45-B", "SYN-45-C"});
+  CHECK(each(order.at("trades"), "cl_ord_id") == Names{"SYN-45-A", "SYN-45-A", "SYN-45-B", "SYN-45-C"});
+  CHECK(each(order.at("trades"), "px") == Names{"100.00", "100.00", "101.00", "102.00"});
+  // What the client was told about the same trades.
+  CHECK(tag(ms[1], 11) == "SYN-45-A");
+  CHECK(tag(ms[3], 11) == "SYN-45-A");
+  CHECK(tag(ms[5], 11) == "SYN-45-B");
+  CHECK(tag(ms[7], 11) == "SYN-45-C");
+}
+
+TEST_CASE("interactive F-I45: a refused replace and an accepted cancel name no trade", "[serve][interactive][f-i45]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "10", "px": "100.00" } },
+                               { "expect": { "request": "replace", "within_ms": 5000 } },
+                               { "pending_replace": {} },
+                               { "trade": { "qty": "20", "px": "limit" } },
+                               { "reject_replace": {} },
+                               { "trade": { "qty": "30", "px": "limit" } },
+                               { "expect": { "request": "cancel", "within_ms": 5000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-46-A", "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->send(replace_of("SYN-46-A", "SYN-46-B", "150", "101.00")));
+  REQUIRE_ANSWERS(run, initiator, 6);
+  REQUIRE(initiator->send(cancel_of("SYN-46-A", "SYN-46-C")));
+  REQUIRE_ANSWERS(run, initiator, 7);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  CHECK(each(order.at("trades"), "cl_ord_id") == Names{"SYN-46-A", "SYN-46-A", "SYN-46-A"});
+  CHECK(each(order.at("versions"), "cl_ord_id") == Names{"SYN-46-A"});
+  CHECK(each(order.at("cancel_rejects"), "cl_ord_id") == Names{"SYN-46-B"});
+  CHECK(order.at("cl_ord_id").get<std::string>() == "SYN-46-C"); // the cancel's own, by contract
+}
+
+// F-I51: whatever path a ClOrdID takes into the book, cutting it is recorded
+// in summary.json. A reader of the book relies on that: the text of a cut
+// ClOrdID can equal another one's.
+TEST_CASE("interactive F-I51: every ClOrdID cut in the book is recorded as cut", "[serve][interactive][f-i51]") {
+  const std::string whole(128, 'L');
+  const std::string longer = whole + "1";
+  const std::string slash = "SYN\\51"; // escaped once, not twice
+  std::string order = "SYN-51-A";
+  std::string refused = "SYN-51-R";
+  std::string replace = "SYN-51-B";
+  std::string cancel = "SYN-51-C";
+  bool cut = true;
+  SECTION("the order") { order = longer; }
+  SECTION("a refused request") { refused = longer; }
+  SECTION("an accepted replace") { replace = longer; }
+  SECTION("an accepted cancel") { cancel = longer; }
+  SECTION("none: 128 bytes and a backslash") {
+    order = slash;
+    replace = whole;
+    cut = false;
+  }
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "10", "px": "100.00" } },
+                               { "expect": { "request": "replace", "within_ms": 5000 } },
+                               { "reject_replace": {} },
+                               { "expect": { "request": "replace", "within_ms": 5000 } },
+                               { "accept_replace": {} },
+                               { "trade": { "qty": "20", "px": "limit" } },
+                               { "expect": { "request": "cancel", "within_ms": 5000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order(order, "100", "100.00")));
+  REQUIRE_ANSWERS(run, initiator, 2);
+  REQUIRE(initiator->send(replace_of(order, refused, "100", "101.00")));
+  REQUIRE_ANSWERS(run, initiator, 3);
+  REQUIRE(initiator->send(replace_of(order, replace, "100", "102.00")));
+  REQUIRE_ANSWERS(run, initiator, 5);
+  REQUIRE(initiator->send(cancel_of(replace, cancel)));
+  REQUIRE_ANSWERS(run, initiator, 6);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto truncated =
+      read_json(run.out() / "summary.json").at("text_encoding").at("truncated_fields").get<Names>();
+  const bool recorded = std::ranges::any_of(truncated, [](const std::string &f) { return f.ends_with("cl_ord_id"); });
+  CHECK(recorded == cut);
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &booked = state.at("orders").at(0);
+  // Cut or not, a trade is written exactly as the version it belongs to.
+  CHECK(each(booked.at("trades"), "cl_ord_id") == each(booked.at("versions"), "cl_ord_id"));
+  if (!cut) {
+    CHECK(each(booked.at("trades"), "cl_ord_id") == Names{"SYN\\x5C51", whole});
+  }
+}
 
 // F-M49, item 7: order A's expectation fails (a proven mismatch); then the
 // connection is lost while B's window is open. The run cannot finish: the

@@ -2252,7 +2252,10 @@ json ScenarioRun::broker_state(const model::BookSnapshot &book) const {
                                {"stages", stages_json(r)},
                                {"event_id", r.event_id}});
         if (action == Action::trade) {
+          // The version it executed under, as its own report named it: the
+          // report's ClOrdID, already escaped, its truncation already noted.
           trades.push_back(json{{"exec_id", r.exec_id},
+                                {"cl_ord_id", r.report.value("cl_ord_id", json(nullptr))},
                                 {"qty", r.report.value("last_qty", json(nullptr))},
                                 {"px", r.report.value("last_px", json(nullptr))},
                                 {"event_id", r.event_id}});
