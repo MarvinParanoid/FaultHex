@@ -30,3 +30,8 @@ After a partial fill FaultHex waits for it (`scenarios/partial-then-cancel-expec
 and the test checks what the application booked: Canceled, 40 executed at 100.
 With `scenarios/cancel-expected.json`, a missing cancel, a replace instead of it,
 or a lost connection is told apart by its verdict and reason. The `acceptance` files check what a failing test prints.
+
+`repeat_test.go` receives the same fill twice (`scenarios/duplicate-partial-fill.json`):
+the application books it once, by its ExecID. Run it with `DOUBLE_COUNT=1` to see an
+application that books it twice fail the test while the broker's run passes; see
+[Application replay](../../docs/application-replay.md).

@@ -121,7 +121,7 @@ the client must log out by itself. Without it, the broker observes the session
 for one more second and logs out itself. The helpers never change a scenario.
 
 Ready-made scenarios, by what the broker does, are listed in
-[docs/scenarios.md](../docs/scenarios.md#examples). The six in
+[docs/scenarios.md](../docs/scenarios.md#examples). The seven in
 [examples/integration/scenarios](../examples/integration/scenarios) already have
 these settings.
 

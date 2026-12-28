@@ -55,7 +55,10 @@ type Trader struct {
 	mu      sync.Mutex
 	orders  map[string]Order
 	aliases map[string]string // the ClOrdID of a cancel or replace -> the order's own
+	booked  map[string]bool   // the ExecIDs of the reports already booked
 	changed chan struct{}     // closed and replaced at every change
+
+	bookRepeats bool // see BookRepeatedReports
 }
 
 // Connect starts the session the QuickFIX settings describe and waits for its Logon.
@@ -64,7 +67,8 @@ func Connect(settings io.Reader, timeout time.Duration) (*Trader, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Trader{loggedOn: make(chan struct{}), orders: map[string]Order{}, aliases: map[string]string{}, changed: make(chan struct{})}
+	t := &Trader{loggedOn: make(chan struct{}), orders: map[string]Order{}, aliases: map[string]string{},
+		booked: map[string]bool{}, changed: make(chan struct{})}
 	t.initiator, err = quickfix.NewInitiator(t, quickfix.NewMemoryStoreFactory(), parsed, quickfix.NewNullLogFactory())
 	if err != nil {
 		return nil, err
@@ -79,6 +83,15 @@ func Connect(settings io.Reader, timeout time.Duration) (*Trader, error) {
 		t.initiator.Stop()
 		return nil, errors.New("no Logon")
 	}
+}
+
+// BookRepeatedReports turns off the ExecID check in FromApp: a report that
+// arrives twice is then booked twice. This is a deliberate defect, for the
+// demonstration in repeat_test.go.
+func (t *Trader) BookRepeatedReports() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.bookRepeats = true
 }
 
 // Close logs out.
@@ -178,8 +191,18 @@ func (t *Trader) FromApp(m *quickfix.Message, _ quickfix.SessionID) quickfix.Mes
 	if err != nil {
 		return err
 	}
+	execID, err := report.GetExecID()
+	if err != nil {
+		return err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// ExecID names the report. One that arrives again is not a new execution
+	// or a new status: it was booked the first time.
+	if t.booked[execID] && !t.bookRepeats {
+		return nil
+	}
+	t.booked[execID] = true
 	if own, ok := t.aliases[id]; ok {
 		id = own
 	}
