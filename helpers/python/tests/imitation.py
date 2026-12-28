@@ -30,10 +30,19 @@ def main():
             "schema": "faulthex.ready/1", "address": "127.0.0.1", "port": port,
             "broker_comp_id": session["sender_comp_id"], "initiator_comp_id": session["target_comp_id"], **change}))
 
+    recorded = {}  # what summary.json says about the book, if the mode has one
+    if mode == "book":  # "book {file} {verdict and its extra}": a book the test wrote
+        file, _, rest = extra.partition(" ")
+        book = json.loads(Path(file).read_text())
+        recorded = book["summary"]
+        if book["state"] is not None:
+            (out / "broker_state.json").write_text(book["state"])
+        mode, _, extra = rest.partition(" ")
+
     def finish(code, reason="initiator_logout", **change):
         s = {"status": ("pass", "fail", "error")[code], "summary": "imitated", "warnings": [],
              "termination": {"reason": reason}, "evidence": {"completeness": "complete"}, "checks": [],
-             "session": {"session_rejects": {}, "business_message_rejects": {}}, **change}
+             "session": {"session_rejects": {}, "business_message_rejects": {}}, **recorded, **change}
         (out / "summary.json").write_text(json.dumps({k: v for k, v in s.items() if v is not None}))
         return code
 

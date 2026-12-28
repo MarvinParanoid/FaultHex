@@ -14,7 +14,11 @@ the test names another outcome with require_fail or require_error. A block that
 never calls wait(), or ignores its result, is checked when it ends.
 
 A PASS is about the simulated broker. It says nothing about what your
-application did with the reports: check that in your application.
+application did with the reports: check that in your application, against
+numbers of your own or against the broker's book:
+
+    order = broker.wait().order("o1")
+    assert (app.filled, app.avg_px) == (order.cum_qty, order.avg_px)
 """
 import asyncio
 import json
@@ -26,9 +30,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
+from typing import Optional, Tuple
 
-__all__ = ["Broker", "Result", "Reject", "ScenarioError", "FaultHexError"]
+__all__ = ["Broker", "Result", "Reject", "Order", "Version", "Trade", "CancelReject", "ScenarioError", "FaultHexError"]
 
 _SHUTDOWN = 15  # seconds FaultHex gets to record an interrupted run
 
@@ -56,6 +63,59 @@ class Reject:
         return f"{self.type} sent by {sender} about {self.about}: {self.reason}"
 
 
+@dataclass(frozen=True)
+class Version:
+    """Terms the broker accepted: the original order's, or a replace's."""
+    cl_ord_id: str
+    order_qty: int
+    price: Optional[Decimal]
+
+
+@dataclass(frozen=True)
+class Trade:
+    """One execution. However often it was reported, it is here once."""
+    exec_id: str
+    qty: int
+    px: Decimal
+    cl_ord_id: str  # of the version it executed under, not the order's latest
+
+
+@dataclass(frozen=True)
+class CancelReject:
+    """A cancel or replace the broker refused (35=9). The order went on as it was."""
+    cl_ord_id: str  # the refused request's: never the order's
+    orig_cl_ord_id: str
+    reason: int  # CxlRejReason
+
+
+@dataclass(frozen=True, repr=False)
+class Order:
+    """One order in the broker's book at the end of the run: what the broker
+    executed, not what your application received. Prices are exact Decimals.
+    avg_px is rounded half up to six decimals: round yours alike, with
+    quantize(Decimal("0.000001"), ROUND_HALF_UP), as round() rounds half to even."""
+    script: str  # the order's id in the scenario
+    order_id: str
+    cl_ord_id: str  # the original's, the last accepted replace's, or that of the cancel that ended the order
+    symbol: str
+    side: str
+    ord_type: str
+    order_qty: int
+    price: Optional[Decimal]  # None: a market order without one
+    status: str  # "New", "PartiallyFilled", "Filled", "Canceled", "Rejected", "Expired"
+    ord_status: str  # the same as the value of OrdStatus (39)
+    cum_qty: int
+    leaves_qty: int
+    avg_px: Decimal
+    versions: Tuple[Version, ...]  # the last one's terms are in force
+    trades: Tuple[Trade, ...]
+    cancel_rejects: Tuple[CancelReject, ...]
+
+    def __repr__(self):
+        return (f"<Order {self.script} {self.cl_ord_id}: {self.status}, {self.cum_qty} of {self.order_qty} "
+                f"at {self.avg_px}, trades: {len(self.trades)}>")
+
+
 class Result:
     """FaultHex's own account of the scenario.
 
@@ -71,10 +131,41 @@ class Result:
     dir       the run's evidence
     """
 
-    def __init__(self, broker, verdict, reason, summary, warnings, rejects, details, unsound):
+    def __init__(self, broker, verdict, reason, summary, warnings, rejects, details, unsound, recorded):
         self.verdict, self.reason, self.summary = verdict, reason, summary
         self.details, self.warnings, self.rejects, self.dir = details, warnings, rejects, broker.dir
         self._broker, self._unsound = broker, unsound
+        self._recorded, self._book = recorded, None  # summary.json; the orders, once asked for
+
+    @property
+    def orders(self):
+        """The orders the broker took, in the order they came: a tuple of Order.
+        One it refused because no script was left for it is not among them.
+
+        Like order(), it requires a PASS, unless the test has accepted another
+        outcome with require_fail or require_error. After those the book shows
+        what the broker executed until then; your application may rightly know
+        less, if a report did not reach it."""
+        if not self._broker._judged:
+            self.require_pass()
+        if self._book is None:
+            try:
+                self._book = _read_book(self.dir, self._recorded)
+            except (OSError, ValueError) as e:
+                gone = "" if self.dir.exists() else (" (temporary evidence is removed after a passed test: ask for the "
+                                                     "order inside the with block, or keep the evidence with dir=)")
+                self._broker._raise(FaultHexError(f"the broker's book cannot be used: {e}{gone}\n  evidence: {self.dir}"))
+        return self._book
+
+    def order(self, script):
+        """The order the scenario calls `script`, such as "o1"."""
+        for order in self.orders:
+            if order.script == script:
+                return order
+        known = [s["id"] for s in self._recorded["scripts"]]
+        self._broker._raise(LookupError(
+            f"no order for {script!r} reached the broker" if script in known else
+            f"the scenario has no order {script!r}; it has {', '.join(map(repr, known))}"))
 
     def require_pass(self):
         """Raises ScenarioError unless the broker completed the scenario."""
@@ -301,7 +392,7 @@ class Broker:
             raise FaultHexError(f"PASS with unreliable evidence: {'; '.join(unsound)}")
         if verdict == "FAIL":
             reason = (s.get("failure") or {}).get("kind") or "broker_invariant"
-        return Result(self, verdict, reason, summary, warnings, rejects, details, unsound)
+        return Result(self, verdict, reason, summary, warnings, rejects, details, unsound, s)
 
     # ---- the beginning of a run ----
 
@@ -374,6 +465,93 @@ class Broker:
                 f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
             return f.read(65536).decode("utf-8", "replace")
 
+
+# ---- the broker's book: broker_state.json ----
+
+_ORD_STATUS = {"New": "0", "PartiallyFilled": "1", "Filled": "2", "Canceled": "4", "Rejected": "8", "Expired": "C"}
+
+
+def _read_book(directory, summary):
+    """The orders of broker_state.json, or a ValueError. FaultHex has checked its
+    own book; this refuses what it could read only by guessing."""
+    try:
+        cut = [f for f in summary["text_encoding"]["truncated_fields"] if f.endswith("cl_ord_id")]
+        taken = {x["id"]: x["order_id"] for x in summary["scripts"] if x["order_id"]}
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"summary.json does not say which ClOrdIDs were cut, or which orders came ({e!r}); "
+                         "the FaultHex binary and the helper do not fit together") from None
+    if cut:
+        raise ValueError("this run has a ClOrdID that FaultHex cut to 128 bytes in its evidence "
+                         f"({', '.join(cut)}); two of them could look the same. Use shorter ClOrdIDs")
+    book = _Entry("broker_state.json", json.loads((directory / "broker_state.json").read_text(encoding="utf-8")))
+    if book.text("schema") != "faulthex.broker_state/1":
+        raise ValueError(f"broker_state.json has the unknown schema {book.text('schema')!r}")
+    orders = tuple(_order(o) for o in book.entries("orders", "order", "script"))
+    if len(orders) != len(taken) or {o.script: o.order_id for o in orders} != taken:
+        raise ValueError("broker_state.json and summary.json disagree about the orders: "
+                         f"{[(o.script, o.order_id) for o in orders]}, {list(taken.items())}")
+    return orders
+
+
+def _order(o):
+    of = f" of {o.name}"
+    versions = tuple(Version(v.text("cl_ord_id"), v.quantity("order_qty"), v.price("price", optional=True))
+                     for v in o.entries("versions", "version", "cl_ord_id", of))
+    status = o.text("status")
+    if status not in _ORD_STATUS:
+        raise ValueError(f"{o.name} has the unknown status {status!r}")
+    if not versions:
+        raise ValueError(f"{o.name} has no versions")
+    trades = o.entries("trades", "trade", "exec_id", of)
+    for t in trades:
+        if "cl_ord_id" not in t.fields:
+            raise ValueError(f"{t.name} has no cl_ord_id: this FaultHex is older than this helper")
+        if t.text("cl_ord_id") not in [v.cl_ord_id for v in versions]:
+            raise ValueError(f"{t.name} has the cl_ord_id {t.text('cl_ord_id')!r}, which is no version of the order")
+    return Order(
+        o.text("script"), o.text("order_id"), o.text("cl_ord_id"), o.text("symbol"), o.text("side"), o.text("ord_type"),
+        o.quantity("order_qty"), o.price("price", optional=True), status, _ORD_STATUS[status],
+        o.quantity("cum_qty"), o.quantity("leaves_qty"), o.price("avg_px"), versions,
+        tuple(Trade(t.text("exec_id"), t.quantity("qty"), t.price("px"), t.text("cl_ord_id")) for t in trades),
+        tuple(CancelReject(r.text("cl_ord_id", empty=True), r.text("orig_cl_ord_id", empty=True), r.quantity("cxl_rej_reason"))
+              for r in o.entries("cancel_rejects", "cancel reject", "cl_ord_id", of)))
+
+
+class _Entry:
+    """One object of the file. A field that is missing or of another type is an
+    error that names it, never a zero or an empty text. Unknown fields are ignored."""
+
+    def __init__(self, name, fields):
+        if not isinstance(fields, dict):
+            raise ValueError(f"{name} is not an object")
+        self.name, self.fields = name, fields
+
+    def _get(self, field, valid, what):
+        value = self.fields.get(field)
+        if field not in self.fields or not valid(value):
+            found = repr(value) if field in self.fields else "missing"
+            raise ValueError(f"{self.name}: {field} is {found}, not {what}")
+        return value
+
+    def text(self, field, empty=False):
+        return self._get(field, lambda v: isinstance(v, str) and (v or empty), "a text")
+
+    def quantity(self, field):
+        return self._get(field, lambda v: type(v) is int and 0 <= v < 2**63, "a quantity")
+
+    def price(self, field, optional=False):
+        """Prices are strings in the file, so that no parser makes floats of them."""
+        value = self._get(field, lambda v: v is None and optional or
+                          isinstance(v, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", v), "a price")
+        return None if value is None else Decimal(value)
+
+    def entries(self, field, kind, key, of=""):
+        """Each named by its own `key`: "order 'o1'"."""
+        return [_Entry(f"{kind} {e.get(key) if isinstance(e, dict) else e!r}{of}", e)
+                for e in self._get(field, lambda v: isinstance(v, list), "a list")]
+
+
+# ---- the evidence of an expected outcome ----
 
 def _unsound(s):
     """What makes a run useless as proof of an expected outcome: FaultHex's own
