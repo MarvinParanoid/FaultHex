@@ -402,6 +402,35 @@ RecoveryEvidence evaluate_recovery(
 }
 
 // ---------------------------------------------------------------------------
+// Delivery of one execution report
+// ---------------------------------------------------------------------------
+
+Finding evaluate_execution_delivered(const std::vector<Evidence::Record> &records,
+                                     std::string_view exec_id,
+                                     const std::vector<Evidence::Record> &after_end) {
+  // Written during the scenario: counted as it always was.
+  const auto written = executions(records, "frame_forwarded", exec_id);
+  auto evidence = ids(written);
+  // Decoded during the scenario and written after it ended (W01). The client
+  // applying the report is what ends the scenario, and it can do so before the
+  // relay's thread records the completion of the write that carried it. Only
+  // the frame's one ending counts, read from the same account as the
+  // transport checks.
+  const FrameTrails trails = trace_frames(records, after_end);
+  for (const auto *observed : executions(records, "frame_observed", exec_id)) {
+    const auto ending = sole_ending(trails, *observed);
+    if (ending && ending->late && is_type(*ending->record, "frame_forwarded")) {
+      evidence.push_back(ending->record->id);
+    }
+  }
+  return Finding{
+      .held = evidence.size() == 1,
+      .observed = std::format("ExecutionReport({}) frames forwarded b2c: {}", exec_id,
+                              evidence.size()),
+      .evidence = std::move(evidence)};
+}
+
+// ---------------------------------------------------------------------------
 // Transport
 // ---------------------------------------------------------------------------
 

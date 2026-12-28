@@ -452,12 +452,12 @@ void build_baseline_checks(
       "wire.order_delivered", "the order crossed the relay to the broker", orders.size() == 1,
       std::format("NewOrderSingle frames forwarded c2b: {}", orders.size()), ids(orders));
 
-  const auto reports = executions(records, "frame_forwarded", kExecId);
+  // Its write may be recorded after the end of the scenario (W01): reading the
+  // relay's account from `records` alone turned a delivered report into an
+  // ERROR on a busy machine.
   checks.evidence(
       "wire.execution_delivered", "the execution report crossed the relay to the client",
-      reports.size() == 1, std::format("ExecutionReport({}) frames forwarded b2c: {}", kExecId,
-                                       reports.size()),
-      ids(reports));
+      evaluate_execution_delivered(records, kExecId, after_end));
 
   checks.evidence(
       "application.report_received",

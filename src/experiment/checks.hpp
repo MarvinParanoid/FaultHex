@@ -113,6 +113,26 @@ struct RecoveryEvidence {
     std::uint64_t cum_qty, const std::vector<Evidence::Record> &after_end = {});
 
 // ---------------------------------------------------------------------------
+// Delivery of one execution report
+// ---------------------------------------------------------------------------
+
+/// The ExecutionReport `exec_id` was written by the relay to the client exactly
+/// once.
+///
+/// A report written during the scenario counts, as it always has. So does one
+/// the relay decoded during the scenario and wrote after it ended: the client
+/// can read the bytes and apply the report before the relay's own thread
+/// records that its write completed, and the runner ends the scenario as soon
+/// as the client has applied it (W01). That late write is read from
+/// `after_end`, under the same rule as the transport checks: it must be the
+/// one ending of a frame decoded during the scenario. A frame decoded after
+/// the end, a write that failed or was abandoned, a frame with two endings and
+/// an ending two frames could claim do not count.
+[[nodiscard]] Finding evaluate_execution_delivered(
+    const std::vector<Evidence::Record> &records, std::string_view exec_id,
+    const std::vector<Evidence::Record> &after_end = {});
+
+// ---------------------------------------------------------------------------
 // Transport
 // ---------------------------------------------------------------------------
 
