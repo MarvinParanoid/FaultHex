@@ -30,7 +30,8 @@ no archives there is not published yet; take path B.**
 newer and the distribution's own `libstdc++`. It is tested on AlmaLinux 8, Ubuntu
 22.04 and 24.04, Debian 12 and 13, and Arch Linux; other distributions are not
 tested. Those with another C library, such as Alpine, cannot run it. There is no
-archive for ARM or macOS. There is nothing to compile, and no container is needed. In the directory with the archive and
+archive for ARM or macOS. There is nothing to compile, and no container is needed. In
+the directory with the archive and
 `SHA256SUMS`:
 
 ```bash
@@ -408,7 +409,8 @@ The same steps. Keep one PowerShell window open: the variables live in it.
 **From an archive.** The ZIP is for x64 Windows. Windows PowerShell 5.1 or PowerShell 7
 is enough; Visual Studio, a Visual C++ Redistributable, .NET, Go and Python are not
 needed to run the program. It is not signed, so Windows SmartScreen may warn before it
-runs. Check its sum first, as below, and leave your protection software on. In the directory with the ZIP from the version's page under
+runs. Check its sum first, as below, and leave your protection software on. In the
+directory with the ZIP from the version's page under
 [Releases](https://github.com/MarvinParanoid/FaultHex/releases) and its `SHA256SUMS`:
 
 ```powershell

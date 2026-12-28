@@ -42,7 +42,7 @@ deliberate defect, and FaultHex finds it.
 The release archive for Linux needs x86_64 with glibc 2.28 or newer and the
 distribution's `libstdc++`; a kit built on another system may need newer ones. The
 Windows archive needs x64 Windows; no other software has to be installed. The
-[quickstart](@FAULTHEX_KIT_DOC@quickstart.md) names the tested systems, and says how to
+[quickstart](@FAULTHEX_KIT_DOC@quickstart.md) names the tested Linux systems, and says how to
 [check a scenario, start the broker and stop it on Windows](@FAULTHEX_KIT_DOC@quickstart.md#windows-powershell).
 
 `faulthex serve` is the broker for your own client. It needs a FIX 4.4 initiator

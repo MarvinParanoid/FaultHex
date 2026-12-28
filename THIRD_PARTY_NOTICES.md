@@ -53,8 +53,8 @@ that the Unified Repository was first published under a proprietary licence. The
 statement is older than that generation: the page said the same on
 [2018-03-05](https://web.archive.org/web/20180305114911/https://www.fixtrading.org/standards/fix-repository/).
 The notice it gives is "© Copyright FIX Protocol Limited. Licensed under the Apache
-License, Version 2.0". QuickFIX does not record which download its generation used. QuickFIX's `spec/COPYRIGHT.xml` is the header
-template its code generators copy into generated source files; it is not a
+License, Version 2.0". QuickFIX does not record which download its generation used.
+QuickFIX's `spec/COPYRIGHT.xml` is the header template its code generators copy into generated source files; it is not a
 notice for this file. FaultHex does not modify the file.
 
 ## QuickFIX patches
