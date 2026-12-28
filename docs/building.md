@@ -312,6 +312,10 @@ to deceive it, and it does not see compiler flags or dependencies you replaced i
 build directory. The workflow starts from a new checkout and a new build directory
 on a new machine, which rules those out too.
 
+For the Windows kit the workflow also runs `cmake/FaultHexWindowsImports.cmake`. It
+stops at a DLL that is not part of Windows, such as the Visual C++ runtime. If the
+program comes to need another DLL of Windows, add its name to the list there.
+
 The archives to publish are the files of the run that was accepted. They are not
 built again after that, not even for the tag: a second build gives other files, which
 nobody has tested. The tag goes on the same commit.
