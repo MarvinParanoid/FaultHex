@@ -608,6 +608,10 @@ In a Go or Python test you need not parse the file: the helpers give you an orde
 as `result.Order(t, "o1")` or `result.order("o1")`. See
 [Comparing with the broker's book](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md#comparing-with-the-brokers-book).
 
+The file shows a backslash, a control character and a byte that is not UTF-8 as
+`\xHH` ([Text from the wire](serve.md#text-from-the-wire)): `A\1` is written
+`A\x5C1`. The helpers undo that; if you read the file yourself, undo it once.
+
 A ClOrdID longer than 128 bytes is cut in the evidence, and two of them could then
 look the same. `summary.json` names every cut field in `text_encoding` →
 `truncated_fields`; do not compare ClOrdIDs of a run in which one of them is there.

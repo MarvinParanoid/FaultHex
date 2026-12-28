@@ -56,7 +56,7 @@ These are four different statements:
 | Each report was handed to a logged-on FIX session | FaultHex: part of the PASS |
 | Your client sent the cancel or replace the scenario expects, in time | FaultHex, when the scenario has an `expect` step |
 | Your client received the report | your client, or its FIX log |
-| Your client booked it correctly | **only your test** |
+| Your client booked it correctly | **only your test**, with numbers of your own or [the broker's book](#comparing-with-the-brokers-book) |
 
 A test that only requires PASS is hollow. It stays green when your application
 loses a partial fill, books it twice, or works out a wrong average price. So assert
@@ -91,27 +91,40 @@ ClOrdID it executed under, which after a replace is not the order's latest.
 Quantities are whole numbers. Prices are exact: `Decimal` in Python, text such as
 `"100.600000"` in Go, for the decimal type you use.
 
-You write one function that compares your application's order with the broker's, and
-use it in every test; a new scenario then needs no numbers of its own. The function
-is yours because only you know your application's model:
-[book_test.go](../examples/integration/go/book_test.go) and
-[test_broker_book.py](../examples/integration/python/test_broker_book.py) have one
-each, with a replace, two orders at once and runs that end otherwise than in a PASS.
+The helpers have no function that compares. You write one of your own and use it in
+every test; a new scenario then needs no numbers of its own. It is yours because only
+you know your application's model. `sameOrder` in
+[book_test.go](../examples/integration/go/book_test.go) and `assert_same_order` in
+[test_broker_book.py](../examples/integration/python/test_broker_book.py) belong to
+those example projects. Their tests have a replace, two orders at once and runs that
+end otherwise than in a PASS.
 
 - **Nothing is compared for you.** A test that never asks for the book, or does not
   compare it, is as hollow as before.
+- **The book is the broker's side only.** It does not say that your client received
+  a report, nor that it booked one. Your comparison finds that out: your
+  application's order can only match if the reports arrived and were booked.
 - **Asking for an order requires the PASS.** After a FAIL or an ERROR the book stays
   closed until the test has named that outcome and its reason. It then shows what the
-  broker executed until the end; if the connection broke, your application may
-  rightly know less.
+  broker executed until the end, **not what reached your client**. After a lost
+  connection the last reports may never have arrived, and your application rightly
+  knows less than the book.
+- **A comparison finds only what it compares.** Totals can be right by accident, or
+  because your application copies CumQty and AvgPx from the report: 60 @ 100.40 and
+  40 @ 100.90 also make 100 at 100.6 in two executions. Compare the trades too, each
+  with its ClOrdID, quantity and price, as the two examples do. They do not compare
+  ExecIDs, `versions` or refused requests.
 - **Average price.** The broker rounds half up to six decimals. Round yours alike.
 - **Keep some tests with numbers of your own.** A comparison cannot tell you that the
   scenario does something else than you meant.
 - An order refused because no script was left for it is not in the book.
-- ClOrdIDs longer than 128 bytes are cut in the evidence. If one was, the book is
-  refused, because two of them could look the same.
-- A backslash, a control character or a byte that is not UTF-8 is written escaped in
-  the evidence (`A\1` as `A\x5C1`), so a ClOrdID with one differs from yours.
+- ClOrdIDs longer than 128 bytes are cut in the evidence. If one was, the book of the
+  whole run is refused, because two of them could look the same.
+- ClOrdIDs and the Symbol are as your client sent them, read as UTF-8. The evidence
+  files show some characters escaped (`A\1` as `A\x5C1`); the helpers undo that. In
+  Python a byte that is not UTF-8 is what `errors="surrogateescape"` makes of it. An
+  engine that decodes FIX otherwise, as Latin-1 for example, gives you another text
+  for a ClOrdID that is not ASCII.
 - With temporary evidence, ask before the test ends: a passed test removes it.
 
 ## Testing your client's cancel or replace
@@ -196,7 +209,7 @@ the evidence when a test fails. For GitHub Actions:
 
 ```yaml
 env:
-  FAULTHEX_COMMIT: 9caaad7d43dbf5e0ec17ebfe584593b6921feb0d   # the one you tested with
+  FAULTHEX_COMMIT: 24016193a332dd2bf1eb802f7ba6881310e586c4   # the one you tested with
 steps:
   - uses: actions/checkout@v4
   - uses: actions/cache@v4
@@ -260,7 +273,9 @@ So update the program first, or both together.
 
 `Order` and `Orders` (`order` and `orders` in Python) need a FaultHex whose
 `broker_state.json` names the ClOrdID of each trade. With an older one they say so
-and fail the test; everything else works as before.
+and fail the test; everything else works as before. An order without trades has
+nothing unknown in it, so its book opens with a FaultHex that lists `versions`, even
+if it does not name the ClOrdID of trades.
 
 Tested on Linux x86_64 with FaultHex built from commit
-`9caaad7d43dbf5e0ec17ebfe584593b6921feb0d`.
+`24016193a332dd2bf1eb802f7ba6881310e586c4`.

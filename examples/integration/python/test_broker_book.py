@@ -14,8 +14,8 @@ from trader import FILLED, NEW, PARTIALLY_FILLED, Trader
 
 
 def assert_same_order(order, book):
-    """`order` is the application's, `book` the broker's. A project writes this
-    once, for the order model it has."""
+    """`order` is the application's, `book` the broker's. Not part of the helper:
+    a project writes this once, for the order model it has."""
     assert (order.status, order.cl_ord_id, order.filled, order.avg_px, order.trades) == (
         book.ord_status, book.cl_ord_id, book.cum_qty, book.avg_px,
         [(t.cl_ord_id, t.qty, t.px) for t in book.trades])

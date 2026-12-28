@@ -15,8 +15,8 @@ import (
 	"github.com/quickfixgo/enum"
 )
 
-// sameOrder compares the application's order with the broker's. A project
-// writes this once, for the order model it has.
+// sameOrder compares the application's order with the broker's. It is not part
+// of the helper: a project writes this once, for the order model it has.
 func sameOrder(t *testing.T, order Order, book faulthex.Order) {
 	t.Helper()
 	var booked, executed []string

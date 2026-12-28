@@ -59,7 +59,8 @@ Not part of 0.2.0-alpha.1.
   (`order`, `orders` in Python) give the orders of `broker_state.json` with exact
   prices, to compare with the application's own. They require the PASS, or an outcome
   the test has named, and refuse a book that is damaged, comes from an older FaultHex,
-  or belongs to a run with a cut ClOrdID.
+  or belongs to a run with a cut ClOrdID. ClOrdIDs and the Symbol are as they were
+  sent, without the escapes of the evidence files.
 - **`cl_ord_id` in `broker_state.json` → `trades`:** the ClOrdID each trade was
   reported under, so after a replace that of the version it executed under. The schema
   stays `faulthex.broker_state/1`; no other field changes.

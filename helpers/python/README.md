@@ -107,7 +107,8 @@ means that there is no trustworthy result at all.
 the ExecutionReports.
 
 **The broker's book.** Instead of numbers of your own, compare with what the broker
-executed. Write one function for your order model:
+executed. The helper does not compare for you. Write one function of your own for your
+order model:
 
 ```python
 def assert_same_order(order, book):
@@ -126,13 +127,15 @@ assert_same_order(order, broker.wait().order("o1"))  # o1: the order's id in the
 ```python
 result = broker.wait()
 result.require_fail("client_expectation")  # or require_error("connection_lost")
-book = result.order("o1")  # what the broker did until then
+book = result.order("o1")  # what the broker did until then, not what your client received
 ```
 
 `book.trades` has the ExecID, quantity, price and ClOrdID of each execution. After a
 replace the earlier trades keep the earlier ClOrdID. `book.avg_px` is rounded half up
 to six decimals: use `quantize(Decimal("0.000001"), ROUND_HALF_UP)` for yours, since
 `round()` rounds half to even.
+The function above only counts the trades: with the right totals it misses a wrong
+price or ClOrdID of a single one.
 [test_broker_book.py](../../examples/integration/python/test_broker_book.py) compares
 the trades too, after a replace and with two orders. What a comparison does not tell
 you is in [Comparing with the broker's book](../README.md#comparing-with-the-brokers-book).
