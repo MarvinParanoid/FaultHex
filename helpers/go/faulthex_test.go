@@ -80,6 +80,21 @@ func imitate() int {
 		text, _ := json.Marshal(r)
 		_ = os.WriteFile(filepath.Join(out, "ready.json"), text, 0o644)
 	}
+	var book struct { // "book {file} {mode}": what the run leaves of a book the test wrote
+		Summary map[string]any
+		State   *string
+	}
+	if mode == "book" {
+		file, rest, _ := strings.Cut(extra, " ")
+		text, _ := os.ReadFile(file)
+		if json.Unmarshal(text, &book) != nil {
+			return 64
+		}
+		if book.State != nil {
+			_ = os.WriteFile(filepath.Join(out, "broker_state.json"), []byte(*book.State), 0o644)
+		}
+		mode, extra, _ = strings.Cut(rest, " ")
+	}
 	finish := func(code int, change func(s map[string]any)) int {
 		s := map[string]any{
 			"status": []string{"pass", "fail", "error"}[code], "summary": "imitated", "warnings": []string{},
@@ -87,6 +102,9 @@ func imitate() int {
 			"evidence":    map[string]any{"completeness": "complete"},
 			"checks":      []any{},
 			"session":     map[string]any{"session_rejects": map[string]any{}, "business_message_rejects": map[string]any{}},
+		}
+		for k, v := range book.Summary {
+			s[k] = v
 		}
 		if change != nil {
 			change(s)
