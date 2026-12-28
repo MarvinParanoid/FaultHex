@@ -171,6 +171,8 @@ completed; the first step counts from the order's arrival.
   `duplicate_order` (6), `unsupported_order_characteristic` (11),
   `incorrect_quantity` (13), `other` (99, the default). The number is the
   OrdRejReason (103) sent.
+- `hold` does not keep the run going. Once every script is done, the `end` rules
+  apply, and the session closes even though the order is still open.
 - `text` (up to 128 characters) goes into Text (58).
 
 The rules of a script, checked before anything runs:
@@ -430,6 +432,11 @@ when you have it.
 `"after_last_step_ms": 0` does not promise the opposite, that such a request
 stays unanswered: one that the broker was already handling when the window
 closed can still get its answer. Do not build a test on either outcome.
+
+Together with `"logout": "broker"` it leaves no window at all: the broker logs out
+right after its last report. A request your client should not have sent, or a
+BusinessMessageReject about that report, can then go unnoticed, and the run still
+passes. Give such a scenario a window, or let the client log out.
 
 ### How requests are answered
 

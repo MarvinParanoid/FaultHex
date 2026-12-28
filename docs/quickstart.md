@@ -3,7 +3,7 @@
 From nothing to an automated test of your own FIX client. FaultHex plays the
 broker; your application is the FIX initiator that connects to it.
 
-1. [Get the program](#1-get-the-program): build it, or use a kit you were given
+1. [Get the program](#1-get-the-program): an archive, or a build from source
 2. [First run](#2-first-run), without any FIX client
 3. [Check a scenario](#3-check-a-scenario)
 4. [Connect your FIX client](#4-connect-your-fix-client)
@@ -17,11 +17,36 @@ FaultHex is an **alpha**. Run it on your own machine, with synthetic data only.
 
 ## 1. Get the program
 
-There is **no published binary**. Build it (path A), unless somebody gave you a
-packaged kit (path B). Both paths end with the same two shell variables, and
-everything after them is the same.
+Use an archive (path A) or build the program (path B). Both paths end with the same
+two shell variables, and everything after them is the same.
 
-### Path A: build from source
+### Path A: from an archive
+
+The archives of a version are on its page under
+[Releases](https://github.com/MarvinParanoid/FaultHex/releases). **A version that has
+no archives there is not published yet; take path B.**
+
+`faulthex-<version>-linux-x86_64.tar.gz` needs Linux on x86_64 with glibc 2.28 or
+newer and the distribution's own `libstdc++`. It is tested on AlmaLinux 8, Ubuntu
+22.04 and 24.04, and Debian 12 and 13; other distributions with such a glibc should
+do. Those with another C library, such as Alpine, cannot run it. There is nothing to
+compile, and no container is needed. In the directory with the archive and
+`SHA256SUMS`:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
+export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
+export FAULTHEX_EXAMPLES="$PWD/faulthex-0.2.0-alpha.1/share/doc/faulthex/examples"
+```
+
+`OK` after the archive's name means that it is intact; it is not a signature.
+`BUILD-INFO.txt` in the extracted directory names the commit it was built from. Keep
+that directory together: the program finds its FIX dictionary,
+`share/faulthex/FIX44.xml`, relative to itself. The Go and Python helpers are not in
+the archive; take them from the same commit of the repository.
+
+### Path B: build from source
 
 You need Git, CMake ≥ 3.25, Ninja, network access for the first configure, and
 GCC ≥ 14 or Clang ≥ 19 with the standard library of GCC ≥ 14.
@@ -57,24 +82,6 @@ export FAULTHEX_EXAMPLES="$PWD/examples"
 `FAULTHEX_BIN` is also where the Go and Python helpers look for the program.
 `FAULTHEX_EXAMPLES` only shortens the commands on this page.
 
-### Path B: from a distribution kit
-
-A kit is an archive named `faulthex-<version>-linux-x86_64.tar.gz`, made with
-FaultHex's [packaging script](https://github.com/MarvinParanoid/FaultHex/blob/main/docs/building.md#distribution-kit).
-It needs no compiler. In the directory with the archive and its `SHA256SUMS`:
-
-```bash
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
-export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
-export FAULTHEX_EXAMPLES="$PWD/faulthex-0.2.0-alpha.1/share/doc/faulthex/examples"
-```
-
-`OK` after the archive's name means that it is intact; it is not a signature.
-Keep the extracted directory together: the program finds its FIX dictionary,
-`share/faulthex/FIX44.xml`, relative to itself. A kit does not contain the Go and
-Python helpers.
-
 ### Check it
 
 ```bash
@@ -83,13 +90,16 @@ Python helpers.
 
 ```text
 faulthex 0.2.0-alpha.1
-  build          Release (GNU 16.2.1)
+  revision       4edacfc5575c5cc0b4bab1f0114fe8056a91f332
+  platform       linux-x86_64
+  build          Release (GNU 14.2.1)
   ...
-  FIX44 dict     /home/you/FaultHex/build/user-release/share/faulthex/FIX44.xml
+  FIX44 dict     /home/you/faulthex-0.2.0-alpha.1/share/faulthex/FIX44.xml
 ```
 
-The last line is the dictionary it found. The version does not identify the
-features: every build of the current sources reports `0.2.0-alpha.1`.
+`revision` is the commit the program was built from, with `-modified` after it if the
+sources had local changes. It says more than the version, which many commits share.
+The last line is the dictionary it found.
 
 ## 2. First run
 
@@ -387,22 +397,10 @@ The same steps. Keep one PowerShell window open: the variables live in it.
 
 ### Get the program on Windows
 
-**Build from source.** You need Visual Studio 2022 17.14 or newer with the C++ x64
-tools, and Git. Open the *x64 Native Tools Command Prompt*, start `powershell` in
-it, and run, in the directory where the sources should go:
-
-```powershell
-git clone https://github.com/MarvinParanoid/FaultHex.git
-Set-Location FaultHex
-cmake --preset msvc-user-release
-cmake --build --preset msvc-user-release
-$env:FAULTHEX_BIN = Join-Path $PWD.Path 'build\msvc-user-release\src\faulthex.exe'
-$Examples = Join-Path $PWD.Path 'examples'
-```
-
-**From a kit you were given.** Windows PowerShell 5.1 or PowerShell 7 is enough;
-no Visual C++ Redistributable is needed. In the directory with the ZIP and its
-`SHA256SUMS`:
+**From an archive.** Windows PowerShell 5.1 or PowerShell 7 is enough; no Visual C++
+Redistributable is needed. The program is not signed, so Windows may warn before it
+runs. In the directory with the ZIP from the version's page under
+[Releases](https://github.com/MarvinParanoid/FaultHex/releases) and its `SHA256SUMS`:
 
 ```powershell
 $Zip = 'faulthex-0.2.0-alpha.1-windows-x86_64.zip'
@@ -417,6 +415,19 @@ Expand-Archive -LiteralPath $Zip -DestinationPath .
 $Kit = (Resolve-Path 'faulthex-0.2.0-alpha.1').Path
 $env:FAULTHEX_BIN = Join-Path $Kit 'bin\faulthex.exe'
 $Examples = Join-Path $Kit 'share\doc\faulthex\examples'
+```
+
+**Build from source.** You need Visual Studio 2022 17.14 or newer with the C++ x64
+tools, and Git. Open the *x64 Native Tools Command Prompt*, start `powershell` in
+it, and run, in the directory where the sources should go:
+
+```powershell
+git clone https://github.com/MarvinParanoid/FaultHex.git
+Set-Location FaultHex
+cmake --preset msvc-user-release
+cmake --build --preset msvc-user-release
+$env:FAULTHEX_BIN = Join-Path $PWD.Path 'build\msvc-user-release\src\faulthex.exe'
+$Examples = Join-Path $PWD.Path 'examples'
 ```
 
 ### Run it on Windows

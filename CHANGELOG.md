@@ -101,8 +101,23 @@ Not part of 0.2.0-alpha.1.
   Logout. The default window of one second is unchanged. See "Short runs in
   CI" in `docs/scenarios.md`.
 
+- **`faulthex --version` names the commit** the program was built from, and its
+  platform, in two new lines. Every build asks Git again, so a program built after a
+  commit or checkout never shows an older one. Sources without Git say `unknown`,
+  unless `-DFAULTHEX_SOURCE_REVISION` names the commit.
+- **`executable` in `BUILD-INFO.txt`:** the SHA-256 of the program in the kit.
+- **`tools/release/build-linux-kit.sh`** builds, tests and packages the Linux kit in
+  AlmaLinux 8, for x86_64 systems from glibc 2.28;
+  `tools/release/check-linux-kit.sh` tries an extracted kit on a system.
+
 ### Changed
 
+- **Packaging refuses an executable that was not built from the current sources**, or
+  is not the one the build linked, and leaves an earlier archive alone when it fails.
+  `SOURCE_REVISION` is now a condition, not a text to write into `BUILD-INFO.txt`.
+  `RELEASE=ON` accepts only an unmodified checkout of exactly the named commit.
+- **README and quickstart begin with the release archives**; the build from source
+  comes second.
 - **The test helpers read a published file again while another program holds it**, as
   a virus scanner can on Windows: `ready.json` until the time limit for the start, the
   results for up to two seconds. A missing file is still an error at once.
@@ -140,6 +155,12 @@ Not part of 0.2.0-alpha.1.
 
 ### Fixed
 
+- **A ZIP kit can be packaged with CMake 3.28 to 3.31.** They refused the time stamp
+  the script passed to `cmake -E tar`; CMake 4 accepts it.
+- **`visual_studio` in `BUILD-INFO.txt`** no longer repeats an incomplete version of
+  the developer prompt, such as `17.0`; it then has the year and edition alone.
+- **`THIRD_PARTY_NOTICES.md` counts seven QuickFIX patches**, not six, and says more
+  about the origin of `FIX44.xml` and the runtime in the Linux kit.
 - **A refused Logon ends a `scenario` run at once.** The run used to wait out
   `timeouts_seconds.logon` and then report `logon_timeout` ("No Logon before
   the logon timeout") although the Logon had been refused, with the reason in

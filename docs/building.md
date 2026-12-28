@@ -236,22 +236,71 @@ cmake -D BUILD_DIR=build/msvc-release -P cmake/FaultHexPackage.cmake
 ```
 
 `cmake/FaultHexPackage.cmake` installs into a fresh staging directory and
-checks the result: exactly the expected files, no file that names a directory
-of the build machine, LF line endings, no broken local link in the
+checks the result: the executable is the one this build linked last, from the
+revision the sources have now; exactly the expected files, no file that names a
+directory of the build machine, LF line endings, no broken local link in the
 documentation, a complete `BUILD-INFO.txt` that agrees with the executable.
 It archives the kit and writes its checksums, then extracts the archive into a
 fresh directory and runs `faulthex --version` and `faulthex demo baseline`
-from there. The archive goes to `<build>/dist` unless `-D OUTPUT_DIR=<dir>` is
-given. The header of the script lists the other options.
+from there. Only then does the archive go to `<build>/dist`, or to
+`-D OUTPUT_DIR=<dir>`; a run that fails leaves an earlier archive there as it was.
+The header of the script lists the other options. `-D FORMAT=zip` makes a ZIP on
+Linux too, for testing the packaging; the Windows kit has to be built on Windows.
 
 A file added to the kit has to be installed with `COMPONENT faulthex` and
 listed in the script. The kit's `README.md` is made from
 `cmake/kit/README.md.in`, because the repository's README links to pages that
 are not in the kit.
 
-A kit can be made from a source export without `.git`: pass
-`-D SOURCE_DATE_EPOCH=<seconds>`. Its `source_revision` is then `unknown`
-unless `-D SOURCE_REVISION=<text>` says otherwise.
+### Source revision
+
+Every build asks Git for the commit of the sources and compiles it into the
+program; `faulthex --version` prints it. After a commit or a checkout, the next build
+relinks the program. With local changes to tracked files the revision is
+`<commit>-modified`. Two different sets of local changes on one commit look the same,
+and a file Git does not track does not count.
+
+The packaging script takes the revision from the executable and stops if the sources
+have another one by now: build again. `-D SOURCE_REVISION=<commit>` makes it stop
+also if the revision is not that one.
+
+A source export without `.git` has the revision `unknown`. If you know the commit,
+name it with `-DFAULTHEX_SOURCE_REVISION=<full commit id>` when you configure; it is
+taken as given and is not checked. Packaging then also needs
+`-D SOURCE_DATE_EPOCH=<seconds>`.
+
+### Linux kit for other distributions
+
+A program needs at least the glibc of the system it was built on. The Linux kit
+of a release is therefore built in AlmaLinux 8, with the compiler of
+gcc-toolset-14, and runs on x86_64 systems from glibc 2.28. With Docker, from a
+checkout:
+
+```bash
+docker run --rm -v "$PWD:/faulthex-checkout" -w /faulthex-checkout \
+  "$(cat tools/release/linux-image.txt)" tools/release/build-linux-kit.sh
+```
+
+This installs the toolchain in the container, builds, runs all tests, packages into
+`dist/`, and stops if the program needs a newer glibc than 2.28. The image is named
+by its digest; the packages come from the distribution's current repositories, and
+`dist/logs/environment.txt` lists their versions. To try an extracted kit on a
+system, without a FIX client:
+
+```bash
+tools/release/check-linux-kit.sh <kit directory> <new work directory>
+```
+
+### Release archives
+
+`.github/workflows/kits.yml` makes the archives of a release. It is started by hand,
+for one commit named by its full id, and needs no tag. It packages with
+`-D RELEASE=ON`, which refuses anything but an unmodified checkout of exactly that
+commit and an executable built from it.
+
+The archives to publish are the files of the run that was accepted. They are not
+built again after that, not even for the tag: a second build gives other files, which
+nobody has tested. The tag goes on the same commit.
 
 ### Checksums
 
@@ -270,7 +319,9 @@ endings on every platform:
   ```
 
   It hashes each archive again, compares it with its `.sha256`, and stops on
-  a missing, extra or different file. To check a finished set before it is
+  a missing, extra or different file. With `-D REVISION=<commit>` each archive has
+  to be of that commit, and `-D PLATFORMS=linux` or `windows` makes the file for one
+  platform alone. To check a finished set before it is
   published:
 
   ```bash
@@ -288,8 +339,8 @@ signature; the kits are not signed.
 
 One `key: value` per line. It records the product version, source revision,
 build type, target, compiler, C++ standard, CMake version and generator,
-dependency pins, patch stack, and the dictionary's SHA-256. A Windows kit also
-has:
+dependency pins, patch stack, and the SHA-256 of the executable and of the
+dictionary. It is a description, not a signature. A Windows kit also has:
 
 | Key | Example | From |
 |---|---|---|
@@ -318,7 +369,7 @@ What is guaranteed, and what has only been observed for 0.2.0-alpha.1:
 | Same list of files | guaranteed; the script checks it | guaranteed; the script checks it |
 | Packaging one build twice gives the same file contents | guaranteed | guaranteed |
 | Packaging one build twice gives the same archive, byte for byte | observed, with the same `tar` and `gzip` | **no**: the ZIP entries' metadata differ |
-| Building twice gives the same executable | observed on one machine with one toolchain; not guaranteed | **no**: the linker writes a time stamp, and there are other differences |
+| Building one commit twice gives the same executable | observed on one machine with one toolchain; not guaranteed | **no**: the linker writes a time stamp, and there are other differences |
 | The same result on another machine | not tested | not tested |
 
 So the checksum of an archive identifies that archive. It cannot be confirmed

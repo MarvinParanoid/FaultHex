@@ -36,6 +36,10 @@ The baseline ends with PASS (exit code 0). The second demo ends with FAIL
 (exit code 1), and that is the expected result: the client in it has a
 deliberate defect, and FaultHex finds it.
 
+The release archive for Linux needs x86_64 with glibc 2.28 or newer and the
+distribution's `libstdc++`; a kit built on another system may need newer ones. The
+Windows archive needs x64 Windows and nothing else.
+
 `faulthex serve` is the broker for your own client. It needs a FIX 4.4 initiator
 that you run yourself, and waits for it; the kit does not contain one. A PASS of
 `serve` is about the broker, and, with `expect`, about the requests your client
@@ -50,7 +54,7 @@ can also wait for your application to cancel or replace the order (`expect`)
 and answer it: Pending Cancel or Pending Replace, trades while it is
 pending, Canceled, Replaced or an OrderCancelReject. A request that does not
 come in time, or comes different, makes the run FAIL with a diagnosis.
-Twenty examples and a matching configuration are in
+Examples and a matching configuration are in
 [`@FAULTHEX_KIT_DOC@examples/scenarios/`](@FAULTHEX_KIT_DOC@examples/scenarios/).
 The reference is [scenarios.md](@FAULTHEX_KIT_DOC@scenarios.md).
 
@@ -71,7 +75,8 @@ outcome, every step), `broker_state.json` (the broker's book at the end),
 `events.jsonl` (the journal) and `manifest.json`.
 
 For automated tests in Go or pytest, the source repository has helpers that start
-and check the broker, with complete examples. They are not in this kit:
+and check the broker, with complete examples. They are not in this kit; take them
+from the commit that `BUILD-INFO.txt` names:
 <https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md>.
 
 ## Documentation

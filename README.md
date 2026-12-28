@@ -10,9 +10,9 @@ cancellations, and whether it cancels or replaces its orders when it should.
 [![helpers](https://github.com/MarvinParanoid/FaultHex/actions/workflows/helpers.yml/badge.svg?branch=main)](https://github.com/MarvinParanoid/FaultHex/actions/workflows/helpers.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-> **Status: alpha.** There is no binary release yet: [build it from
-> source](#install), on Linux or Windows. FIX 4.4 only, loopback only, synthetic
-> data only. See [Limitations](#limitations).
+> **Status: alpha**, for Linux and Windows, [ready to run or built from
+> source](#install). FIX 4.4 only, loopback only, synthetic data only. See
+> [Limitations](#limitations).
 
 **Start here:** [Install](#install) · [Quickstart](docs/quickstart.md) ·
 [Go tests](helpers/go/README.md) · [pytest](helpers/python/README.md) ·
@@ -126,8 +126,30 @@ is the reference.
 
 ## Install
 
-There is nothing to download yet, so the first step is a build. On Linux you need
-Git, CMake ≥ 3.25, Ninja, and GCC ≥ 14 or Clang ≥ 19:
+### From an archive
+
+An archive holds the program, its FIX dictionary, the documentation and the example
+scenarios. It needs no compiler and no installation. The archives of a version are
+on its page under [Releases](https://github.com/MarvinParanoid/FaultHex/releases).
+**A version that has no archives there is not published yet:**
+[build from source](#from-source) then.
+
+On Linux x86_64 with glibc 2.28 or newer
+([tested distributions](docs/quickstart.md#path-a-from-an-archive)), download the
+`.tar.gz` and `SHA256SUMS` into one directory:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS                    # ...: OK
+tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
+export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
+```
+
+Keep the extracted directory together. For the Windows ZIP, see the
+[quickstart](docs/quickstart.md#windows-powershell).
+
+### From source
+
+On Linux you need Git, CMake ≥ 3.25, Ninja, and GCC ≥ 14 or Clang ≥ 19:
 
 ```bash
 git clone https://github.com/MarvinParanoid/FaultHex.git
@@ -142,15 +164,19 @@ If your default compiler is older, as on Ubuntu 24.04, install `g++-14` and run
 downloads the pinned dependencies. For Windows, see the
 [quickstart](docs/quickstart.md#windows-powershell).
 
-Check that it works; no FIX client is needed for this:
+### Check that it works
+
+No FIX client is needed for this:
 
 ```bash
-"$FAULTHEX_BIN" --version                                  # faulthex 0.2.0-alpha.1
-"$FAULTHEX_BIN" demo baseline --out runs/baseline          # ends with PASS
+"$FAULTHEX_BIN" --version                                       # faulthex 0.2.0-alpha.1
+"$FAULTHEX_BIN" demo baseline --out runs/baseline               # ends with PASS
+"$FAULTHEX_BIN" demo duplicate --client buggy --out runs/buggy  # ends with FAIL, as it should
 ```
 
-`--out` names a new directory for each run. With Go 1.23 or later you can also run
-the tests of a small QuickFIX/Go application against it:
+`--out` names a new directory for each run. The second demo has a client with a
+deliberate defect. With Go 1.23 or later and the sources you can also run the tests
+of a small QuickFIX/Go application against the program:
 
 ```bash
 (cd examples/integration/go && go test -v ./...)
@@ -247,10 +273,11 @@ the broker's book, and the FIX messages in `quickfix/`.
 
 - **Alpha.** Interfaces, scenario format and artifacts may change. No stability
   guarantee, no security review; not production software.
-- **No download.** `0.2.0-alpha.1` is the version in the sources, not a release.
-  An archive named `faulthex-0.2.0-alpha.1-…` exists only if somebody
-  [packaged one](docs/building.md#distribution-kit). The number does not tell you
-  which features a build has either: pin a commit.
+- **The version number does not identify a build.** Sources before and after a
+  release can carry the same number. `faulthex --version` names the commit; in a
+  release archive, `BUILD-INFO.txt` does too. Take the test helpers from the same
+  commit.
+- **The archives are not signed.** Their checksums show that a download is intact.
 - **FIX 4.4 only**, with the standard dictionary and validation always on. No
   FIXT, no FIX 5.0.
 - **Cancel and replace on request, within limits.** One open request per order;
@@ -273,7 +300,7 @@ the broker's book, and the FIX messages in `quickfix/`.
 
 ## Documentation
 
-- [Quickstart](docs/quickstart.md): from the build to a first automated test
+- [Quickstart](docs/quickstart.md): from the download to a first automated test
 - [Scenarios](docs/scenarios.md): examples and the reference of the format
 - [`faulthex serve`](docs/serve.md): session rules, configuration, evidence
 - [Helpers](helpers/README.md) for Go and pytest, with complete
