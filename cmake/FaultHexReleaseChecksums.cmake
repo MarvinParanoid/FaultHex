@@ -15,7 +15,8 @@
 #
 # Optional:
 #   -D VERSION=<version>     default: FAULTHEX_VERSION in CMakeLists.txt
-#   -D REVISION=<commit>     each archive's BUILD-INFO.txt has to name it
+#   -D REVISION=<commit>     the revision of the release. Without it the
+#                            archives still have to be of one and the same
 #   -D PLATFORMS=<list>      default: "linux;windows". One platform alone, if
 #                            the other is not released
 #
@@ -24,6 +25,7 @@
 
 cmake_minimum_required(VERSION 3.25)
 include("${CMAKE_CURRENT_LIST_DIR}/FaultHexChecksums.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexSourceRevision.cmake")
 
 function(fail)
   string(JOIN "" text ${ARGN})
@@ -60,11 +62,9 @@ if(PLATFORMS OR NOT archives)
   fail("PLATFORMS may name linux and windows, not '${PLATFORMS}'")
 endif()
 
-# Fatal unless the archive's BUILD-INFO.txt names REVISION.
+# Fatal unless the archive's BUILD-INFO.txt names REVISION, which is the first
+# archive's if it was not given.
 function(check_revision dir archive work)
-  if(NOT DEFINED REVISION)
-    return()
-  endif()
   set(info "faulthex-${VERSION}/BUILD-INFO.txt")
   file(REMOVE_RECURSE "${work}")
   file(MAKE_DIRECTORY "${work}")
@@ -75,7 +75,14 @@ function(check_revision dir archive work)
   endif()
   file(STRINGS "${work}/${info}" line REGEX "^source_revision: ")
   file(REMOVE_RECURSE "${work}")
-  if(NOT line STREQUAL "source_revision: ${REVISION}")
+  string(REPLACE "source_revision: " "" revision "${line}")
+  faulthex_is_commit(is_commit "${revision}")
+  if(NOT is_commit)
+    fail("${archive} is not of a commit: '${revision}'")
+  endif()
+  if(NOT DEFINED REVISION)
+    set(REVISION "${revision}" PARENT_SCOPE)
+  elseif(NOT revision STREQUAL REVISION)
     fail("${archive} is not of ${REVISION}: ${line}")
   endif()
 endfunction()
@@ -86,7 +93,7 @@ if(VERIFY_DIR)
   foreach(archive IN LISTS archives)
     check_revision("${VERIFY_DIR}" "${archive}" "${VERIFY_DIR}/.revision")
   endforeach()
-  message(STATUS "${VERIFY_DIR}/SHA256SUMS matches: ${archives}")
+  message(STATUS "${VERIFY_DIR}/SHA256SUMS matches: ${archives}, all of ${REVISION}")
   return()
 endif()
 
@@ -138,4 +145,4 @@ endforeach()
 faulthex_write_checksums("${OUTPUT_DIR}/SHA256SUMS" "${OUTPUT_DIR}" ${archives})
 faulthex_check_checksums("${OUTPUT_DIR}/SHA256SUMS" "${OUTPUT_DIR}" ${archives})
 file(READ "${OUTPUT_DIR}/SHA256SUMS" sums)
-message(STATUS "${OUTPUT_DIR}/SHA256SUMS:\n${sums}")
+message(STATUS "${OUTPUT_DIR}/SHA256SUMS, of ${REVISION}:\n${sums}")

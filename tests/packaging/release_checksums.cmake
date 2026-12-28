@@ -1,6 +1,6 @@
 # cmake/FaultHexReleaseChecksums.cmake on synthetic archives: a good set is
-# accepted, and each kind of damage is refused. The archives are placeholders;
-# only their names and sums matter here.
+# accepted, and each kind of damage is refused. The archives hold nothing but
+# the revision.
 cmake_minimum_required(VERSION 3.25)
 include("${CMAKE_CURRENT_LIST_DIR}/expect.cmake")
 set(cmake_dir "${CMAKE_CURRENT_LIST_DIR}/../../cmake")
@@ -15,14 +15,26 @@ set(out "${WORK}/out")
 set(collect ${run} -D "INPUT_DIR=${in}" -D "OUTPUT_DIR=${out}" ${script})
 set(verify ${run} -D "VERIFY_DIR=${out}" ${script})
 
+set(commit "0123456789abcdef0123456789abcdef01234567")
+set(other "fedcba9876543210fedcba9876543210fedcba98")
+# synthetic(<dir> <archive> <tar mode> <tar options> <revision>)
+function(synthetic dir archive mode options revision)
+  set(top "faulthex-9.8.7-test.1")
+  file(REMOVE_RECURSE "${WORK}/tree")
+  faulthex_write_lf("${WORK}/tree/${top}/BUILD-INFO.txt" "product: faulthex\nsource_revision: ${revision}\n")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E tar ${mode} "${dir}/${archive}" ${options} "${top}"
+    WORKING_DIRECTORY "${WORK}/tree" RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "cannot make ${archive}")
+  endif()
+  faulthex_write_checksums("${dir}/${archive}.sha256" "${dir}" "${archive}")
+endfunction()
 # A fresh good input, laid out as the workflow downloads it.
 macro(reset)
   file(REMOVE_RECURSE "${WORK}")
   file(MAKE_DIRECTORY "${in}/linux" "${in}/windows")
-  faulthex_write_lf("${in}/linux/${linux}" "synthetic linux archive\n")
-  faulthex_write_lf("${in}/windows/${windows}" "synthetic windows archive\n")
-  faulthex_write_checksums("${in}/linux/${linux}.sha256" "${in}/linux" "${linux}")
-  faulthex_write_checksums("${in}/windows/${windows}.sha256" "${in}/windows" "${windows}")
+  synthetic("${in}/linux" "${linux}" czf "" ${commit})
+  synthetic("${in}/windows" "${windows}" cf --format=zip ${commit})
   file(SHA256 "${in}/linux/${linux}" linux_sum)
   file(SHA256 "${in}/windows/${windows}" windows_sum)
 endmacro()
@@ -55,8 +67,8 @@ endif()
 
 # --- damaged input -----------------------------------------------------------
 reset()
-faulthex_write_lf("${in}/linux/${linux}" "synthetic linuX archive\n")
-expect_refused("one changed byte in an archive" "does not match" ${collect})
+file(APPEND "${in}/linux/${linux}" "x")
+expect_refused("one more byte in an archive" "does not match" ${collect})
 
 reset()
 string(REPEAT "0" 64 zeros)
@@ -124,20 +136,6 @@ file(APPEND "${out}/${windows}" "x")
 expect_refused("an archive changed after the sums were made" "does not match" ${verify})
 
 # --- the revision each archive names -----------------------------------------
-set(commit "0123456789abcdef0123456789abcdef01234567")
-set(other "fedcba9876543210fedcba9876543210fedcba98")
-# synthetic(<dir> <archive> <tar mode> <tar options> <revision>)
-function(synthetic dir archive mode options revision)
-  set(top "faulthex-9.8.7-test.1")
-  file(REMOVE_RECURSE "${WORK}/tree")
-  faulthex_write_lf("${WORK}/tree/${top}/BUILD-INFO.txt" "product: faulthex\nsource_revision: ${revision}\n")
-  execute_process(COMMAND "${CMAKE_COMMAND}" -E tar ${mode} "${dir}/${archive}" ${options} "${top}"
-    WORKING_DIRECTORY "${WORK}/tree" RESULT_VARIABLE rc)
-  if(NOT rc EQUAL 0)
-    message(FATAL_ERROR "cannot make ${archive}")
-  endif()
-  faulthex_write_checksums("${dir}/${archive}.sha256" "${dir}" "${archive}")
-endfunction()
 macro(reset_revisions linux_revision windows_revision)
   reset()
   synthetic("${in}/linux" "${linux}" czf "" ${linux_revision})
@@ -153,6 +151,23 @@ expect_refused("archives of two revisions" "${windows} is not of" ${run} -DREVIS
 if(EXISTS "${out}")
   message(FATAL_ERROR "archives of two revisions still produced ${out}")
 endif()
+expect_refused("archives of two revisions, none asked for" "${windows} is not of ${commit}" ${collect})
+reset_revisions(${commit} ${commit}-modified)
+expect_refused("an archive with local changes" "is not of a commit" ${collect})
+reset_revisions(ctest ctest)
+expect_refused("the test suite's archives" "is not of a commit" ${collect})
+# Two finished sets, each good, with one archive of each in the same place.
+reset()
+expect_ok("a good set" ${collect})
+synthetic("${out}" "${windows}" cf --format=zip ${other})
+file(REMOVE "${out}/${windows}.sha256")
+faulthex_write_checksums("${out}/SHA256SUMS" "${out}" "${linux}" "${windows}")
+expect_refused("a finished set of two revisions" "is not of ${commit}" ${verify})
+# The set can be moved, also to a directory with a space.
+reset()
+expect_ok("a good set to move" ${collect})
+file(RENAME "${out}" "${WORK}/another place")
+expect_ok("the moved set" ${run} -D "VERIFY_DIR=${WORK}/another place" ${script})
 
 # --- one platform alone ------------------------------------------------------
 reset()
