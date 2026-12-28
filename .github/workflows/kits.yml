@@ -1,11 +1,20 @@
 # Distribution kits, built on demand only.
 #
-# Started by hand (Actions > kits > Run workflow). Each job builds the Release
-# preset, runs the full test suite against it, and packages the kit with
-# cmake/FaultHexPackage.cmake, which checks the kit's contents and runs the
-# extracted kit before it reports success. When both kits exist, a last job
-# hashes them again and writes the SHA256SUMS that covers both. The kits and
-# SHA256SUMS are kept as workflow artifacts of the run.
+# Started by hand: Actions > kits > Run workflow, on the branch whose head is
+# the release candidate, with that commit's full id as the input. No tag has to
+# exist. The first job stops the run if the branch has moved on.
+#
+# The Linux kit is built, tested and packaged in AlmaLinux 8 by
+# tools/release/build-linux-kit.sh, so that it runs on systems from glibc 2.28;
+# a second job runs that very archive on other distributions. The Windows kit is
+# built on the runner. Packaging (cmake/FaultHexPackage.cmake, in its RELEASE
+# mode) refuses an executable that was not built from the revision, checks the
+# kit's contents and runs the extracted kit. The last job hashes both kits again
+# and writes the SHA256SUMS that covers them. The kits, SHA256SUMS and the build
+# logs are kept as workflow artifacts of the run.
+#
+# The archives to publish are the ones of the accepted run, not a second build:
+# see "Release archives" in docs/building.md.
 #
 # This workflow publishes nothing: no GitHub Release, no tag, no push, no
 # deployment. It needs no secret and reads the repository only.
@@ -14,49 +23,42 @@ name: kits
 
 on:
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit id of the release candidate (the head of the chosen branch)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  revision:
+    name: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The branch is at the requested commit
+        env:
+          REQUESTED: ${{ inputs.revision }}
+        run: |
+          echo "requested $REQUESTED, the run is for $GITHUB_SHA ($GITHUB_REF)"
+          [ "$REQUESTED" = "$GITHUB_SHA" ]
+
   linux:
     name: linux-x86_64
+    needs: revision
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Install toolchain
+      - name: Build, test and package in AlmaLinux 8
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build g++-14
-          g++-14 --version
-          cmake --version
-
-      # As in ci.yml: the preset names the unversioned g++, which is older
-      # than the floor on this image, so the compiler is named here.
-      - name: Configure
-        run: |
-          cmake --preset gcc-release -DFAULTHEX_WERROR=ON -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
-          echo "runner image: $ImageOS $ImageVersion"
-          grep -E '^(compiler|compiler_version|cmake_version|build_type|target_arch): ' build/gcc-release/BUILD-INFO.txt.in
-
-      - name: Build
-        run: cmake --build --preset gcc-release
-
-      - name: Test
-        run: |
-          ctest --preset gcc-release --output-on-failure
-          ./build/gcc-release/tests/unit/faulthex_unit_tests
-          ./build/gcc-release/tests/integration/faulthex_integration_tests
-
-      - name: Package
-        run: cmake -D BUILD_DIR=build/gcc-release -D OUTPUT_DIR=dist -P cmake/FaultHexPackage.cmake
-
-      - name: Binary compatibility
-        run: |
-          readelf -d build/gcc-release/src/faulthex | grep -E 'NEEDED|RPATH|RUNPATH' || true
-          objdump -T build/gcc-release/src/faulthex | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -Vu
+          docker run --rm -v "$PWD:/faulthex-checkout" -w /faulthex-checkout -e "RELEASE_REVISION=$GITHUB_SHA" \
+            "$(cat tools/release/linux-image.txt)" tools/release/build-linux-kit.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -65,9 +67,61 @@ jobs:
             dist/faulthex-*.tar.gz
             dist/faulthex-*.tar.gz.sha256
           if-no-files-found: error
+          retention-days: 90
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: logs-linux-x86_64
+          path: dist/logs/
+          if-no-files-found: warn
+          retention-days: 90
+
+  # The archive of the job above, on systems that did not build it. No network
+  # and a read-only kit: the program needs neither.
+  linux-run:
+    name: run on ${{ matrix.image }}
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - almalinux:8
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:12
+          - debian:13
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: faulthex-linux-x86_64
+          path: kits
+
+      - name: Check the sum and unpack
+        working-directory: kits
+        run: |
+          sha256sum --check --strict ./*.sha256
+          mkdir kit
+          tar -xzf faulthex-*.tar.gz -C kit --strip-components=1
+
+      - name: Run
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker pull -q "$IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
+          docker run --rm --network none -v "$PWD/kits/kit:/kit:ro" -v "$PWD/tools/release:/check:ro" \
+            "$IMAGE" sh /check/check-linux-kit.sh /kit /tmp/runs
 
   windows:
     name: windows-x86_64
+    needs: revision
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:
@@ -75,6 +129,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Developer environment
         run: |
@@ -109,7 +165,7 @@ jobs:
 
       - name: Package
         run: |
-          cmake -D BUILD_DIR=build/msvc-release -D OUTPUT_DIR=dist -P cmake/FaultHexPackage.cmake
+          cmake -D BUILD_DIR=build/msvc-release -D OUTPUT_DIR=dist -D RELEASE=ON -D "SOURCE_REVISION=$env:GITHUB_SHA" -P cmake/FaultHexPackage.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dumpbin /nologo /dependents build/msvc-release/src/faulthex.exe
 
@@ -120,17 +176,34 @@ jobs:
             dist/faulthex-*.zip
             dist/faulthex-*.zip.sha256
           if-no-files-found: error
+          retention-days: 90
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: logs-windows-x86_64
+          path: |
+            build/msvc-release/BUILD-INFO.txt.in
+            build/msvc-release/CMakeCache.txt
+            build/msvc-release/CMakeFiles/CMakeConfigureLog.yaml
+            build/msvc-release/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 90
 
   # One SHA256SUMS for the whole release. It runs only if both kits were built
   # and tested, downloads the artifacts of this run by name, and fails on a
-  # missing, extra, ambiguous or altered file.
+  # missing, extra, ambiguous or altered file, or a kit of another revision. If
+  # one platform fails, the other one's kit and its .sha256 stay available, and
+  # "Re-run failed jobs" does not build it again.
   checksums:
     name: SHA256SUMS
-    needs: [linux, windows]
+    needs: [linux, linux-run, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -143,7 +216,7 @@ jobs:
           path: kits/windows
 
       - name: Check both kits and write SHA256SUMS
-        run: cmake -D INPUT_DIR=kits -D OUTPUT_DIR=release -P cmake/FaultHexReleaseChecksums.cmake
+        run: cmake -D INPUT_DIR=kits -D OUTPUT_DIR=release -D "REVISION=$GITHUB_SHA" -P cmake/FaultHexReleaseChecksums.cmake
 
       - name: sha256sum agrees
         working-directory: release
@@ -154,3 +227,4 @@ jobs:
           name: faulthex-SHA256SUMS
           path: release/SHA256SUMS
           if-no-files-found: error
+          retention-days: 90

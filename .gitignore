@@ -3,6 +3,9 @@
 /out/
 cmake-build-*/
 
+# Distribution kits (cmake/FaultHexPackage.cmake)
+/dist/
+
 # Experiment output (never commit run artifacts or mutable FileStore data)
 /artifacts/
 *.session
