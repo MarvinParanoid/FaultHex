@@ -8,8 +8,9 @@
 #   -D SOURCE_REVISION=<commit> the revision this kit has to have. Packaging
 #                               stops if the executable has another one
 #   -D RELEASE=ON               an archive for publication. Needs SOURCE_REVISION
-#                               as a full commit id, and a checkout of exactly
-#                               that commit without local changes
+#                               as a full commit id, a checkout of exactly that
+#                               commit without local changes, and a build
+#                               directory that was never used with any
 #   -D SOURCE_DATE_EPOCH=<n>    timestamp of every archive entry; default: the
 #                               SOURCE_DATE_EPOCH environment variable, else the
 #                               commit time. A release always has the commit time
@@ -117,8 +118,16 @@ if(RELEASE)
   if(NOT is_commit)
     fail("a release needs -D SOURCE_REVISION=<full commit id>, not '${SOURCE_REVISION}'")
   endif()
+  if(EXISTS "${BUILD_DIR}/${FAULTHEX_LOCAL_CHANGES_NOTE}")
+    file(READ "${BUILD_DIR}/${FAULTHEX_LOCAL_CHANGES_NOTE}" changes)
+    fail("${BUILD_DIR} was used while the sources had local changes; make the release in a new build directory\n${changes}")
+  endif()
   if(NOT tree_revision STREQUAL SOURCE_REVISION)
     fail("a release of ${SOURCE_REVISION} cannot be made from ${tree_revision}")
+  endif()
+  faulthex_local_changes(changes "${SOURCE_DIR}")
+  if(NOT changes STREQUAL "")
+    fail("a release cannot be made with files that are not in the commit\n${changes}")
   endif()
 endif()
 

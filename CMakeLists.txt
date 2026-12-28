@@ -146,6 +146,8 @@ endif()
 # from git (cmake/FaultHexSourceRevision.cmake). Sources without .git have to
 # be told, or the revision is `unknown`.
 set(FAULTHEX_SOURCE_REVISION "" CACHE STRING "Full commit id of sources without .git")
+include(FaultHexSourceRevision)
+faulthex_note_local_changes("${PROJECT_SOURCE_DIR}" "${PROJECT_BINARY_DIR}")
 
 add_subdirectory(src)
 

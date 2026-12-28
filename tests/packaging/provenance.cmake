@@ -75,6 +75,12 @@ refuse_kit("a release without a revision" "a release needs -D SOURCE_REVISION" -
 refuse_kit("a release of the test suite's kit" "a release needs -D SOURCE_REVISION" -DRELEASE=ON -DSOURCE_REVISION=ctest)
 refuse_kit("a release of another commit" "cannot be made from" -DRELEASE=ON -DSOURCE_REVISION=${zeros})
 
+stand_in(package "")
+file(WRITE "${stand_in_dir}/faulthex-local-changes.txt" " M src/cli/main.cpp\n")
+refuse_kit("a release from a build of changed sources" "was used while the sources had local changes"
+  -DRELEASE=ON -DSOURCE_REVISION=${zeros})
+expect_ok("a developer's kit from there" ${package} -DSOURCE_REVISION=ctest -P "${package_script}")
+
 stand_in(package "file(APPEND \"\${kit}/${exe}\" \"x\")")
 refuse_kit("an executable changed after the build" "is not the executable this build linked" -DSOURCE_REVISION=ctest)
 stand_in(package "file(REMOVE \"\${kit}/${exe}\")")

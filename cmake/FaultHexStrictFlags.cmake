@@ -69,6 +69,8 @@ function(faulthex_add_target_defaults target)
   if(FAULTHEX_QUICKFIX_HEADER_TARGETS)
     add_dependencies(${target} ${FAULTHEX_QUICKFIX_HEADER_TARGETS})
   endif()
+  # Before anything of FaultHex's own is compiled (src/CMakeLists.txt).
+  add_dependencies(${target} faulthex_source_revision)
   set_target_properties(${target} PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON

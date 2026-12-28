@@ -38,13 +38,13 @@ set(_faulthex_revision_dir "${PROJECT_BINARY_DIR}/generated")
 add_custom_target(faulthex_source_revision
   COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
     "-DHEADER=${_faulthex_revision_dir}/faulthex_source_revision.hpp"
+    "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
     "-DGIVEN=${FAULTHEX_SOURCE_REVISION}"
     -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexSourceRevision.cmake"
   BYPRODUCTS "${_faulthex_revision_dir}/faulthex_source_revision.hpp"
   COMMENT "Reading the source revision"
   VERBATIM
 )
-add_dependencies(faulthex_build_info faulthex_source_revision)
 target_include_directories(faulthex_build_info PRIVATE "${_faulthex_revision_dir}")
 
 # After faulthex::build_info: the experiment stamps every manifest with the
