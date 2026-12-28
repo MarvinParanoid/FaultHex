@@ -101,9 +101,11 @@ def test_the_book_cannot_be_changed(book):
     ("error connection_lost", "reason: connection_lost")])
 @pytest.mark.parametrize("read", [lambda r: r.order("o1"), lambda r: r.orders], ids=["order", "orders"])
 def test_no_book_of_an_unexpected_outcome(book, verdict, message, read):
-    with pytest.raises(ScenarioError, match=message):
+    with pytest.raises(ScenarioError):  # the end of the block fails too
         with book(an_order(), verdict=verdict) as broker:
-            read(broker.wait())
+            result = broker.wait()
+            with pytest.raises(ScenarioError, match=message):
+                read(result)
 
 
 @pytest.mark.parametrize("verdict, accept", [
