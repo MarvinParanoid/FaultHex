@@ -21,8 +21,11 @@ def assert_same_order(order, book):
         [(t.cl_ord_id, t.qty, t.px) for t in book.trades])
 
 
-@pytest.mark.parametrize("scenario", ["filled", "partial-then-filled", "partial-then-canceled", "rejected"])
+@pytest.mark.parametrize("scenario", ["filled", "partial-then-filled", "partial-then-canceled", "rejected",
+                                      "duplicate-partial-fill"])
 def test_one_order(faulthex, scenario):
+    """duplicate-partial-fill sends one fill twice: the broker's book has it once,
+    and so must the application."""
     broker = faulthex(SCENARIOS / f"{scenario}.json")
     order = buy(broker, "100")
     assert_same_order(order, broker.wait().order("o1"))  # order() requires the PASS

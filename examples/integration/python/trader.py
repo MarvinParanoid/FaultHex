@@ -41,6 +41,7 @@ class Trader(AsyncFIXClient):
                          journaler=Journaler(None), host=host, port=port, heartbeat_period=30)
         self._orders, self._logged_on = defaultdict(Order), asyncio.Event()
         self._aliases = {}  # the ClOrdID of a cancel or replace -> the order's own
+        self._booked = set()  # the ExecIDs of the reports already booked
         self._changed = asyncio.Condition()
 
     async def __aenter__(self):
@@ -109,6 +110,11 @@ class Trader(AsyncFIXClient):
         if msg.msg_type != FMsg.EXECUTIONREPORT:
             return
         async with self._changed:
+            # ExecID names the report. One that arrives again is not a new
+            # execution or a new status: it was booked the first time.
+            if msg[FTag.ExecID] in self._booked:
+                return
+            self._booked.add(msg[FTag.ExecID])
             order_id = msg[FTag.ClOrdID]
             order = self._orders[self._aliases.get(order_id, order_id)]
             if msg[FTag.ExecType] == TRADE:
