@@ -253,3 +253,104 @@ TEST_CASE("interactive steps: a pinned replace is walked before the run", "[m1.2
   INFO(dump(pinned));
   CHECK(pinned.ok());
 }
+
+// ---------------------------------------------------------------------------
+// REL-B.1 W02 -- an empty observation window with the broker's Logout
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The W02 warnings of a load: there is one, on `$.end`, or none.
+std::size_t empty_window_warnings(const LoadResult &r) {
+  return static_cast<std::size_t>(std::ranges::count_if(r.diagnostics, [](const Diagnostic &d) {
+    return d.severity == kWarning && d.path == "$.end"
+        && d.message.starts_with("after_last_step_ms is 0 and logout is broker");
+  }));
+}
+
+std::string with_end(std::string_view end, std::string_view steps = R"({"ack":{}},{"trade":{"qty":"rest","px":"1.00"}})",
+                     std::string_view more_scripts = "") {
+  return std::format(R"({{"schema":"faulthex.scenario/1","name":"w02","orders":[
+    {{"id":"o1","match":{{"side":"buy"}},"steps":[{}]}}{}]{}}})",
+                     steps, more_scripts, end.empty() ? "" : std::format(R"(,"end":{})", end));
+}
+
+} // namespace
+
+TEST_CASE("W02: an explicit 0 with the broker's Logout is warned about, once", "[relb1][w02][scenario]") {
+  for (const auto *end : {R"({"after_last_step_ms":0,"logout":"broker"})", R"({"after_last_step_ms":0})"}) {
+    CAPTURE(end);
+    const auto r = parse_scenario(with_end(end));
+    INFO(dump(r));
+    CHECK(r.ok()); // valid: a warning alone refuses nothing
+    CHECK(r.errors() == 0);
+    CHECK(empty_window_warnings(r) == 1);
+    CHECK(r.warnings() == 1);
+    const auto &d = *std::ranges::find_if(r.diagnostics, [](const Diagnostic &x) { return x.path == "$.end"; });
+    CHECK(d.message.find("may not be observed") != std::string::npos);
+    CHECK(d.hint.find("await_initiator") != std::string::npos);
+  }
+}
+
+TEST_CASE("W02: no warning without both an explicit 0 and the broker's Logout", "[relb1][w02][scenario]") {
+  for (const auto *end : {R"({"after_last_step_ms":0,"logout":"await_initiator"})", // V02, fast-ci's choice
+                          R"({"after_last_step_ms":1,"logout":"broker"})",          // V03
+                          R"({"after_last_step_ms":200})",                          // V03, default Logout
+                          R"({"after_last_step_ms":1,"logout":"await_initiator"})", // V04
+                          R"({"logout":"broker"})",                                 // V05: the default window
+                          R"({})", ""}) {
+    CAPTURE(end);
+    const auto r = parse_scenario(with_end(end));
+    INFO(dump(r));
+    CHECK(r.ok());
+    CHECK(r.warnings() == 0);
+  }
+}
+
+TEST_CASE("W02: an invalid end is an error, not also the warning", "[relb1][w02][scenario]") {
+  for (const auto *end : {R"({"after_last_step_ms":-1,"logout":"broker"})", // V11
+                          R"({"after_last_step_ms":0,"logout":"later"})",
+                          R"({"after_last_step_ms":"0","logout":"broker"})"}) {
+    CAPTURE(end);
+    const auto r = parse_scenario(with_end(end));
+    INFO(dump(r));
+    CHECK_FALSE(r.ok());
+    CHECK(empty_window_warnings(r) == 0);
+  }
+}
+
+TEST_CASE("W02: one warning per scenario, whatever its steps and scripts", "[relb1][w02][scenario]") {
+  const auto *end = R"({"after_last_step_ms":0,"logout":"broker"})";
+  const std::vector<std::string> texts{
+      with_end(end, R"({"ack":{}},{"hold":{}})"),                                                            // V08
+      with_end(end, R"({"ack":{}},{"expect":{"request":"cancel","within_ms":1000}},{"accept_cancel":{}})"),  // V09
+      with_end(end, R"({"ack":{}},{"trade":{"qty":"40","px":"1.00"},"label":"f"},{"repeat_report":{"step":"f"}},{"trade":{"qty":"rest","px":"1.00"}})"), // V10
+      with_end(end, R"({"ack":{}},{"trade":{"qty":"rest","px":"1.00"}})",
+               R"(,{"id":"o2","match":{"side":"sell"},"steps":[{"ack":{}},{"trade":{"qty":"rest","px":"1.00"}}]})"), // V12
+  };
+  for (const auto &text : texts) {
+    CAPTURE(text);
+    const auto r = parse_scenario(text);
+    INFO(dump(r));
+    CHECK(r.ok());
+    CHECK(empty_window_warnings(r) == 1);
+    // V13: loading it again says the same, once.
+    CHECK(empty_window_warnings(parse_scenario(text)) == 1);
+  }
+}
+
+TEST_CASE("W02: no shipped scenario is warned about", "[relb1][w02][scenario]") {
+  const auto dir = std::filesystem::path{FAULTHEX_SOURCE_DIR} / "examples" / "scenarios";
+  std::size_t n = 0;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.path().filename() == "serve-scenario.json") {
+      continue; // the configuration, not a scenario
+    }
+    ++n;
+    const auto loaded = load_scenario(entry.path());
+    INFO(entry.path().filename().string() << "\n" << dump(loaded.result));
+    CHECK(loaded.result.ok());
+    CHECK(empty_window_warnings(loaded.result) == 0);
+  }
+  CHECK(n == 22);
+}

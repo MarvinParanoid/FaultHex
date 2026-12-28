@@ -1189,11 +1189,25 @@ LoadResult parse_scenario(std::string_view text, const ScenarioLimits &limits) {
           s.after_last_step_ms = *ms;
         }
       }
+      bool logout_read = true;
       if (end.contains("logout")) {
         if (const auto l = choice<EndLogout>(c, end["logout"], "$.end.logout",
                                              {{"broker", EndLogout::broker}, {"await_initiator", EndLogout::await_initiator}})) {
           s.logout = *l;
+        } else {
+          logout_read = false;
         }
+      }
+      // W02: a valid choice, and the right one for a client that does not
+      // wait for anything after the last step. Said once, for a 0 written in
+      // the file: the default window is one second.
+      if (end.contains("after_last_step_ms") && s.after_last_step_ms == 0 && logout_read &&
+          s.logout == EndLogout::broker) {
+        c.warning("$.end",
+                  "after_last_step_ms is 0 and logout is broker: the broker may begin its Logout as soon as "
+                  "the last step is done, so a request your client sends after that may not be observed",
+                  "if your test depends on something the client does later, set after_last_step_ms long "
+                  "enough to cover it, or use \"logout\": \"await_initiator\"");
       }
     }
   }
