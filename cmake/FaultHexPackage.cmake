@@ -378,10 +378,13 @@ if(FORMAT STREQUAL "tar.gz")
     fail("gzip failed: ${err}")
   endif()
 else()
+  # As a date: `cmake -E tar` takes @<seconds> only from CMake 4 on.
+  set(ENV{SOURCE_DATE_EPOCH} "${SOURCE_DATE_EPOCH}")
+  string(TIMESTAMP date "%Y-%m-%d %H:%M:%S UTC" UTC)
   set(entries ${staged})
   list(TRANSFORM entries PREPEND "${kit_name}/")
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip "--mtime=@${SOURCE_DATE_EPOCH}" -- ${entries}
+    COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip "--mtime=${date}" -- ${entries}
     WORKING_DIRECTORY "${stage}" RESULT_VARIABLE rc ERROR_VARIABLE err)
   if(NOT rc EQUAL 0)
     fail("zip failed: ${err}")
