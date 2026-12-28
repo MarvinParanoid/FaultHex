@@ -239,6 +239,49 @@ client that sends a request after the last scripted step and waits for the
 answer needs `"logout": "await_initiator"`. Adding sleeps or a longer window
 instead only moves the race.
 
+### The observation window
+
+- **When it starts.** When every script has settled: completed, stopped at a
+  failed expectation, or holding. `events.jsonl` records `scenario_settled`
+  with the window's length. A `hold` settles its script at once, so it keeps
+  the order working for the window and no longer; it does not keep the
+  session open.
+- **When it ends.** After `after_last_step_ms`, with
+  `observation_window_elapsed`. Then the broker logs out (`"logout":
+  "broker"`), or waits up to `timeouts_seconds.logout` for your client's
+  Logout (`"await_initiator"`).
+- **What it covers.** Requests that arrive inside it are answered by the
+  usual rules and recorded. A new order no script takes, or a message the
+  scenario does not handle, also adds a warning to `summary.json`, so a test
+  that calls `require_no_warnings` / `RequireNoWarnings` fails on it. This is
+  how to watch for something your client should *not* do after the last step:
+  give the window enough time for it, and require no warnings.
+- **A window of 0 with `"logout": "broker"`.** The broker may start its
+  Logout right after the last step, so what your client sends later may be
+  neither answered nor recorded. The run's verdict does not change for that.
+  `faulthex scenario validate` warns about this combination. It is still a
+  valid scenario, and with an `expect` or `await_initiator` the window does not
+  matter.
+- **Did the window cover what you test?** Compare the time of
+  `scenario_settled` plus the window with the time of your client's request in
+  `events.jsonl`, or look for the request in `summary.json`: `requests`,
+  `unmatched_orders` or `unexpected`, depending on what the scenario made of
+  it. A request the broker never received is in none of them, whatever your
+  client did.
+
+To require something your client does some time after a report, put it in the
+script, where a missing request is a FAIL, and not in the window. A client that
+must cancel a partial fill within five seconds:
+
+```json
+{ "id": "o1",
+  "steps": [
+    { "ack": {} },
+    { "trade": { "qty": "40", "px": "100.00" } },
+    { "expect": { "request": "cancel", "within_ms": 5000 } },
+    { "accept_cancel": {} }
+  ] }
+```
 
 How long a whole run takes also depends on the client: some FIX engines act on
 a one-second timer of their own, and then `fast-ci.json` saves less.
