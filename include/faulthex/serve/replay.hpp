@@ -30,7 +30,7 @@ enum class RepeatState : std::uint8_t {
 struct RepeatObservation {
   bool engine_accepted{};     ///< sendToTarget returned true
   bool logged_on_before{};
-  bool logged_on_after{};
+  bool logged_on_after{};     ///< while toApp saw this repeat (fixtures::logged_on_at_hand_off)
   bool observed{};            ///< toApp saw it on the sending thread
   std::size_t session_ordinal{};
   std::uint64_t msg_seq_num{};

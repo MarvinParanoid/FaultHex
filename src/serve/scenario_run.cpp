@@ -789,7 +789,7 @@ void ScenarioRun::refuse_unbound(fixtures::BrokerEngine &engine, const fixtures:
   }
   const bool before = engine.logged_on();
   const auto sent = engine.refuse(answer);
-  const auto hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  const auto hand_off = classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent));
   note("order_refused", {{"code", code},
                          {"form", answer.form == fixtures::OrderRefusal::Form::execution_report
                                       ? "execution_report_rejected"
@@ -1100,7 +1100,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   const bool before = engine.logged_on();
   script.handoff = ScriptRun::HandOffMark{.started = Clock::now(), .step = script.next};
   const auto sent = engine.send_report_observed(*report, script.referenced.at(script.next));
-  record.hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  record.hand_off = classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent));
   if (sent) {
     record.receipt = *sent;
     record.sent_report = *report;
@@ -1200,7 +1200,7 @@ void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::
   } else {
     const bool before = engine.logged_on();
     const auto sent = engine.send_cancel_reject_observed(reject, false);
-    event["hand_off"] = to_string(classify_hand_off(sent.has_value(), before, engine.logged_on()));
+    event["hand_off"] = to_string(classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent)));
     if (!sent) {
       error = sent.error();
     } else {
@@ -1393,7 +1393,7 @@ HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::opt
     scripts_[*script].handoff = ScriptRun::HandOffMark{.started = Clock::now(), .step = step};
   }
   const auto sent = engine.send_cancel_reject_observed(reject, retain);
-  const auto hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  const auto hand_off = classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent));
   last_cancel_reject_ = reject;
   if (sent) {
     last_cancel_reject_receipt_ = *sent;
@@ -1516,7 +1516,8 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
     const auto sent = engine.refuse(bmr);
     record.answer = "business_message_reject";
     record.text = routing.text;
-    record.hand_off = std::string{to_string(classify_hand_off(sent.has_value(), before, engine.logged_on()))};
+    record.hand_off =
+        std::string{to_string(classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent)))};
     classify_input("fix_violation", record.event_id, "a limit replace without Price (44)");
     note("business_message_reject_sent", {{"ref_msg_type", "G"}, {"reason", 5}, {"text", routing.text},
                                           {"hand_off", record.hand_off}});
@@ -1942,7 +1943,7 @@ void ScenarioRun::repeat_step(fixtures::BrokerEngine &engine, std::size_t i, con
 
   const bool before = engine.logged_on();
   const auto sent = engine.replay(*first.retained, fixtures::ReplayOptions{.poss_resend = step.poss_resend});
-  const bool after = engine.logged_on();
+  const bool after = fixtures::logged_on_at_hand_off(sent);
   RepeatObservation seen{.engine_accepted = sent.has_value(),
                          .logged_on_before = before,
                          .logged_on_after = after,

@@ -219,10 +219,25 @@ struct SendReceipt {
   std::size_t session_ordinal{}; ///< the accepted session it was sent in
   std::uint64_t msg_seq_num{};   ///< 34, as QuickFIX assigned it
   std::string msg_type;          ///< 35
+  /// M1.3-B.1: whether the engine was logged on when toApp saw this message.
+  /// QuickFIX calls toApp inside Session::sendRaw, under the session mutex it
+  /// keeps until it has written the message (or only stored it, when it is
+  /// not logged on); the engine's logon state changes only in onLogout, which
+  /// QuickFIX calls under that same mutex. So this is the state the message
+  /// was handed over in, and a Logout processed once the call has returned
+  /// does not change it. Still not a claim of delivery.
+  bool logged_on{};
   /// A copy of the message as it was handed over, kept for replay; set only
   /// when the send asked for it.
   std::optional<std::size_t> retained;
 };
+
+/// M1.3-B.1: "logged on after" for the hand-off classification of one send:
+/// true only when the send succeeded and toApp saw this very message, on the
+/// sending thread, while the engine was logged on. A logon state read once
+/// the send call has returned can already reflect a Logout the initiator sent
+/// in answer to this message, and is not used.
+[[nodiscard]] bool logged_on_at_hand_off(const std::expected<SendReceipt, std::string> &sent) noexcept;
 
 /// M1.3: how a retained message is sent again (Application Replay). It
 /// always goes out as a new application message -- a new MsgSeqNum and
@@ -375,9 +390,10 @@ public:
   /// Accepts the order received so far and sends its acknowledgement. Under
   /// the run session policy, only the first order of the run's first
   /// session, carrying neither PossDupFlag nor PossResend, can be accepted.
-  [[nodiscard]] std::expected<void, std::string> acknowledge();
-  /// Records one execution and sends its report.
-  [[nodiscard]] std::expected<void, std::string>
+  /// The receipt is what toApp saw of the acknowledgement (SendReceipt).
+  [[nodiscard]] std::expected<SendReceipt, std::string> acknowledge();
+  /// Records one execution and sends its report, with its receipt.
+  [[nodiscard]] std::expected<SendReceipt, std::string>
   fill(std::string exec_id, model::Quantity last_qty, model::Price last_px);
 
   /// Sends an already-issued report again as a new application message.
@@ -395,11 +411,11 @@ public:
   /// Sends the answer to an order the broker refuses. The ledger is not
   /// touched. Success means the FIX engine took the message for the
   /// session, as for every other send here; it says nothing of delivery.
-  [[nodiscard]] std::expected<void, std::string> refuse(const OrderRefusal &refusal);
+  [[nodiscard]] std::expected<SendReceipt, std::string> refuse(const OrderRefusal &refusal);
 
   /// Sends a report built elsewhere (the scenario runner's ReportFactory).
   /// The engine's own ledger is not involved.
-  [[nodiscard]] std::expected<void, std::string> send_report(const model::ExecutionReport &report) {
+  [[nodiscard]] std::expected<SendReceipt, std::string> send_report(const model::ExecutionReport &report) {
     return send(report);
   }
   /// Sends an OrderCancelReject. The ledger is not touched.
@@ -498,7 +514,7 @@ public:
 
 private:
   struct Impl;
-  [[nodiscard]] std::expected<void, std::string> send(const model::ExecutionReport &report);
+  [[nodiscard]] std::expected<SendReceipt, std::string> send(const model::ExecutionReport &report);
   /// M1.3: hands `message` to the session and returns what toApp saw of it
   /// on this thread; `replay` names the retained message it must match.
   [[nodiscard]] std::expected<SendReceipt, std::string> send_watched(FIX::Message &message, bool retain,

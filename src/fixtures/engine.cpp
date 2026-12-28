@@ -304,7 +304,7 @@ ArrivalObservation BrokerEngine::arrivals() const {
   return with_lock([this] { return arrivals_; });
 }
 
-std::expected<void, std::string> BrokerEngine::acknowledge() {
+std::expected<SendReceipt, std::string> BrokerEngine::acknowledge() {
   const auto order = received_order();
   if (!order) {
     return std::unexpected("no order has been received");
@@ -332,7 +332,7 @@ std::expected<void, std::string> BrokerEngine::acknowledge() {
   return send(*ack);
 }
 
-std::expected<void, std::string>
+std::expected<SendReceipt, std::string>
 BrokerEngine::fill(std::string exec_id, model::Quantity last_qty, model::Price last_px) {
   const auto trade = ledger_.record_trade(std::move(exec_id), last_qty, last_px);
   if (!trade) {
@@ -348,10 +348,13 @@ std::expected<void, std::string> BrokerEngine::repeat(const std::string &exec_id
     return std::unexpected(
         std::format("{}: {}", to_string(report.error().kind), report.error().detail));
   }
-  return send(*report);
+  if (const auto sent = send(*report); !sent) {
+    return std::unexpected(sent.error());
+  }
+  return {};
 }
 
-std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusal) {
+std::expected<SendReceipt, std::string> BrokerEngine::refuse(const OrderRefusal &refusal) {
   const auto session = with_lock([&] { return session_; });
   if (!session) {
     return std::unexpected("no session has been created");
@@ -388,11 +391,7 @@ std::expected<void, std::string> BrokerEngine::refuse(const OrderRefusal &refusa
     reject.setField(FIX::FIELD::Text, refusal.text);
     message = reject;
   }
-  with_lock([this] { return counters_.app_messages_requested += 1; });
-  if (!FIX::Session::sendToTarget(message, *session)) {
-    return std::unexpected("sendToTarget refused the refusal");
-  }
-  return {};
+  return send_watched(message, false, std::nullopt, false, "the refusal");
 }
 
 namespace {
@@ -579,7 +578,7 @@ std::string BrokerEngine::retained_mismatch(std::size_t retained, const CancelRe
   });
 }
 
-std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport &report) {
+std::expected<SendReceipt, std::string> BrokerEngine::send(const model::ExecutionReport &report) {
   const auto session = with_lock([&] { return session_; });
   if (!session) {
     return std::unexpected("no session has been created");
@@ -590,15 +589,15 @@ std::expected<void, std::string> BrokerEngine::send(const model::ExecutionReport
   if (!mapped) {
     return std::unexpected(std::format("ExecID {}: {}", report.exec_id, mapped.error()));
   }
-  auto &message = *mapped;
-  with_lock([this] { return counters_.app_messages_requested += 1; });
   // A false return means the message was not handed to the session at all.
   // The specification is explicit that this is an ERROR, not a fault that
-  // happens to look like the one under test.
-  if (!FIX::Session::sendToTarget(message, *session)) {
-    return std::unexpected(std::format("sendToTarget refused ExecID {}", report.exec_id));
-  }
-  return {};
+  // happens to look like the one under test. send_watched counts the request
+  // and returns what toApp saw of this very message.
+  return send_watched(*mapped, false, std::nullopt, false, std::format("ExecID {}", report.exec_id));
+}
+
+bool logged_on_at_hand_off(const std::expected<SendReceipt, std::string> &sent) noexcept {
+  return sent.has_value() && sent->observed && sent->logged_on;
 }
 
 bool BrokerEngine::wait_logon(std::chrono::milliseconds timeout) const {
@@ -989,6 +988,7 @@ void BrokerEngine::toApp(FIX::Message &message, const FIX::SessionID &) EXCEPT(F
                                   .session_ordinal = counters_.logons,
                                   .msg_seq_num = seq_num_of(message),
                                   .msg_type = msg_type_of(message),
+                                  .logged_on = logged_on_,
                                   .retained = std::nullopt};
     if (capture.retain) {
       capture.receipt.retained = impl_->retained.size();

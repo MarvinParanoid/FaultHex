@@ -228,7 +228,7 @@ private:
   /// Records what became of one mandatory report; true only if it was
   /// handed to a logged-on session.
   bool hand_off(const fixtures::BrokerEngine &engine, HandOff result,
-                const std::expected<void, std::string> &sent, const std::string &exec_id,
+                const std::expected<fixtures::SendReceipt, std::string> &sent, const std::string &exec_id,
                 std::string_view what, std::uint64_t &event_id, std::string &error);
   [[nodiscard]] std::vector<std::string> warnings(Status status, const fixtures::EngineCounters &counters) const;
 
@@ -432,7 +432,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
   // one failed is read back from the ledger.
   const bool before_ack = engine.logged_on();
   const auto acked = engine.acknowledge();
-  const bool after_ack = engine.logged_on();
+  const bool after_ack = fixtures::logged_on_at_hand_off(acked);
   const auto after_accept = engine.snapshot();
   seen_.order_accepted = after_accept.order_accepted;
   if (!seen_.order_accepted) {
@@ -466,7 +466,7 @@ void Run::handle_order(fixtures::BrokerEngine &engine) {
   const auto plan = planned_fill(options_.config.profile, *first.order);
   const bool before_fill = engine.logged_on();
   const auto filled = engine.fill(fill_exec_id_, plan.qty, plan.price);
-  const bool after_fill_on = engine.logged_on();
+  const bool after_fill_on = fixtures::logged_on_at_hand_off(filled);
   const auto after_fill = engine.snapshot();
   seen_.fill_recorded = after_fill.order_status == model::OrdStatus::Filled;
   if (seen_.fill_recorded) {
@@ -504,7 +504,7 @@ void Run::refuse_order(fixtures::BrokerEngine &engine) {
   const bool er = answer.form == fixtures::OrderRefusal::Form::execution_report;
   const bool before = engine.logged_on();
   const auto sent = engine.refuse(answer);
-  const bool after_send = engine.logged_on();
+  const bool after_send = fixtures::logged_on_at_hand_off(sent);
   seen_.refusal_hand_off = classify_hand_off(sent.has_value(), before, after_send);
 
   json event{{"form", er ? "execution_report_rejected" : "business_message_reject"},
@@ -547,7 +547,7 @@ void Run::refuse_order(fixtures::BrokerEngine &engine) {
 }
 
 bool Run::hand_off(const fixtures::BrokerEngine &engine, HandOff result,
-                   const std::expected<void, std::string> &sent, const std::string &exec_id,
+                   const std::expected<fixtures::SendReceipt, std::string> &sent, const std::string &exec_id,
                    std::string_view what, std::uint64_t &event_id, std::string &error) {
   switch (result) {
   case HandOff::handed_to_session:
