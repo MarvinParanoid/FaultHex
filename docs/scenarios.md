@@ -100,7 +100,7 @@ The files' own `description` gives the quantities and prices.
 There is no example file for an expiry; the step is
 [`{ "expire": {} }`](#steps), in the place of `cancel`.
 
-Seven more, already set up for automated tests, are in the repository with
+Nine more, already set up for automated tests, are in the repository with
 [complete Go and Python tests](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
 
 ## The file
@@ -755,12 +755,12 @@ fill, MsgSeqNum 3) sent as MsgSeqNum 4 under the same ExecID:
   "avg_px": "100.600000",
   "executions": 2,
   "trades": [
-    { "event_id": 11, "exec_id": "SIM-EXEC-20261228054345522-2", "px": "100.00", "qty": 40 },
-    { "event_id": 13, "exec_id": "SIM-EXEC-20261228054345522-3", "px": "101.00", "qty": 60 }
+    { "cl_ord_id": "SYN-E-D1", "event_id": 11, "exec_id": "SIM-EXEC-20261228171242959-2", "px": "100.00", "qty": 40 },
+    { "cl_ord_id": "SYN-E-D1", "event_id": 13, "exec_id": "SIM-EXEC-20261228171242959-3", "px": "101.00", "qty": 60 }
   ],
   "repeats": [
     { "step": 2, "label": "", "state": "sent", "msg_type": "8",
-      "exec_id": "SIM-EXEC-20261228054345522-2", "poss_resend": false,
+      "exec_id": "SIM-EXEC-20261228171242959-2", "poss_resend": false,
       "msg_seq_num": 4, "event_id": 12,
       "source_step": 1, "source_label": "fill1", "source_action": "trade",
       "source_msg_seq_num": 3, "source_event_id": 11 }
@@ -788,6 +788,11 @@ fill, MsgSeqNum 3) sent as MsgSeqNum 4 under the same ExecID:
 | `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest @ 101.00 | a limit buy for 100 at 101.00 | Filled 100 at an average of 100.6, two executions; not 140 at 100.428571 |
 | `stale-cancel-reject-then-client-cancel.json` | refuses your cancel; while your replace is Pending Replace, sends that refusal again; confirms the replace; waits for a cancel | a limit buy for 100 at 100.00 (X), a cancel (Y), a replace to 101.00 (W), then a cancel | the order is held under W at 101.00 after Replaced; your last cancel names W in OrigClOrdID (41). A cancel that names X fails the run |
 
+`stale-cancel-reject-then-client-cancel.json` waits up to 10 seconds for each
+of your three requests, so a run can take about 31 seconds. The `scenario`
+timeout of `serve-scenario.json` (600) and the helpers' default (60 seconds)
+allow for that; a timeout of your own must be above 31 seconds.
+
 In a test with the pytest helper, `connect`, `buy` and `wait_done` standing for
 your application's own code, as in the [helper's
 example](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/python/README.md):
@@ -799,7 +804,7 @@ from decimal import Decimal
 def test_a_repeated_fill_is_booked_once(faulthex):
     broker = faulthex("scenarios/duplicate-partial-fill.json")
     with connect(broker.host, broker.port, broker.initiator, broker.broker_comp_id) as app:
-        app.buy("A1", "SYNX", "100", limit="100.00")
+        app.buy("A1", "SYNX", "100", limit="101.00")
         order = app.wait_done("A1")
 
     # Your application's books: the test.

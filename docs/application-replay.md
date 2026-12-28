@@ -62,10 +62,19 @@ to the JSON can leave you with an old `ok (cached)`.
 
 ```text
 === RUN   TestRepeatedFillIsBookedOnce
-    repeat_test.go:34: broker verdict: PASS
---- PASS: TestRepeatedFillIsBookedOnce (0.72s)
+    repeat_test.go:36: FaultHex scenario: PASS
+    repeat_test.go:38: Application assertion: PASS, its books are the broker's:
+                      broker                     application
+          OrdStatus   2                          2
+          ClOrdID     A1                         A1
+          CumQty      100                        100
+          AvgPx       100.600000                 100.600000
+          executions  2                          2
+          notional    10060.00                   10060.00
+          trades      A1 40@100.00 A1 60@101.00  A1 40@100.00 A1 60@101.00
+--- PASS: TestRepeatedFillIsBookedOnce (0.99s)
 PASS
-ok  	example.com/trader	0.724s
+ok  	example.com/trader	0.991s
 ```
 
 The application skips a report whose ExecID it has already booked
@@ -89,35 +98,57 @@ DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 
 ```text
 === RUN   TestRepeatedFillIsBookedOnce
-    repeat_test.go:34: broker verdict: PASS
-    repeat_test.go:38: the application's books differ from what the broker executed:
-                       broker      application
-          OrdStatus    2           2
-          CumQty       100         140
-          AvgPx        100.600000  100.428571
-          executions   2           3
-        evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-1545286397/run
-    faulthex.go:233: FaultHex scenario: PASS
+    repeat_test.go:36: FaultHex scenario: PASS
+    repeat_test.go:38: Application assertion: FAIL, its books differ from the broker's (*):
+                      broker                     application
+          OrdStatus   2                          2
+          ClOrdID     A1                         A1
+        * CumQty      100                        140
+        * AvgPx       100.600000                 100.428571
+        * executions  2                          3
+        * notional    10060.00                   14060.00
+        * trades      A1 40@100.00 A1 60@101.00  A1 40@100.00 A1 40@100.00 A1 60@101.00
+        evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-3566522528/run
+    faulthex.go:332: FaultHex scenario: PASS
           serve: the scenario completed (ended by initiator_logout)
           reason: initiator_logout
-          evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-1545286397/run
---- FAIL: TestRepeatedFillIsBookedOnce (0.61s)
+          evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-3566522528/run
+--- FAIL: TestRepeatedFillIsBookedOnce (0.58s)
 FAIL
-FAIL	example.com/trader	0.613s
+FAIL	example.com/trader	0.585s
 FAIL
 ```
 
 The broker's verdict is PASS: it did everything the scenario says. The test
-fails because the application's books do not match what the broker executed. FaultHex did
-not detect the double count. The test did, by comparing the two. `go test ./...`
+fails because the application's books do not match what the broker executed; the
+rows marked `*` differ, and the repeated `A1 40@100.00` shows where the extra 40
+came from. FaultHex did not detect the double count. The test did, by comparing the
+two. The defect is in this example application, switched on by `DOUBLE_COUNT=1`;
+it is not a defect of QuickFIX/Go. `go test ./...`
 without `DOUBLE_COUNT` runs this test with the others, and it passes.
 
-The test ([repeat_test.go](../examples/integration/go/repeat_test.go)) works
-the expected numbers out from the scenario, as above, and compares them with the
-application's order as decimals: status, quantity, average price, and the number
-of executions. To test your own client, keep the scenario and the expected
-numbers, and replace `connect`, `Buy` and `WaitDone` with your application's
-code.
+The test ([repeat_test.go](../examples/integration/go/repeat_test.go)) does
+two things:
+
+- It reads the broker's own book, `broker.Wait(t).Order(t, "o1")`, and compares
+  the application's order with it: status, ClOrdID, quantity, average price,
+  executions, notional and each trade. The broker's column above is that book,
+  not numbers written into the test. `Order` opens the book only after a PASS;
+  see [Comparing with the broker's book](../helpers/README.md#comparing-with-the-brokers-book).
+- It checks the book itself against the arithmetic of the scenario, worked out
+  by hand as above: 100 at 100.600000 in two trades, 10060.00 in all. Without
+  that check, the comparison would say nothing about whether the scenario does
+  what you meant.
+
+To test your own client, keep the scenario and the two checks, and replace
+`connect`, `Buy` and `WaitDone` with your application's code. The Python example
+runs the same scenario against the book in
+[test_broker_book.py](../examples/integration/python/test_broker_book.py), with
+`result.order("o1")`.
+
+Skipping a known ExecID is the right answer to this duplicate, not a complete
+recipe for a production order book: corrections, trade cancels (ExecType H)
+and status reports need logic of their own.
 
 ## Understand the broker evidence
 
@@ -130,12 +161,12 @@ A failed test keeps its run directory, the `evidence:` line above.
 "avg_px": "100.600000",
 "executions": 2,
 "trades": [
-  { "event_id": 11, "exec_id": "SIM-EXEC-20261228054853401-2", "px": "100.00", "qty": 40 },
-  { "event_id": 13, "exec_id": "SIM-EXEC-20261228054853401-3", "px": "101.00", "qty": 60 }
+  { "cl_ord_id": "A1", "event_id": 11, "exec_id": "SIM-EXEC-20261228171120426-2", "px": "100.00", "qty": 40 },
+  { "cl_ord_id": "A1", "event_id": 13, "exec_id": "SIM-EXEC-20261228171120426-3", "px": "101.00", "qty": 60 }
 ],
 "repeats": [
   { "step": 2, "label": "", "state": "sent", "msg_type": "8",
-    "exec_id": "SIM-EXEC-20261228054853401-2", "poss_resend": false,
+    "exec_id": "SIM-EXEC-20261228171120426-2", "poss_resend": false,
     "msg_seq_num": 4, "event_id": 12,
     "source_step": 1, "source_label": "fill1", "source_action": "trade",
     "source_msg_seq_num": 3, "source_event_id": 11 }

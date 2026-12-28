@@ -139,19 +139,37 @@ What does your client do when it receives a fill twice? One more step sends the
 ```
 
 The broker still executes 100 at 100.6, and its run is a PASS. A client that
-books the repeat holds 140 at 100.428571, and only your test can see that:
+books the repeat holds 140 at 100.428571, and only your test can see that. The Go
+example shows both, once FaultHex is built ([Install](#install)) and Go 1.23 or
+later is at hand:
 
-```text
-the application's books differ from what the broker executed:
-               broker      application
-  OrdStatus    2           2
-  CumQty       100         140
-  AvgPx        100.600000  100.428571
-  executions   2           3
+```bash
+cd examples/integration/go
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .                 # books it once: ok
+DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .  # books it twice: FAIL
 ```
 
-[Application replay](docs/application-replay.md) runs this test, with the Go
-example, and shows where to look in the evidence.
+`DOUBLE_COUNT=1` switches on a deliberate defect in the example application. The
+second command fails, exit code 1, while the broker's verdict stays PASS:
+
+```text
+    repeat_test.go:36: FaultHex scenario: PASS
+    repeat_test.go:38: Application assertion: FAIL, its books differ from the broker's (*):
+                      broker                     application
+          OrdStatus   2                          2
+          ClOrdID     A1                         A1
+        * CumQty      100                        140
+        * AvgPx       100.600000                 100.428571
+        * executions  2                          3
+        * notional    10060.00                   14060.00
+        * trades      A1 40@100.00 A1 60@101.00  A1 40@100.00 A1 40@100.00 A1 60@101.00
+        evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-3566522528/run
+```
+
+The broker's column is FaultHex's own book of the run, read by the test.
+[Application replay](docs/application-replay.md) walks through the test and the
+evidence. This is not `faulthex demo duplicate`, which needs no client of yours:
+there FaultHex's built-in client books 80 instead of 40 ([Two modes](#two-modes)).
 
 ## Install
 
@@ -182,7 +200,7 @@ Check that it works; no FIX client is needed for this:
 the tests of a small QuickFIX/Go application against it:
 
 ```bash
-(cd examples/integration/go && go test -v ./...)
+(cd examples/integration/go && go test -count=1 -v ./...)
 ```
 
 ## Use it

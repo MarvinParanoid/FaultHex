@@ -10,7 +10,7 @@ the repository:
 
 ```bash
 # Go 1.23+
-(cd examples/integration/go && go test ./...)
+(cd examples/integration/go && go test -count=1 ./...)
 
 # Python 3.11+
 python3 -m venv ~/faulthex-venv
@@ -18,9 +18,9 @@ python3 -m venv ~/faulthex-venv
 (cd examples/integration/python && ~/faulthex-venv/bin/python -m pytest)
 ```
 
-The parentheses keep the change of directory to that one line. Go keeps the
-result of a passing test and does not notice a changed scenario file: after you
-edit one, run `go test -count=1 ./...`.
+The parentheses keep the change of directory to that one line. `-count=1` makes
+Go run the tests again: it keeps the result of a passing test and does not notice
+a changed scenario file, which FaultHex reads, not the test.
 
 `trader.go` and `trader.py` are the applications; they do not know FaultHex.
 `trader_test.go` and `test_trader.py` are the examples to copy from. Every test
@@ -35,7 +35,9 @@ or a lost connection is told apart by its verdict and reason.
 
 `book_test.go` and `test_broker_book.py` compare the application's order with the
 broker's own book instead of with numbers worked out by hand: a replace between two
-fills, two orders at once, a run that is expected to fail.
+fills, two orders at once, a run that is expected to fail, and in Python a fill
+reported twice. Both applications skip a report whose ExecID they have already
+booked.
 
 The `acceptance` files check what a failing test prints, also when the application
 loses an execution, invents one, or keeps a replaced ClOrdID while the broker's
