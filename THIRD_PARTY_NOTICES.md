@@ -41,17 +41,22 @@ in the FaultHex build, so none of that code is in the executable.
 The file has no notice of its own. Its message and field definitions come from
 the FIX Repository of FIX Protocol Limited: QuickFIX generates its dictionaries
 from that machine-readable repository with `spec/generate_spec.rb`, and its
-history records regenerations from the FIX Repository and FIX Orchestra data.
-FIX Protocol Limited publishes the current FIX Repository and Orchestra formats
-under the Apache License, Version 2.0 (the same text as FaultHex's
-[LICENSE](LICENSE)). Which edition and terms QuickFIX's own generation used is
-not recorded in its tree. QuickFIX's `spec/COPYRIGHT.xml` is the header
+history records the regenerations. The last one, commit
+[`e5b928c7`](https://github.com/quickfix/quickfix/commit/e5b928c7a83d) of 2023-07-17,
+"Regenerate from latest fix orchestra specs", generated it with a script that reads
+the Unified Repository's `FixRepository.xml`; commit `aa198556` of 2026-01-31 then
+corrected values by hand. FIX Protocol Limited
+[states](https://www.fixtrading.org/standards/fix-repository/) that the Apache
+License, Version 2.0 (the same text as FaultHex's [LICENSE](LICENSE)) applies to the
+current format, which includes the Unified Repository and the Orchestra format, and
+that the Unified Repository was first published under a proprietary licence. QuickFIX
+does not record which download its generation used. QuickFIX's `spec/COPYRIGHT.xml` is the header
 template its code generators copy into generated source files; it is not a
 notice for this file. FaultHex does not modify the file.
 
 ## QuickFIX patches
 
-FaultHex builds QuickFIX with six patches (`cmake/patches/quickfix`; a kit
+FaultHex builds QuickFIX with seven patches (`cmake/patches/quickfix`; a kit
 carries them in `share/doc/faulthex/quickfix-patches/`). They are changes to
 QuickFIX source files, applied before QuickFIX is compiled.
 
@@ -75,9 +80,17 @@ or the QuickFIX project endorses FaultHex.
 
 - **Linux kit:** `faulthex` links dynamically against the system's C++ runtime
   (`libstdc++`, `libgcc_s`) and C library (`glibc`). The kit does not carry them;
-  they come from the operating system.
+  they come from the operating system. A kit built in AlmaLinux 8 with
+  gcc-toolset-14, as the release workflow does, also contains the parts of GCC's
+  `libstdc++` that the system's older library lacks: the toolset links them into
+  the program. They are licensed under GPL version 3 with the
+  [GCC Runtime Library Exception](https://www.gnu.org/licenses/gcc-exception-3.1.html),
+  version 3.1.
 - **Windows kit:** `faulthex.exe` is linked with the static Microsoft C/C++
-  runtime (`/MT`), so it needs no separate Visual C++ Redistributable.
+  runtime (`/MT`), so it needs no separate Visual C++ Redistributable and the kit
+  contains no Microsoft file. The runtime's code in the executable comes from the
+  Visual Studio installation named in the kit's `BUILD-INFO.txt`, under that
+  product's licence terms.
 
 ## Trademarks
 
