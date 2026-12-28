@@ -155,6 +155,15 @@ Not part of 0.2.0-alpha.1.
   QuickFIX/n) could place no limit order. It is now read as exactly `100.00`.
   A non-zero digit beyond the second is still refused and never rounded.
   Scenario files and the configuration keep the strict two-decimal form.
+- **A report the client logged out in answer to is no longer unconfirmed.**
+  Whether a report was handed to a logged-on session was decided from a logon
+  state read once the send had returned. A client that logs out as soon as it
+  has the report (or the repeat) could have its Logout processed first, and a
+  correct run ended as an ERROR, `submission_unconfirmed`. The state is now the
+  one the engine saw for that very message while QuickFIX held the session's
+  lock for it. A message QuickFIX only stores, with the session logged off, is
+  still unconfirmed, and handed over still does not mean delivered. Evidence,
+  verdicts and exit codes are otherwise unchanged.
 
 ## [0.2.0-alpha.1] - Unreleased
 
