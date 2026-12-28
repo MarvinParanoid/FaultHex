@@ -104,9 +104,9 @@ func TestCancelAfterPartialFill(t *testing.T) {
 	}
 	order := trader.WaitDone("A1", 5*time.Second)
 	if order.Status != enum.OrdStatus_CANCELED || !order.Filled.Equal(dec("40")) ||
-		!order.AvgPx().Equal(dec("100")) || order.Executions != 1 {
+		!order.AvgPx().Equal(dec("100")) || len(order.Trades) != 1 {
 		t.Errorf("booked status %s, %s at %s in %d executions; want Canceled, 40 at 100 in 1",
-			order.Status, order.Filled, order.AvgPx(), order.Executions)
+			order.Status, order.Filled, order.AvgPx(), len(order.Trades))
 	}
 	trader.Close() // logs out, which ends the scenario
 	broker.Wait(t).RequirePass(t)

@@ -2,7 +2,7 @@
 orders and keeps their state. It knows nothing about FaultHex."""
 import asyncio
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -10,7 +10,7 @@ from asyncfix import AsyncFIXClient, ConnectionState, FIXMessage, FMsg, FTag, Jo
 from asyncfix.protocol import FIXProtocol44
 
 NEW, PARTIALLY_FILLED, FILLED, CANCELED, REJECTED = "0", "1", "2", "4", "8"
-TRADE = "F"
+TRADE, PENDING_CANCEL, PENDING_REPLACE = "F", "6", "E"
 
 
 @dataclass
@@ -19,8 +19,13 @@ class Order:
     status: str = ""
     filled: Decimal = Decimal(0)  # the sum of its executions
     cost: Decimal = Decimal(0)  # the sum of quantity times price
-    executions: int = 0
+    trades: list = field(default_factory=list)  # its executions: (ClOrdID, quantity, price)
+    cl_ord_id: str = ""  # the one in force: a cancel's or replace's from its acceptance on
     text: str = ""
+
+    @property
+    def executions(self) -> int:
+        return len(self.trades)
 
     @property
     def avg_px(self) -> Decimal:
@@ -107,10 +112,12 @@ class Trader(AsyncFIXClient):
             order_id = msg[FTag.ClOrdID]
             order = self._orders[self._aliases.get(order_id, order_id)]
             if msg[FTag.ExecType] == TRADE:
-                quantity = Decimal(msg[FTag.LastQty])
+                quantity, price = Decimal(msg[FTag.LastQty]), Decimal(msg[FTag.LastPx])
                 order.filled += quantity
-                order.cost += quantity * Decimal(msg[FTag.LastPx])
-                order.executions += 1
+                order.cost += quantity * price
+                order.trades.append((order_id, quantity, price))
+            if msg[FTag.ExecType] not in (PENDING_CANCEL, PENDING_REPLACE):
+                order.cl_ord_id = order_id
             order.status = msg[FTag.OrdStatus]
             order.text = msg.get(FTag.Text, "")
             self._changed.notify_all()

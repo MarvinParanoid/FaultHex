@@ -12,6 +12,7 @@ import (
 	"time"
 
 	faulthex "github.com/MarvinParanoid/FaultHex/helpers/go"
+	"github.com/quickfixgo/quickfix"
 )
 
 func red(t *testing.T, body func(t *testing.T), want ...string) {
@@ -81,4 +82,75 @@ func TestRedNoClient(t *testing.T) {
 	red(t, func(t *testing.T) {
 		faulthex.Start(t, "../scenarios/filled.json", faulthex.Options{LogonTimeout: time.Second}).Wait(t).RequirePass(t)
 	}, "No FIX session was established before the Logon timeout.", "Check that the client connects to")
+}
+
+// misreader is the application with a defect of its own: it takes a report for
+// another. FaultHex cannot see that; its PASS stands.
+type misreader struct {
+	*Trader
+	misread func(*quickfix.Body)
+}
+
+func (m misreader) FromApp(report *quickfix.Message, id quickfix.SessionID) quickfix.MessageRejectError {
+	m.misread(&report.Body)
+	return m.Trader.FromApp(report, id)
+}
+
+func connectMisreader(t *testing.T, broker *faulthex.Broker, misread func(*quickfix.Body)) *Trader {
+	t.Helper()
+	own := newTrader()
+	trader, err := own.connect(misreader{own, misread}, strings.NewReader(settingsFor(broker)), 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trader
+}
+
+// is says whether the report has the value in the field.
+func is(b *quickfix.Body, tag quickfix.Tag, value string) bool {
+	got, err := b.GetString(tag)
+	return err == nil && got == value
+}
+
+func TestRedLostExecution(t *testing.T) {
+	red(t, func(t *testing.T) {
+		broker := faulthex.Start(t, "../scenarios/partial-then-replace-expected.json")
+		order := replaceAfterAFill(t, connectMisreader(t, broker, func(b *quickfix.Body) {
+			if is(b, 150, "F") && is(b, 39, "2") { // takes the last fill for a mere change of status
+				b.SetString(150, "0")
+			}
+		}))
+		sameOrder(t, order, broker.Wait(t).Order(t, "o1"))
+	}, `status 2 as A2, 40 at 100 ["A1 40 at 100"]`,
+		`status 2 as A2, 150 at 100.733333 ["A1 40 at 100" "A2 110 at 101"]`, "FaultHex scenario: PASS", "evidence: ")
+}
+
+func TestRedInventedExecution(t *testing.T) {
+	red(t, func(t *testing.T) {
+		broker := faulthex.Start(t, "../scenarios/rejected.json")
+		trader := connectMisreader(t, broker, func(b *quickfix.Body) {
+			if is(b, 150, "8") { // books every report that ends an order as an execution
+				b.SetString(150, "F")
+				b.SetString(32, "100")
+				b.SetString(31, "0")
+			}
+		})
+		defer trader.Close()
+		_ = trader.Buy("A1", "SYNX", dec("100"))
+		order := trader.WaitDone("A1", 5*time.Second)
+		trader.Close()
+		sameOrder(t, order, broker.Wait(t).Order(t, "o1"))
+	}, `status 8 as A1, 100 at 0 ["A1 100 at 0"]`, `status 8 as A1, 0 at 0 []`, "FaultHex scenario: PASS", "evidence: ")
+}
+
+// The status, the quantities and the money are right; only the identity is not.
+func TestRedStaleClOrdID(t *testing.T) {
+	red(t, func(t *testing.T) {
+		broker := faulthex.Start(t, "../scenarios/partial-then-replace-expected.json")
+		order := replaceAfterAFill(t, connectMisreader(t, broker, func(b *quickfix.Body) {
+			b.SetString(11, "A1") // never notices that A2 has replaced it
+		}))
+		sameOrder(t, order, broker.Wait(t).Order(t, "o1"))
+	}, `status 2 as A1, 150 at 100.733333 ["A1 40 at 100" "A1 110 at 101"]`,
+		`status 2 as A2, 150 at 100.733333 ["A1 40 at 100" "A2 110 at 101"]`, "FaultHex scenario: PASS", "evidence: ")
 }

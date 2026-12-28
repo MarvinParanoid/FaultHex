@@ -1,0 +1,17 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "partial-then-replace-expected",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" } },
+        { "expect": { "request": "replace", "qty": "150", "within_ms": 5000 } },
+        { "accept_replace": {} },
+        { "trade": { "qty": "rest", "px": "101.00" } }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}

@@ -83,3 +83,52 @@ def test_red_expectation(tmp_path, body, want):
     it must fail."""
     run_red(tmp_path, EXPECT, body, want)
 
+
+DEFECT = """
+import asyncio
+from decimal import Decimal
+from test_broker_book import SCENARIOS, assert_same_order, replace_after_a_fill
+from trader import FTag, Trader
+def is_(msg, tag, value):
+    return msg.get(tag, None) == value
+class Misreader(Trader):
+    'The application with a defect of its own: it takes a report for another.'
+    async def on_message(self, msg):
+        self.misread(msg)
+        await super().on_message(msg)
+"""
+
+
+@pytest.mark.parametrize("body, want", [
+    ("""
+    def misread(self, msg):  # takes the last fill for a mere change of status
+        if is_(msg, FTag.ExecType, "F") and is_(msg, FTag.OrdStatus, "2"):
+            msg.set(FTag.ExecType, "0", replace=True)
+def test(faulthex):
+    broker = faulthex(SCENARIOS / "partial-then-replace-expected.json")
+    order = replace_after_a_fill(broker, Misreader)
+    assert_same_order(order, broker.wait().order("o1"))""", ["Decimal('40') != 150", "Order o1 A2: Filled, 150 of 150 at 100.733333"]),
+    ("""
+    def misread(self, msg):  # books a report that ends the order as an execution
+        if is_(msg, FTag.ExecType, "8"):
+            for tag, value in ((FTag.ExecType, "F"), (FTag.LastQty, "100"), (FTag.LastPx, "0")):
+                msg.set(tag, value, replace=True)
+def test(faulthex):
+    broker = faulthex(SCENARIOS / "rejected.json")
+    async def run():
+        async with Misreader(broker.host, broker.port, broker.initiator, broker.broker_comp_id) as trader:
+            await trader.buy("A1", "SYNX", Decimal(100))
+            return await trader.wait_done("A1")
+    assert_same_order(asyncio.run(run()), broker.wait().order("o1"))""", ["('A1', Decimal('100'), Decimal('0'))"]),
+    ("""
+    def misread(self, msg):  # never notices that A2 has replaced A1
+        msg.set(FTag.ClOrdID, "A1", replace=True)
+def test(faulthex):
+    broker = faulthex(SCENARIOS / "partial-then-replace-expected.json")
+    order = replace_after_a_fill(broker, Misreader)
+    assert (order.status, order.filled, order.avg_px) == ("2", 150, Decimal("100.733333"))  # the money is right
+    assert_same_order(order, broker.wait().order("o1"))""", ["'A1' != 'A2'"]),
+], ids=["lost execution", "invented execution", "stale ClOrdID"])
+def test_red_book(tmp_path, body, want):
+    """The broker's PASS stands: only the comparison with its book finds these."""
+    run_red(tmp_path, DEFECT, body, ["FaultHex scenario: PASS", "evidence: ", *want])
