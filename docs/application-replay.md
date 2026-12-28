@@ -53,8 +53,12 @@ application. Its tests use the [Go helper](../helpers/go/README.md). You need Go
 
 ```bash
 cd examples/integration/go
-go test -run TestRepeatedFillIsBookedOnce -v .
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 ```
+
+`-count=1` makes Go run the test again. Go keeps the result of a passing test,
+and does not notice that you changed the scenario file, so without it an edit
+to the JSON can leave you with an old `ok (cached)`.
 
 ```text
 === RUN   TestRepeatedFillIsBookedOnce
@@ -79,7 +83,7 @@ t.booked[execID] = true
 it receives. Nothing else changes: not the scenario, not the broker.
 
 ```bash
-DOUBLE_COUNT=1 go test -run TestRepeatedFillIsBookedOnce -v .
+DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 ```
 
 ```text

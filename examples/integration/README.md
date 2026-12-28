@@ -18,7 +18,9 @@ python3 -m venv ~/faulthex-venv
 (cd examples/integration/python && ~/faulthex-venv/bin/python -m pytest)
 ```
 
-The parentheses keep the change of directory to that one line.
+The parentheses keep the change of directory to that one line. Go keeps the
+result of a passing test and does not notice a changed scenario file: after you
+edit one, run `go test -count=1 ./...`.
 
 `trader.go` and `trader.py` are the applications; they do not know FaultHex.
 `trader_test.go` and `test_trader.py` are the examples to copy from. Every test
