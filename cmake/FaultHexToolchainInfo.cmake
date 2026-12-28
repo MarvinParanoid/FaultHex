@@ -10,7 +10,8 @@
 #
 # The toolset and the Visual Studio edition are read from the path of the
 # compiler in use. VSCMD_VER, the product version, counts only if it belongs
-# to the same installation. Sets <out>_TOOLSET, <out>_VS and <out>_SDK.
+# to the same installation and has at least three numbers: a prompt that could
+# not find out its version says "17.0". Sets <out>_TOOLSET, <out>_VS and <out>_SDK.
 function(faulthex_describe_msvc out compiler vs_dir vs_version sdk_version)
   file(TO_CMAKE_PATH "${compiler}" compiler)
   file(TO_CMAKE_PATH "${vs_dir}" vs_dir)
@@ -28,7 +29,7 @@ function(faulthex_describe_msvc out compiler vs_dir vs_version sdk_version)
     string(TOLOWER "${compiler}" compiler_lower)
     string(TOLOWER "${vs_dir}/" vs_dir_lower)
     string(FIND "${compiler_lower}" "${vs_dir_lower}" at)
-    if(NOT vs_dir STREQUAL "" AND at EQUAL 0 AND vs_version MATCHES "^[0-9]+(\\.[0-9]+)+$")
+    if(NOT vs_dir STREQUAL "" AND at EQUAL 0 AND vs_version MATCHES "^[0-9]+\\.[0-9]+(\\.[0-9]+)+$")
       string(APPEND vs " ${vs_version}")
     endif()
   endif()
