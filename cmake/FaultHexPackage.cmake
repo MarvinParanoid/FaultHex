@@ -5,15 +5,23 @@
 # Optional:
 #   -D OUTPUT_DIR=<dir>         where the archive goes (default: <BUILD_DIR>/dist)
 #   -D FORMAT=tar.gz|zip        default: zip on Windows, tar.gz elsewhere
-#   -D SOURCE_REVISION=<text>   default: `git rev-parse HEAD` of the source tree,
-#                               with "-modified" if the tree has local changes;
-#                               "unknown" when the tree is not a git checkout
+#   -D SOURCE_REVISION=<commit> the revision this kit has to have. Packaging
+#                               stops if the executable has another one
+#   -D RELEASE=ON               an archive for publication. Needs SOURCE_REVISION
+#                               as a full commit id, and a checkout of exactly
+#                               that commit without local changes
 #   -D SOURCE_DATE_EPOCH=<n>    timestamp of every archive entry; default: the
 #                               SOURCE_DATE_EPOCH environment variable, else the
-#                               commit time of the source revision
+#                               commit time. A release always has the commit time
+#
+# The revision in BUILD-INFO.txt is the one the executable itself reports. It
+# is compared with the source tree, so an executable built before the last
+# commit or checkout is refused. SOURCE_REVISION=ctest makes the kit of the
+# test suite, which skips that comparison and says `ctest` in BUILD-INFO.txt.
 #
 # Steps, each one fatal on failure:
-#   1. install the faulthex component into a fresh staging directory
+#   1. install the faulthex component into a fresh staging directory, and check
+#      that its executable is the one this build linked, from this revision
 #   2. add README.md, LICENSE, NOTICE, THIRD_PARTY_NOTICES.md and BUILD-INFO.txt
 #      at the top of the kit
 #   3. check the kit holds exactly the expected files, that its text files have
@@ -27,6 +35,8 @@
 #      by cmake/FaultHexReleaseChecksums.cmake
 #   6. extract the archive into a fresh directory, check it lists the same files,
 #      and run `faulthex --version` and `faulthex demo baseline` from there
+#   7. move the archive and its checksums to OUTPUT_DIR. A run that failed
+#      earlier leaves OUTPUT_DIR as it was, apart from its work directory
 #
 # The tar.gz form needs GNU tar and gzip (stable order, numeric owner 0, no
 # gzip timestamp). The zip form uses `cmake -E tar`, whose zip entries carry
@@ -36,6 +46,7 @@ cmake_minimum_required(VERSION 3.28)
 include("${CMAKE_CURRENT_LIST_DIR}/FaultHexBuildInfoCheck.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/FaultHexChecksums.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/FaultHexKitDocs.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/FaultHexSourceRevision.cmake")
 
 if(NOT BUILD_DIR)
   message(FATAL_ERROR "usage: cmake -D BUILD_DIR=<configured Release build> -P cmake/FaultHexPackage.cmake")
@@ -93,32 +104,29 @@ foreach(key product_version target_os target_arch)
   endif()
 endforeach()
 
-# Source revision and timestamp: from the arguments, else from git if there
-# is a checkout, else unknown (revision) or an error (timestamp).
-find_program(GIT_EXECUTABLE git)
-set(have_git FALSE)
-if(GIT_EXECUTABLE AND EXISTS "${SOURCE_DIR}/.git")
+# The revision of the source tree now. The executable's own is read below.
+faulthex_source_revision(tree_revision "${SOURCE_DIR}")
+if(tree_revision STREQUAL "unknown")
+  set(have_git FALSE)
+else()
   set(have_git TRUE)
+  find_program(GIT_EXECUTABLE git REQUIRED)
 endif()
-if(NOT DEFINED SOURCE_REVISION)
-  set(SOURCE_REVISION unknown)
-  if(have_git)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${SOURCE_DIR}" rev-parse HEAD
-      OUTPUT_VARIABLE SOURCE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE rc)
-    if(NOT rc EQUAL 0)
-      fail("git rev-parse HEAD failed in ${SOURCE_DIR}")
-    endif()
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${SOURCE_DIR}" status --porcelain --untracked-files=no
-      OUTPUT_VARIABLE changes RESULT_VARIABLE rc)
-    if(NOT rc EQUAL 0)
-      fail("git status failed in ${SOURCE_DIR}")
-    endif()
-    if(NOT changes STREQUAL "")
-      string(APPEND SOURCE_REVISION "-modified")
-    endif()
+if(RELEASE)
+  faulthex_is_commit(is_commit "${SOURCE_REVISION}")
+  if(NOT is_commit)
+    fail("a release needs -D SOURCE_REVISION=<full commit id>, not '${SOURCE_REVISION}'")
+  endif()
+  if(NOT tree_revision STREQUAL SOURCE_REVISION)
+    fail("a release of ${SOURCE_REVISION} cannot be made from ${tree_revision}")
   endif()
 endif()
-if(NOT DEFINED SOURCE_DATE_EPOCH AND DEFINED ENV{SOURCE_DATE_EPOCH})
+
+# The timestamp: from the arguments, else the commit's.
+if(RELEASE)
+  unset(SOURCE_DATE_EPOCH)
+  unset(SOURCE_DATE_EPOCH CACHE)
+elseif(NOT DEFINED SOURCE_DATE_EPOCH AND DEFINED ENV{SOURCE_DATE_EPOCH})
   set(SOURCE_DATE_EPOCH "$ENV{SOURCE_DATE_EPOCH}")
 endif()
 if(NOT DEFINED SOURCE_DATE_EPOCH)
@@ -140,10 +148,12 @@ set(archive_name "${kit_name}-${target_os}-${target_arch}.${FORMAT}")
 set(work "${OUTPUT_DIR}/work/${target_os}-${target_arch}")
 set(stage "${work}/stage")
 set(kit "${stage}/${kit_name}")
-set(archive "${OUTPUT_DIR}/${archive_name}")
+# The archive stays in the work directory until every check has passed. A
+# failed run leaves what is in OUTPUT_DIR as it was.
+set(made "${work}/made")
+set(archive "${made}/${archive_name}")
 file(REMOVE_RECURSE "${work}")
-file(REMOVE "${archive}" "${archive}.sha256")
-file(MAKE_DIRECTORY "${stage}")
+file(MAKE_DIRECTORY "${stage}" "${made}")
 
 # 1. Install.
 execute_process(COMMAND "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --config Release
@@ -153,22 +163,67 @@ if(NOT rc EQUAL 0)
   fail("cmake --install failed:\n${install_out}")
 endif()
 
+# The executable: the one linked last in this build directory, built from the
+# revision the source tree has now.
+if(target_os STREQUAL "windows")
+  set(exe "bin/faulthex.exe")
+else()
+  set(exe "bin/faulthex")
+endif()
+if(NOT EXISTS "${kit}/${exe}")
+  fail("the installed tree has no ${exe}")
+endif()
+set(record "${BUILD_DIR}/faulthex-executable.sha256")
+if(NOT EXISTS "${record}")
+  fail("${record} is missing: the executable was not linked by this build; build again")
+endif()
+file(STRINGS "${record}" linked_sha256)
+file(SHA256 "${kit}/${exe}" exe_sha256)
+if(NOT exe_sha256 STREQUAL linked_sha256)
+  fail("${exe} is not the executable this build linked\n  linked:   ${linked_sha256}\n  packaged: ${exe_sha256}")
+endif()
+execute_process(COMMAND "${kit}/${exe}" --version OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0 OR NOT out MATCHES "\n  revision +([^ \n]+)\n")
+  fail("faulthex --version (${rc}) names no revision: ${out}${err}")
+endif()
+set(exe_revision "${CMAKE_MATCH_1}")
+if(SOURCE_REVISION STREQUAL "ctest")
+  set(revision ctest)
+else()
+  if(have_git AND NOT exe_revision STREQUAL tree_revision)
+    fail("the executable was built from ${exe_revision}, but the source tree is ${tree_revision}; build again")
+  endif()
+  if(DEFINED SOURCE_REVISION AND NOT exe_revision STREQUAL SOURCE_REVISION)
+    fail("the executable was built from ${exe_revision}, not from ${SOURCE_REVISION}")
+  endif()
+  set(revision "${exe_revision}")
+endif()
+
 # 2. Top-level files.
 set(doc "${kit}/share/doc/faulthex")
 file(COPY_FILE "${BUILD_DIR}/kit/top/README.md" "${kit}/README.md")
 foreach(name LICENSE NOTICE THIRD_PARTY_NOTICES.md)
   file(COPY_FILE "${doc}/${name}" "${kit}/${name}")
 endforeach()
-set(FAULTHEX_PACKAGE_SOURCE_REVISION "${SOURCE_REVISION}")
+# Links to pages that are only in the repository lead to this revision, not to
+# a branch that moves on.
+faulthex_is_commit(is_commit "${revision}")
+if(is_commit)
+  file(GLOB pages "${kit}/*.md" "${doc}/*.md")
+  foreach(page IN LISTS pages)
+    file(READ "${page}" text)
+    string(REGEX REPLACE "(github\\.com/MarvinParanoid/FaultHex/(blob|tree))/main/" "\\1/${revision}/" pinned "${text}")
+    if(NOT pinned STREQUAL text)
+      faulthex_write_lf("${page}" "${pinned}")
+    endif()
+  endforeach()
+endif()
+set(FAULTHEX_PACKAGE_SOURCE_REVISION "${revision}")
+set(FAULTHEX_PACKAGE_EXECUTABLE "${exe} (sha256 ${exe_sha256})")
 set(FAULTHEX_PACKAGE_SOURCE_DATE_EPOCH "${SOURCE_DATE_EPOCH}")
 configure_file("${build_info_template}" "${kit}/BUILD-INFO.txt" @ONLY NEWLINE_STYLE LF)
 
 # 3. Contents.
-if(target_os STREQUAL "windows")
-  set(exe "bin/faulthex.exe")
-else()
-  set(exe "bin/faulthex")
-endif()
 set(expected
   "${exe}"
   BUILD-INFO.txt LICENSE NOTICE README.md THIRD_PARTY_NOTICES.md
@@ -224,6 +279,11 @@ endforeach()
 
 faulthex_check_kit_docs("${kit}")
 faulthex_check_build_info("${kit}/BUILD-INFO.txt" "${kit}/share/faulthex/FIX44.xml")
+# The template lies in the build directory, where it can be edited.
+if(NOT build_info_source_revision STREQUAL revision OR NOT build_info_product_version STREQUAL product_version
+   OR NOT build_info_executable STREQUAL "${exe} (sha256 ${exe_sha256})")
+  fail("BUILD-INFO.txt does not describe this kit; configure the build again")
+endif()
 
 # No file may name a directory of this machine.
 set(local_dirs "${SOURCE_DIR}" "${BUILD_DIR}" "${OUTPUT_DIR}")
@@ -321,7 +381,7 @@ else()
   set(entries ${staged})
   list(TRANSFORM entries PREPEND "${kit_name}/")
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip --mtime=@${SOURCE_DATE_EPOCH} -- ${entries}
+    COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip "--mtime=@${SOURCE_DATE_EPOCH}" -- ${entries}
     WORKING_DIRECTORY "${stage}" RESULT_VARIABLE rc ERROR_VARIABLE err)
   if(NOT rc EQUAL 0)
     fail("zip failed: ${err}")
@@ -330,9 +390,9 @@ endif()
 
 # 5. Checksums.
 file(SHA256 "${archive}" archive_sha256)
-foreach(checksum_file "${archive}.sha256" "${OUTPUT_DIR}/SHA256SUMS")
-  faulthex_write_checksums("${checksum_file}" "${OUTPUT_DIR}" "${archive_name}")
-  faulthex_check_checksums("${checksum_file}" "${OUTPUT_DIR}" "${archive_name}")
+foreach(checksum_file "${archive}.sha256" "${made}/SHA256SUMS")
+  faulthex_write_checksums("${checksum_file}" "${made}" "${archive_name}")
+  faulthex_check_checksums("${checksum_file}" "${made}" "${archive_name}")
 endforeach()
 
 # 6. Extract and check again.
@@ -363,6 +423,13 @@ if(NOT rc EQUAL 0)
   fail("the extracted kit's `faulthex demo baseline` exited with ${rc}:\n${out}${err}")
 endif()
 
+# 7. Everything passed.
+foreach(name "${archive_name}" "${archive_name}.sha256" SHA256SUMS)
+  file(RENAME "${made}/${name}" "${OUTPUT_DIR}/${name}")
+endforeach()
+set(archive "${OUTPUT_DIR}/${archive_name}")
+
+message(STATUS "source:  ${revision}")
 message(STATUS "kit:     ${archive}")
 message(STATUS "sha256:  ${archive_sha256}")
 message(STATUS "sums:    ${archive}.sha256, ${OUTPUT_DIR}/SHA256SUMS")

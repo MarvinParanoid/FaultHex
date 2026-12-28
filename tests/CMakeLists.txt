@@ -239,6 +239,14 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexPackage.cmake"
   )
   set_tests_properties(kit.package PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+  # Packaging refuses a wrong, changed or incomplete build, and a failed run
+  # does not touch an archive made earlier.
+  add_test(NAME kit.check.provenance COMMAND ${CMAKE_COMMAND}
+    -DBUILD_DIR=${PROJECT_BINARY_DIR}
+    "-DWORK=${FAULTHEX_CLI_RUNS}/kit check provenance"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/provenance.cmake"
+  )
+  set_tests_properties(kit.check.provenance PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 endif()
 
 # The checks behind the kits, in every configuration: each one accepts a good

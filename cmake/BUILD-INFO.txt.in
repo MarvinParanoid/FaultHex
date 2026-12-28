@@ -2,6 +2,7 @@ product: faulthex
 product_version: @FAULTHEX_VERSION@
 source_revision: @FAULTHEX_PACKAGE_SOURCE_REVISION@
 source_date_epoch: @FAULTHEX_PACKAGE_SOURCE_DATE_EPOCH@
+executable: @FAULTHEX_PACKAGE_EXECUTABLE@
 build_type: @CMAKE_BUILD_TYPE@
 target_os: @FAULTHEX_TARGET_OS@
 target_arch: @FAULTHEX_TARGET_ARCH@

@@ -17,6 +17,7 @@ set(common "product: faulthex
 product_version: 9.8.7
 source_revision: unknown
 source_date_epoch: 0
+executable: bin/faulthex.exe (sha256 00)
 build_type: Release
 target_os: windows
 target_arch: x86_64
@@ -37,7 +38,7 @@ fix44_dictionary: share/faulthex/FIX44.xml (sha256 ${sum})
 faulthex_write_lf("${info}" "${common}")
 expect_ok("a complete file" ${check})
 
-foreach(key product_version source_revision compiler compiler_version build_type target_os target_arch
+foreach(key product_version source_revision executable compiler compiler_version build_type target_os target_arch
         cmake_version quickfix_version quickfix_patch_stack fix44_dictionary
         msvc_toolset_version visual_studio windows_sdk_version crt_linkage)
   string(REGEX REPLACE "(^|\n)${key}: [^\n]*" "" text "${common}")

@@ -15,7 +15,7 @@ function(faulthex_check_build_info file dictionary)
   if(NOT EXISTS "${file}")
     message(FATAL_ERROR "build info: ${file} is missing")
   endif()
-  set(required product product_version source_revision source_date_epoch build_type target_os target_arch
+  set(required product product_version source_revision source_date_epoch executable build_type target_os target_arch
     compiler compiler_version cpp_standard cmake_version cmake_generator quickfix_version quickfix_commit
     quickfix_patch_stack fix44_dictionary)
   set(may_be_unknown source_revision msvc_toolset_version visual_studio windows_sdk_version)
