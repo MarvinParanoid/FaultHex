@@ -1,0 +1,21 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "two-orders",
+  "orders": [
+    { "id": "small",
+      "match": { "side": "buy", "qty": "50" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "rest", "px": "99.00" }, "after_ms": 100 }
+      ] },
+    { "id": "large",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" } },
+        { "trade": { "qty": "rest", "px": "101.00" } }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}

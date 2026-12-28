@@ -59,14 +59,14 @@ The helper is a Go module of its own inside this repository, without version tag
 Name a commit:
 
 ```bash
-go get github.com/MarvinParanoid/FaultHex/helpers/go@af3d57de3cd5
+go get github.com/MarvinParanoid/FaultHex/helpers/go@24016193a332
 ```
 
 ```go
 import faulthex "github.com/MarvinParanoid/FaultHex/helpers/go"
 ```
 
-`go.mod` then records that commit, as `v0.0.0-…-af3d57de3cd5`. This gets the
+`go.mod` then records that commit, as `v0.0.0-…-24016193a332`. This gets the
 helper only, not the program: build FaultHex from the same commit or a later one.
 
 ## Your client's side
@@ -106,8 +106,46 @@ broker := faulthex.Start(t, "testdata/partial-then-filled.json",
 **Partial fills and money.** Compare quantities and prices exactly, never as
 `float64` and never as text: `Equal` of your engine's decimal type, or `Cmp` of
 `math/big.Rat`. Both take 100.6 and 100.600000 for the same number. Compare what *your
-application* booked from the ExecutionReports. FaultHex's own book, in
-`broker_state.json`, tells you what the broker did, not what you did.
+application* booked from the ExecutionReports.
+
+**The broker's book.** Instead of numbers of your own, compare with what the broker
+executed. The helper does not compare for you. Write one function of your own for your
+order model, here with `shopspring/decimal`:
+
+```go
+func sameOrder(t *testing.T, order Order, book faulthex.Order) {
+	t.Helper()
+	if string(order.Status) != book.OrdStatus || order.ClOrdID != book.ClOrdID ||
+		!order.CumQty.Equal(decimal.NewFromInt(book.CumQty)) ||
+		!order.AvgPx.Equal(decimal.RequireFromString(book.AvgPx)) || order.Executions != len(book.Trades) {
+		t.Errorf("the application booked %+v, the broker %+v", order, book)
+	}
+}
+```
+
+and use it in every test:
+
+```go
+app.Close()
+sameOrder(t, order, broker.Wait(t).Order(t, "o1")) // o1: the order's id in the scenario
+```
+
+`Order` requires the PASS. After an outcome you expect, name it first:
+
+```go
+result := broker.Wait(t)
+result.RequireFail(t, "client_expectation") // or RequireError(t, "connection_lost")
+book := result.Order(t, "o1")               // what the broker did until then, not what your client received
+```
+
+`book.Trades` has the ExecID, quantity, price and ClOrdID of each execution. After a
+replace the earlier trades keep the earlier ClOrdID. `book.AvgPx` is rounded half up
+to six decimals, as `DivRound(quantity, 6)` does.
+The function above only counts the trades: with the right totals it misses a wrong
+price or ClOrdID of a single one.
+[book_test.go](../../examples/integration/go/book_test.go) compares the trades too,
+after a replace and with two orders. What a comparison does not tell you is in
+[Comparing with the broker's book](../README.md#comparing-with-the-brokers-book).
 
 **A new case** is a new scenario file; a table-driven test needs one line more.
 

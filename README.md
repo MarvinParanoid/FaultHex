@@ -239,6 +239,8 @@ statements, and FaultHex can make only the first two:
 
 So a test that only requires PASS is hollow: it stays green while your client
 books 60 of 100. Always check your application's own status, quantity and price.
+In Go and Python tests you can compare them with
+[the broker's book](helpers/README.md#comparing-with-the-brokers-book).
 
 Every run leaves its evidence in the `--out` directory: `summary.json` with the
 verdict and the reason, `events.jsonl` with every event, `broker_state.json` with

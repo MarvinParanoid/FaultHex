@@ -80,6 +80,21 @@ func imitate() int {
 		text, _ := json.Marshal(r)
 		_ = os.WriteFile(filepath.Join(out, "ready.json"), text, 0o644)
 	}
+	var book struct { // "book {file} {mode}": what the run leaves of a book the test wrote
+		Summary map[string]any
+		State   *string
+	}
+	if mode == "book" {
+		file, rest, _ := strings.Cut(extra, " ")
+		text, _ := os.ReadFile(file)
+		if json.Unmarshal(text, &book) != nil {
+			return 64
+		}
+		if book.State != nil {
+			_ = os.WriteFile(filepath.Join(out, "broker_state.json"), []byte(*book.State), 0o644)
+		}
+		mode, extra, _ = strings.Cut(rest, " ")
+	}
 	finish := func(code int, change func(s map[string]any)) int {
 		s := map[string]any{
 			"status": []string{"pass", "fail", "error"}[code], "summary": "imitated", "warnings": []string{},
@@ -87,6 +102,9 @@ func imitate() int {
 			"evidence":    map[string]any{"completeness": "complete"},
 			"checks":      []any{},
 			"session":     map[string]any{"session_rejects": map[string]any{}, "business_message_rejects": map[string]any{}},
+		}
+		for k, v := range book.Summary {
+			s[k] = v
 		}
 		if change != nil {
 			change(s)
@@ -121,6 +139,11 @@ func imitate() int {
 		publish(func(r map[string]any) { r["port"] = 40001 })
 	case "foreign-file":
 		publish(func(r map[string]any) { r["initiator_comp_id"] = "SOMEBODY_ELSE" })
+	case "unreadable-file": // for good: a directory
+		_ = os.Mkdir(filepath.Join(out, "ready.json"), 0o755)
+	case "held", "held-exit": // as a virus scanner on Windows would, but for longer
+		publish(nil)
+		_ = os.Chmod(filepath.Join(out, "ready.json"), 0)
 	case "file-only": // left by another run; this process says nothing
 		publish(nil)
 		time.Sleep(time.Minute)
@@ -141,6 +164,11 @@ func imitate() int {
 	fmt.Print(ready)
 
 	switch mode { // after it
+	case "held":
+		time.Sleep(300 * time.Millisecond)
+		_ = os.Chmod(filepath.Join(out, "ready.json"), 0o644)
+	case "held-exit":
+		time.Sleep(100 * time.Millisecond)
 	case "no-summary":
 		return 0
 	case "damaged":
@@ -274,6 +302,9 @@ func TestInfrastructureProblemsAlwaysFail(t *testing.T) {
 	red(t, "a ready file without the line", short("file-only"), "did not listen within")
 	red(t, "the line without a ready file", short("listens-without-file"), "ready.json is missing or damaged")
 	red(t, "broken ready file", short("broken-file"), "ready.json is missing or damaged")
+	red(t, "ready file that stays unreadable", short("unreadable-file"), "ready.json could not be read", "is a directory")
+	red(t, "ready file held until FaultHex ends", func(t *testing.T) { startFake(t, "held-exit") },
+		"ready.json could not be read", "permission denied")
 	red(t, "ready file with another port", short("stale-file"), "ready.json does not describe this run")
 	red(t, "ready file of another session", short("foreign-file"), "ready.json does not describe this run")
 	red(t, "a FaultHex without listen_port 0", short("old"), "older than this helper", "Options.Port")
@@ -373,6 +404,29 @@ func TestForcedEndIsNotAPass(t *testing.T) {
 func TestReadiness(t *testing.T) {
 	for _, mode := range []string{"pass", "crlf", "split", "late", "large-output"} {
 		t.Run(mode, func(t *testing.T) { startFake(t, mode).Wait(t).RequirePass(t) })
+	}
+}
+
+// WIN-02: a file that another program holds for a moment is read when it is
+// free. Stands in for a sharing violation on Windows; it does not prove one.
+func TestHeldFiles(t *testing.T) {
+	begin := time.Now()
+	b := startFake(t, "held")
+	if held := time.Since(begin); held < 300*time.Millisecond || b.Port != 40000 {
+		t.Errorf("ready after %v at port %d, though ready.json was held", held, b.Port)
+	}
+	b.Wait(t).RequirePass(t)
+
+	file := filepath.Join(t.TempDir(), "summary.json")
+	if err := os.WriteFile(file, []byte("whole"), 0); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(100*time.Millisecond, func() { _ = os.Chmod(file, 0o644) })
+	if text, err := readPublished(file, time.Now().Add(heldTimeout), nil); err != nil || string(text) != "whole" {
+		t.Errorf("%q, %v", text, err)
+	}
+	if _, err := readPublished(t.TempDir(), time.Now().Add(20*time.Millisecond), nil); err == nil {
+		t.Error("a file that stays unreadable must be an error")
 	}
 }
 

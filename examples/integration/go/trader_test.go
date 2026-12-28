@@ -63,9 +63,9 @@ func TestOrderState(t *testing.T) {
 			}
 			order := trader.WaitDone("A1", 5*time.Second)
 			if order.Status != c.status || !order.Filled.Equal(dec(c.filled)) ||
-				!order.AvgPx().Equal(dec(c.avgPx)) || order.Executions != c.executions {
+				!order.AvgPx().Equal(dec(c.avgPx)) || len(order.Trades) != c.executions {
 				t.Errorf("booked status %s, %s at %s in %d executions; want %s, %s at %s in %d",
-					order.Status, order.Filled, order.AvgPx(), order.Executions,
+					order.Status, order.Filled, order.AvgPx(), len(order.Trades),
 					c.status, c.filled, c.avgPx, c.executions)
 			}
 			trader.Close()

@@ -21,11 +21,18 @@ import (
 
 // Order is what the application believes about one of its orders.
 type Order struct {
-	Status     enum.OrdStatus
-	Filled     decimal.Decimal // the sum of its executions
-	Cost       decimal.Decimal // the sum of quantity times price
-	Executions int
-	Text       string
+	Status  enum.OrdStatus
+	Filled  decimal.Decimal // the sum of its executions
+	Cost    decimal.Decimal // the sum of quantity times price
+	Trades  []Trade         // its executions
+	ClOrdID string          // the one in force: a cancel's or replace's from its acceptance on
+	Text    string
+}
+
+// Trade is one execution.
+type Trade struct {
+	ClOrdID    string
+	Qty, Price decimal.Decimal
 }
 
 // AvgPx is the average price of the executions, 0 without any.
@@ -60,12 +67,20 @@ type Trader struct {
 
 // Connect starts the session the QuickFIX settings describe and waits for its Logon.
 func Connect(settings io.Reader, timeout time.Duration) (*Trader, error) {
+	t := newTrader()
+	return t.connect(t, settings, timeout)
+}
+
+func newTrader() *Trader {
+	return &Trader{loggedOn: make(chan struct{}), orders: map[string]Order{}, aliases: map[string]string{}, changed: make(chan struct{})}
+}
+
+func (t *Trader) connect(app quickfix.Application, settings io.Reader, timeout time.Duration) (*Trader, error) {
 	parsed, err := quickfix.ParseSettings(settings)
 	if err != nil {
 		return nil, err
 	}
-	t := &Trader{loggedOn: make(chan struct{}), orders: map[string]Order{}, aliases: map[string]string{}, changed: make(chan struct{})}
-	t.initiator, err = quickfix.NewInitiator(t, quickfix.NewMemoryStoreFactory(), parsed, quickfix.NewNullLogFactory())
+	t.initiator, err = quickfix.NewInitiator(app, quickfix.NewMemoryStoreFactory(), parsed, quickfix.NewNullLogFactory())
 	if err != nil {
 		return nil, err
 	}
@@ -180,10 +195,11 @@ func (t *Trader) FromApp(m *quickfix.Message, _ quickfix.SessionID) quickfix.Mes
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if own, ok := t.aliases[id]; ok {
-		id = own
+	own := id
+	if first, ok := t.aliases[id]; ok {
+		own = first
 	}
-	order := t.orders[id]
+	order := t.orders[own]
 	if kind == enum.ExecType_TRADE {
 		quantity, err := report.GetLastQty()
 		if err != nil {
@@ -195,13 +211,16 @@ func (t *Trader) FromApp(m *quickfix.Message, _ quickfix.SessionID) quickfix.Mes
 		}
 		order.Filled = order.Filled.Add(quantity)
 		order.Cost = order.Cost.Add(quantity.Mul(price))
-		order.Executions++
+		order.Trades = append(order.Trades, Trade{id, quantity, price})
+	}
+	if kind != enum.ExecType_PENDING_CANCEL && kind != enum.ExecType_PENDING_REPLACE {
+		order.ClOrdID = id
 	}
 	order.Status = status
 	if report.HasText() {
 		order.Text, _ = report.GetText()
 	}
-	t.orders[id] = order
+	t.orders[own] = order
 	close(t.changed)
 	t.changed = make(chan struct{})
 	return nil

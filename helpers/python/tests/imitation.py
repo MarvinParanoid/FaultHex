@@ -30,10 +30,19 @@ def main():
             "schema": "faulthex.ready/1", "address": "127.0.0.1", "port": port,
             "broker_comp_id": session["sender_comp_id"], "initiator_comp_id": session["target_comp_id"], **change}))
 
+    recorded = {}  # what summary.json says about the book, if the mode has one
+    if mode == "book":  # "book {file} {verdict and its extra}": a book the test wrote
+        file, _, rest = extra.partition(" ")
+        book = json.loads(Path(file).read_text())
+        recorded = book["summary"]
+        if book["state"] is not None:
+            (out / "broker_state.json").write_text(book["state"])
+        mode, _, extra = rest.partition(" ")
+
     def finish(code, reason="initiator_logout", **change):
         s = {"status": ("pass", "fail", "error")[code], "summary": "imitated", "warnings": [],
              "termination": {"reason": reason}, "evidence": {"completeness": "complete"}, "checks": [],
-             "session": {"session_rejects": {}, "business_message_rejects": {}}, **change}
+             "session": {"session_rejects": {}, "business_message_rejects": {}}, **recorded, **change}
         (out / "summary.json").write_text(json.dumps({k: v for k, v in s.items() if v is not None}))
         return code
 
@@ -53,8 +62,12 @@ def main():
         publish(port=40001)
     elif mode == "foreign-file":
         publish(initiator_comp_id="SOMEBODY_ELSE")
+    elif mode == "unreadable-file":  # for good: a directory
+        (out / "ready.json").mkdir()
     elif mode not in ("old", "no-file"):
         publish()
+    if mode in ("held", "held-exit"):  # as a virus scanner on Windows would, but for longer
+        (out / "ready.json").chmod(0)
     if mode == "file-only":  # left by another run; this process says nothing
         time.sleep(60)
     if mode == "crlf":
@@ -72,6 +85,18 @@ def main():
     say(ready)
 
     # after it
+    if mode == "held":
+        time.sleep(0.3)
+        (out / "ready.json").chmod(0o644)
+        finish(0)
+        (out / "summary.json").chmod(0)
+        if os.fork() == 0:  # the summary stays held for a while after this process has ended
+            time.sleep(0.3)
+            (out / "summary.json").chmod(0o644)
+        return 0
+    if mode == "held-exit":
+        time.sleep(0.1)
+        return finish(0)
     if mode == "no-summary":
         return 0
     if mode == "damaged":

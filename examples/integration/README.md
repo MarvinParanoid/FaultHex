@@ -29,4 +29,12 @@ not accept, an application with its own fixed configuration, parallel tests.
 After a partial fill FaultHex waits for it (`scenarios/partial-then-cancel-expected.json`),
 and the test checks what the application booked: Canceled, 40 executed at 100.
 With `scenarios/cancel-expected.json`, a missing cancel, a replace instead of it,
-or a lost connection is told apart by its verdict and reason. The `acceptance` files check what a failing test prints.
+or a lost connection is told apart by its verdict and reason.
+
+`book_test.go` and `test_broker_book.py` compare the application's order with the
+broker's own book instead of with numbers worked out by hand: a replace between two
+fills, two orders at once, a run that is expected to fail.
+
+The `acceptance` files check what a failing test prints, also when the application
+loses an execution, invents one, or keeps a replaced ClOrdID while the broker's
+verdict is PASS.

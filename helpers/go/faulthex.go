@@ -12,7 +12,11 @@
 // test that never calls Wait, or ignores its result, is checked when it ends.
 //
 // A PASS is about the simulated broker. It says nothing about what your
-// application did with the reports: check that in your application.
+// application did with the reports: check that in your application, against
+// numbers of your own or against the broker's book:
+//
+//	order := broker.Wait(t).Order(t, "o1")
+//	if app.CumQty.Cmp(big.NewRat(order.CumQty, 1)) != 0 { t.Errorf(...) }
 package faulthex
 
 import (
@@ -26,11 +30,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Options changes the defaults. The zero value of every field is usable.
@@ -81,6 +87,61 @@ type Result struct {
 
 	broker  *Broker
 	unsound []string
+	summary *summary
+}
+
+// Order is one order in the broker's book at the end of the run: what the
+// broker executed, not what your application received. Prices are decimal
+// strings, so that nothing is lost and any decimal type can take them: Price
+// and Px have two decimals, AvgPx six, rounded half up. Compare by value, or
+// format yours with the same number of decimals; compare quantities exactly.
+type Order struct {
+	Script        string // the order's id in the scenario
+	OrderID       string
+	ClOrdID       string // the original's, the last accepted replace's, or that of the cancel that ended the order
+	Symbol        string
+	Side          string
+	OrdType       string
+	OrderQty      int64
+	Price         string // empty: a market order without one
+	Status        string // New, PartiallyFilled, Filled, Canceled, Rejected, Expired
+	OrdStatus     string // the same as the value of OrdStatus (39)
+	CumQty        int64
+	LeavesQty     int64
+	AvgPx         string
+	Versions      []Version // the last one's terms are in force
+	Trades        []Trade
+	CancelRejects []CancelReject
+}
+
+// Version is terms the broker accepted: the original order's, or a replace's.
+type Version struct {
+	ClOrdID  string
+	OrderQty int64
+	Price    string
+}
+
+// Trade is one execution. However often it was reported, it is here once.
+type Trade struct {
+	ExecID  string
+	Qty     int64
+	Px      string
+	ClOrdID string // of the version it executed under, not the order's latest
+}
+
+// CancelReject is a cancel or replace the broker refused (35=9). The order
+// went on as it was.
+type CancelReject struct {
+	ClOrdID     string // the refused request's: never the order's
+	OrigClOrdID string
+	Reason      int64 // CxlRejReason
+}
+
+// String is short: a failed test prints it.
+func (o Order) String() string {
+	id := strconv.Quote(o.ClOrdID) // it may hold any byte
+	return fmt.Sprintf("order %s %s: %s, %d of %d at %s, trades: %d",
+		o.Script, id[1:len(id)-1], o.Status, o.CumQty, o.OrderQty, o.AvgPx, len(o.Trades))
 }
 
 // Reject is one message refused at the session or the business level.
@@ -196,6 +257,44 @@ func (r *Result) mismatch(verdict, reason string) string {
 		return r.Verdict + ", but this run cannot confirm it: " + strings.Join(r.unsound, "; ")
 	}
 	return ""
+}
+
+// Orders returns the orders the broker took, in the order they came. One it
+// refused because no script was left for it is not among them.
+//
+// Like Order, it requires a PASS, unless the test has accepted another outcome
+// with RequireFail or RequireError. After those the book shows what the broker
+// executed until then; your application may rightly know less, if a report did
+// not reach it.
+func (r *Result) Orders(t testing.TB) []Order {
+	t.Helper()
+	if !r.broker.judged {
+		r.RequirePass(t)
+	}
+	orders, err := readBook(r.Dir, r.summary)
+	if err != nil {
+		t.Fatalf("the broker's book cannot be used: %v\n  evidence: %s", err, r.Dir)
+	}
+	return orders
+}
+
+// Order returns the order the scenario calls script, such as "o1".
+func (r *Result) Order(t testing.TB, script string) Order {
+	t.Helper()
+	for _, o := range r.Orders(t) {
+		if o.Script == script {
+			return o
+		}
+	}
+	var known []string
+	for _, s := range r.summary.Scripts {
+		if s.ID == script {
+			t.Fatalf("no order for %q reached the broker", script)
+		}
+		known = append(known, strconv.Quote(s.ID))
+	}
+	t.Fatalf("the scenario has no order %q; it has %s", script, strings.Join(known, ", "))
+	return Order{}
 }
 
 // String explains the result; it is what a failed test prints.
@@ -323,6 +422,14 @@ type summary struct {
 		Session  rejects `json:"session_rejects"`
 		Business rejects `json:"business_message_rejects"`
 	}
+	// For the book only; an older FaultHex may lack them.
+	Scripts []struct {
+		ID      string
+		OrderID string `json:"order_id"`
+	}
+	Text struct {
+		Cut *[]string `json:"truncated_fields"`
+	} `json:"text_encoding"`
 }
 
 type rejects struct {
@@ -337,9 +444,11 @@ type rejects struct {
 func (b *Broker) readResult() (*Result, error) {
 	code := b.cmd.ProcessState.ExitCode()
 	exit := b.cmd.ProcessState.String()
-	text, err := os.ReadFile(filepath.Join(b.Dir, "summary.json"))
-	if err != nil {
+	text, err := readPublished(filepath.Join(b.Dir, "summary.json"), time.Now().Add(heldTimeout), nil)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("it ended (%s) without summary.json", exit)
+	} else if err != nil {
+		return nil, fmt.Errorf("it ended (%s), but summary.json could not be read: %w", exit, err)
 	}
 	var s summary
 	if err := json.Unmarshal(text, &s); err != nil {
@@ -352,7 +461,7 @@ func (b *Broker) readResult() (*Result, error) {
 	if verdict == "" || verdict != strings.ToUpper(s.Status) {
 		return nil, fmt.Errorf("%s contradicts the status %q in summary.json", exit, s.Status)
 	}
-	r := &Result{Verdict: verdict, Reason: s.Termination.Reason, Summary: s.Summary, Details: s.Diagnosis, Warnings: s.Warnings, Dir: b.Dir, broker: b}
+	r := &Result{Verdict: verdict, Reason: s.Termination.Reason, Summary: s.Summary, Details: s.Diagnosis, Warnings: s.Warnings, Dir: b.Dir, broker: b, summary: &s}
 	if verdict == "FAIL" {
 		setDefault(&s.Failure.Kind, "broker_invariant")
 		r.Reason = s.Failure.Kind
@@ -403,6 +512,191 @@ func (r rejects) list(kind string) (out []Reject) {
 		}
 	}
 	return out
+}
+
+// ---- the broker's book: broker_state.json ----
+
+var ordStatus = map[string]string{"New": "0", "PartiallyFilled": "1", "Filled": "2", "Canceled": "4", "Rejected": "8", "Expired": "C"}
+
+// readBook returns the orders of broker_state.json. FaultHex has checked its
+// own book; this refuses what it could read only by guessing.
+func readBook(dir string, s *summary) (orders []Order, err error) {
+	if s.Text.Cut == nil || s.Scripts == nil {
+		return nil, errors.New("summary.json does not say which ClOrdIDs were cut, or which orders came; " +
+			"the FaultHex binary and the helper do not fit together")
+	}
+	for _, field := range *s.Text.Cut {
+		if strings.HasSuffix(field, "cl_ord_id") {
+			return nil, fmt.Errorf("a ClOrdID of this run is longer than 128 bytes, and FaultHex cut it in its evidence "+
+				"(%s). Two cut ones could look the same, so no order of the run can be compared. "+
+				"The scenario's result stands. Use ClOrdIDs of at most 128 bytes in this test", field)
+		}
+	}
+	text, err := readPublished(filepath.Join(dir, "broker_state.json"), time.Now().Add(heldTimeout), nil)
+	if err != nil {
+		return nil, err
+	}
+	book := entry{name: "broker_state.json", err: &err}
+	if err := json.Unmarshal(text, &book.fields); err != nil {
+		return nil, fmt.Errorf("broker_state.json is damaged: %w", err)
+	}
+	if schema := book.text("schema"); err == nil && schema != "faulthex.broker_state/1" {
+		return nil, fmt.Errorf("broker_state.json has the unknown schema %q", schema)
+	}
+	for _, o := range book.entries("orders", "order", "script") {
+		orders = append(orders, o.order())
+	}
+	if err != nil {
+		return nil, err
+	}
+	var booked, taken []string
+	for _, o := range orders {
+		booked = append(booked, o.Script+" "+o.OrderID)
+	}
+	for _, x := range s.Scripts {
+		if x.OrderID != "" {
+			taken = append(taken, x.ID+" "+x.OrderID)
+		}
+	}
+	slices.Sort(booked)
+	slices.Sort(taken)
+	if !slices.Equal(booked, taken) {
+		return nil, fmt.Errorf("broker_state.json and summary.json disagree about the orders: %q, %q", booked, taken)
+	}
+	return orders, nil
+}
+
+// entry is one object of the file. encoding/json leaves a zero where a field
+// is missing, and a zero is a quantity; so every field is asked for by name,
+// and the first one missing or of another type is the error. Unknown fields are
+// ignored.
+type entry struct {
+	name   string
+	fields map[string]json.RawMessage
+	err    *error // shared by the whole file
+}
+
+func (e entry) fail(format string, a ...any) {
+	if *e.err == nil {
+		*e.err = fmt.Errorf("%s: %s", e.name, fmt.Sprintf(format, a...))
+	}
+}
+
+func get[T any](e entry, field string) (v T) {
+	raw, ok := e.fields[field]
+	if !ok {
+		e.fail("%s is missing", field)
+	} else if string(raw) == "null" || json.Unmarshal(raw, &v) != nil {
+		e.fail("%s is %s", field, raw)
+	}
+	return v
+}
+
+func (e entry) text(field string) string {
+	v := get[string](e, field)
+	if v == "" {
+		e.fail("%s is empty", field)
+	}
+	return v
+}
+
+var escaped = regexp.MustCompile(`\\x[0-9A-F]{2}`)
+
+// wire returns a text from the wire as it was there. FaultHex writes a
+// backslash, a control character and a byte that is not UTF-8 as \xHH, and
+// nothing else so. Undone once, and written again to prove that nothing was
+// guessed.
+func (e entry) wire(written string) string {
+	value := escaped.ReplaceAllStringFunc(written, func(x string) string {
+		b, _ := strconv.ParseUint(x[2:], 16, 8)
+		return string([]byte{byte(b)})
+	})
+	again := ""
+	for rest := value; rest != ""; {
+		r, n := utf8.DecodeRuneInString(rest)
+		if r < 0x20 || r == 0x7F || r == '\\' || r == utf8.RuneError && n == 1 {
+			again += fmt.Sprintf(`\x%02X`, rest[0])
+		} else {
+			again += rest[:n]
+		}
+		rest = rest[n:]
+	}
+	if again != written {
+		e.fail("%q is not a text as FaultHex writes it", written)
+	}
+	return value
+}
+
+func (e entry) quantity(field string) int64 {
+	v := get[int64](e, field)
+	if v < 0 {
+		e.fail("%s is %d", field, v)
+	}
+	return v
+}
+
+var decimal = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
+func (e entry) price(field string) string {
+	v := get[string](e, field)
+	if !decimal.MatchString(v) {
+		e.fail("%s is %q, not a price", field, v)
+	}
+	return v
+}
+
+// limit is a price that a market order does not have: null.
+func (e entry) limit(field string) string {
+	if string(e.fields[field]) == "null" {
+		return ""
+	}
+	return e.price(field)
+}
+
+// entries are named by their own key: order "o1".
+func (e entry) entries(field, kind, key string) (out []entry) {
+	for _, fields := range get[[]map[string]json.RawMessage](e, field) {
+		name := fmt.Sprintf("%s %s", kind, fields[key])
+		if e.name != "broker_state.json" {
+			name += " of " + e.name
+		}
+		out = append(out, entry{name, fields, e.err})
+	}
+	return out
+}
+
+func (e entry) order() Order {
+	o := Order{Script: e.text("script"), OrderID: e.text("order_id"), ClOrdID: e.wire(e.text("cl_ord_id")),
+		Symbol: e.wire(e.text("symbol")), Side: e.text("side"), OrdType: e.text("ord_type"),
+		OrderQty: e.quantity("order_qty"), Price: e.limit("price"), Status: e.text("status"),
+		CumQty: e.quantity("cum_qty"), LeavesQty: e.quantity("leaves_qty"), AvgPx: e.price("avg_px")}
+	if o.OrdStatus = ordStatus[o.Status]; o.OrdStatus == "" {
+		e.fail("status is %q", o.Status)
+	}
+	if _, ok := e.fields["versions"]; !ok {
+		e.fail("versions is missing: this FaultHex is older than this helper")
+	}
+	for _, v := range e.entries("versions", "version", "cl_ord_id") {
+		o.Versions = append(o.Versions, Version{v.wire(v.text("cl_ord_id")), v.quantity("order_qty"), v.limit("price")})
+	}
+	if len(o.Versions) == 0 {
+		e.fail("versions is empty")
+	}
+	for _, x := range e.entries("trades", "trade", "exec_id") {
+		if _, ok := x.fields["cl_ord_id"]; !ok {
+			x.fail("cl_ord_id is missing: this FaultHex is older than this helper")
+		}
+		trade := Trade{x.text("exec_id"), x.quantity("qty"), x.price("px"), x.wire(x.text("cl_ord_id"))}
+		if !slices.ContainsFunc(o.Versions, func(v Version) bool { return v.ClOrdID == trade.ClOrdID }) {
+			x.fail("cl_ord_id is %q, which is no version of the order", trade.ClOrdID)
+		}
+		o.Trades = append(o.Trades, trade)
+	}
+	for _, r := range e.entries("cancel_rejects", "cancel reject", "cl_ord_id") {
+		o.CancelRejects = append(o.CancelRejects,
+			CancelReject{r.wire(get[string](r, "cl_ord_id")), r.wire(get[string](r, "orig_cl_ord_id")), r.quantity("cxl_rej_reason")})
+	}
+	return o
 }
 
 // ---- the beginning of a run ----
@@ -459,7 +753,7 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 		default:
 		}
 		if m := listeningLine.FindStringSubmatch(b.output(0)); m != nil {
-			return b.takeEndpoint(m[1], m[2])
+			return b.takeEndpoint(m[1], m[2], deadline)
 		}
 		if ended {
 			output := b.output(-4096)
@@ -478,7 +772,7 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 
 // takeEndpoint takes the port from the line, provided that ready.json names the
 // same run. An older FaultHex, which needs a given port, does not write it.
-func (b *Broker) takeEndpoint(host, port string) error {
+func (b *Broker) takeEndpoint(host, port string, deadline time.Time) error {
 	type endpoint struct {
 		Schema, Address string
 		Port            int
@@ -490,9 +784,11 @@ func (b *Broker) takeEndpoint(host, port string) error {
 	if host != b.Host || b.Port == 0 || asked != 0 && asked != b.Port {
 		return fmt.Errorf("FaultHex listens on %s:%s, not on %s:%d", host, port, b.Host, asked)
 	}
-	text, err := os.ReadFile(filepath.Join(b.Dir, "ready.json"))
+	text, err := readPublished(filepath.Join(b.Dir, "ready.json"), deadline, b.exited)
 	if asked != 0 && errors.Is(err, os.ErrNotExist) {
 		return nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("FaultHex listens, but its ready.json could not be read: %w", err)
 	}
 	var ready endpoint
 	if err == nil {
@@ -524,6 +820,28 @@ func (b *Broker) output(from int64) string {
 }
 
 // ---- small things ----
+
+const heldTimeout = 2 * time.Second
+
+// readPublished reads a file FaultHex has published whole. On Windows another
+// program, such as a virus scanner, can hold a new file for some milliseconds.
+// So an error other than a missing file is tried again, until the deadline or
+// until the process has exited.
+func readPublished(path string, deadline time.Time, exited <-chan struct{}) ([]byte, error) {
+	for {
+		last := time.Now().After(deadline)
+		select {
+		case <-exited: // never, if nil
+			last = true
+		default:
+		}
+		text, err := os.ReadFile(path)
+		if err == nil || last || errors.Is(err, os.ErrNotExist) {
+			return text, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 func findBinary(explicit string) (string, error) {
 	name, source := explicit, "Options.Binary"
