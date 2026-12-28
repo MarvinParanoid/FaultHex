@@ -142,8 +142,9 @@ The broker still executes 100 at 100.6, and its run is a PASS. A client that
 books the repeat holds 140 at 100.428571, and only your test can see that:
 
 ```text
-the application's books differ from the broker's:
+the application's books differ from what the broker executed:
                broker      application
+  OrdStatus    2           2
   CumQty       100         140
   AvgPx        100.600000  100.428571
   executions   2           3

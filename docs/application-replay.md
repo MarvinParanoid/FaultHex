@@ -62,9 +62,10 @@ to the JSON can leave you with an old `ok (cached)`.
 
 ```text
 === RUN   TestRepeatedFillIsBookedOnce
-    repeat_test.go:36: broker verdict: PASS
---- PASS: TestRepeatedFillIsBookedOnce (0.18s)
+    repeat_test.go:34: broker verdict: PASS
+--- PASS: TestRepeatedFillIsBookedOnce (0.72s)
 PASS
+ok  	example.com/trader	0.724s
 ```
 
 The application skips a report whose ExecID it has already booked
@@ -88,23 +89,26 @@ DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 
 ```text
 === RUN   TestRepeatedFillIsBookedOnce
-    repeat_test.go:36: broker verdict: PASS
-    repeat_test.go:41: the application's books differ from the broker's:
+    repeat_test.go:34: broker verdict: PASS
+    repeat_test.go:38: the application's books differ from what the broker executed:
                        broker      application
+          OrdStatus    2           2
           CumQty       100         140
           AvgPx        100.600000  100.428571
           executions   2           3
-        evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-3476886299/run
+        evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-1545286397/run
     faulthex.go:233: FaultHex scenario: PASS
           serve: the scenario completed (ended by initiator_logout)
           reason: initiator_logout
-          evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-3476886299/run
---- FAIL: TestRepeatedFillIsBookedOnce (0.58s)
+          evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-1545286397/run
+--- FAIL: TestRepeatedFillIsBookedOnce (0.61s)
+FAIL
+FAIL	example.com/trader	0.613s
 FAIL
 ```
 
 The broker's verdict is PASS: it did everything the scenario says. The test
-fails because the application's books do not match the broker's. FaultHex did
+fails because the application's books do not match what the broker executed. FaultHex did
 not detect the double count. The test did, by comparing the two. `go test ./...`
 without `DOUBLE_COUNT` runs this test with the others, and it passes.
 
@@ -126,12 +130,12 @@ A failed test keeps its run directory, the `evidence:` line above.
 "avg_px": "100.600000",
 "executions": 2,
 "trades": [
-  { "event_id": 11, "exec_id": "SIM-EXEC-20261228054120444-2", "px": "100.00", "qty": 40 },
-  { "event_id": 13, "exec_id": "SIM-EXEC-20261228054120444-3", "px": "101.00", "qty": 60 }
+  { "event_id": 11, "exec_id": "SIM-EXEC-20261228054853401-2", "px": "100.00", "qty": 40 },
+  { "event_id": 13, "exec_id": "SIM-EXEC-20261228054853401-3", "px": "101.00", "qty": 60 }
 ],
 "repeats": [
   { "step": 2, "label": "", "state": "sent", "msg_type": "8",
-    "exec_id": "SIM-EXEC-20261228054120444-2", "poss_resend": false,
+    "exec_id": "SIM-EXEC-20261228054853401-2", "poss_resend": false,
     "msg_seq_num": 4, "event_id": 12,
     "source_step": 1, "source_label": "fill1", "source_action": "trade",
     "source_msg_seq_num": 3, "source_event_id": 11 }
