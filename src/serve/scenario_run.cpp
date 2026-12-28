@@ -2558,8 +2558,16 @@ json ScenarioRun::scripts_json() const {
                              {"repeat", repeat_json(i, &*r, k)}});
         continue;
       }
-      const bool executed = plan.action == Action::hold ? r->detail.empty()
-                                                        : r->hand_off == HandOff::handed_to_session;
+      // An expect sends nothing: it is executed when its expectation was met,
+      // and failed when it was reached and not met, whatever the reason
+      // (client_expectations says which).
+      const auto met = [&] {
+        const auto e = std::ranges::find_if(s.expects, [&](const ExpectRecord &x) { return x.step == k; });
+        return e != s.expects.end() && e->result == ExpectResult::met;
+      };
+      const bool executed = plan.action == Action::hold     ? r->detail.empty()
+                            : plan.action == Action::expect ? met()
+                                                            : r->hand_off == HandOff::handed_to_session;
       steps.push_back(json{{"index", r->index},
                            {"action", to_string(plan.action)},
                            {"label", plan.label},

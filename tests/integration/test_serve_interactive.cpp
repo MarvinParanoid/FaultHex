@@ -4,6 +4,7 @@
 // run leaves. Every number a test checks is worked out in the test from the
 // scenario, not read back from the broker. Synthetic identifiers only.
 
+#include "json_text.hpp"
 #include "serve_harness.hpp"
 
 #include <quickfix/FixFields.h>
@@ -1321,6 +1322,204 @@ TEST_CASE("interactive F-M56 probe: the client's next request after the scenario
   WARN("F-M56 probe: the cancel was registered " << margin
                                                  << " ms after the scenario settled (the old test allowed 200 ms)");
   CHECK(margin >= 0);
+}
+
+// F-OSS7-106: an expect step's state in summary.json follows its
+// expectation. An expect sends nothing, so it is executed when met and
+// failed when it was reached and not met; never failed because no report
+// was handed over. Each test reads the same run five ways: the step, the
+// expectation, its event, the summary's status and the outcome (the exit
+// code is the outcome's).
+namespace {
+
+/// "ack:executed expect:executed accept_cancel:executed": every step of the
+/// first script, by action and state.
+std::string step_states(const json &summary, std::size_t script = 0) {
+  std::string out;
+  for (const auto &s : summary.at("scripts").at(script).at("steps")) {
+    out += std::format("{}{}:{}", out.empty() ? "" : " ", text_of(s.at("action")), text_of(s.at("state")));
+  }
+  return out;
+}
+
+/// The events of a type, in order.
+std::vector<json> events_of(const ServeRun &run, std::string_view type) {
+  std::vector<json> out;
+  for (const auto &e : read_events(run.out() / "events.jsonl")) {
+    if (text_of(e.at("type")) == type) {
+      out.push_back(e);
+    }
+  }
+  return out;
+}
+
+/// The expect step of a script at `index`, as summary.json lists it.
+const json &step_at(const json &summary, std::size_t index, std::size_t script = 0) {
+  return summary.at("scripts").at(script).at("steps").at(index);
+}
+
+} // namespace
+
+TEST_CASE("F-OSS7-106: a met expect is an executed step", "[serve][interactive][f-oss7-106]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 100 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-106-M-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  REQUIRE(initiator->send(cancel_of("SYN-106-M-A", "SYN-106-M-B")));
+  REQUIRE(wait_answers(*initiator, 3));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "pass");
+  CHECK(expectation(summary).at("result") == "met");
+  CHECK(step_states(summary) == "ack:executed trade:executed expect:executed accept_cancel:executed");
+  // The step names the event that met its expectation.
+  CHECK(events_of(run, "expectation_activated").size() == 1);
+  const auto met = events_of(run, "expectation_met");
+  REQUIRE(met.size() == 1);
+  CHECK(step_at(summary, 2).at("event_id") == met[0].at("event_id"));
+  CHECK(events_of(run, "expectation_failed").empty());
+}
+
+TEST_CASE("F-OSS7-106: a missing request fails the expect step", "[serve][interactive][f-oss7-106]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 500 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-106-N-A", "100", "100.00")));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "fail");
+  CHECK(expectation(summary).at("result") == "not_received");
+  CHECK(step_states(summary) == "ack:executed expect:failed accept_cancel:not_reached");
+  CHECK(events_of(run, "expectation_failed").size() == 1);
+  CHECK(events_of(run, "expectation_met").empty());
+}
+
+TEST_CASE("F-OSS7-106: a request that is not the one expected fails the expect step",
+          "[serve][interactive][f-oss7-106]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-106-X-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(replace_of("SYN-106-X-A", "SYN-106-X-B", "100", "101.00")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "fail");
+  CHECK(expectation(summary).at("result") == "mismatch");
+  CHECK(step_states(summary) == "ack:executed expect:failed accept_cancel:not_reached");
+  CHECK(events_of(run, "expectation_failed").size() == 1);
+}
+
+TEST_CASE("F-OSS7-106: a request before the report it should follow fails, and no expect is met",
+          "[serve][interactive][f-oss7-106][f-m48]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "after_ms": 1500 },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-106-P-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(initiator->send(cancel_of("SYN-106-P-A", "SYN-106-P-B")));
+  REQUIRE(wait_answers(*initiator, 2));
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::fail);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "fail");
+  CHECK(expectation(summary).at("result") == "premature");
+  const auto states = step_states(summary);
+  CHECK(states.find("expect:executed") == std::string::npos);
+  CHECK(states.find("accept_cancel:not_reached") != std::string::npos);
+  CHECK(events_of(run, "expectation_met").empty());
+}
+
+TEST_CASE("F-OSS7-106: an expectation cut short by a disconnect fails the step; the run is an ERROR",
+          "[serve][interactive][f-oss7-106][f-m49]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "expect": { "request": "cancel", "within_ms": 10000 } },
+                               { "accept_cancel": {} })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-106-D-A", "100", "100.00")));
+  REQUIRE(wait_answers(*initiator, 1));
+  REQUIRE(run.wait_printed("expecting a cancel request")); // the window is open
+  initiator->stop(); // no Logout
+  const auto &outcome = run.finish();
+  CHECK(outcome.status == Status::error);
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK(summary.at("status") == "error");
+  CHECK(expectation(summary).at("result") == "not_evaluated");
+  CHECK(step_states(summary) == "ack:executed expect:failed accept_cancel:not_reached");
+  CHECK(events_of(run, "expectation_not_evaluated").size() == 1);
+  CHECK(events_of(run, "expectation_met").empty());
+  CHECK(events_of(run, "expectation_failed").empty());
+}
+
+TEST_CASE("F-OSS7-106: of several expects in turn, each step says what became of its own",
+          "[serve][interactive][f-oss7-106]") {
+  SECTION("both met") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {},
+                 scenario_one(R"({ "ack": {} },
+                                 { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 5000 } },
+                                 { "accept_replace": {} },
+                                 { "expect": { "request": "cancel", "within_ms": 5000 } },
+                                 { "accept_cancel": {} })"));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(limit_order("SYN-106-S-A", "100", "100.00")));
+    REQUIRE(wait_answers(*initiator, 1));
+    REQUIRE(initiator->send(replace_of("SYN-106-S-A", "SYN-106-S-B", "100", "101.00")));
+    REQUIRE(wait_answers(*initiator, 2));
+    REQUIRE(initiator->send(cancel_of("SYN-106-S-B", "SYN-106-S-C")));
+    REQUIRE(wait_answers(*initiator, 3));
+    const auto &outcome = run.finish();
+    initiator->stop();
+    CHECK(outcome.status == Status::pass);
+    const auto summary = read_json(run.out() / "summary.json");
+    CHECK(summary.at("status") == "pass");
+    CHECK(expectation(summary, 0).at("result") == "met");
+    CHECK(expectation(summary, 1).at("result") == "met");
+    CHECK(step_states(summary) ==
+          "ack:executed expect:executed accept_replace:executed expect:executed accept_cancel:executed");
+    CHECK(events_of(run, "expectation_met").size() == 2);
+  }
+  SECTION("the first met, the second missed") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {},
+                 scenario_one(R"({ "ack": {} },
+                                 { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 5000 } },
+                                 { "accept_replace": {} },
+                                 { "expect": { "request": "cancel", "within_ms": 500 } },
+                                 { "accept_cancel": {} })"));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(limit_order("SYN-106-T-A", "100", "100.00")));
+    REQUIRE(wait_answers(*initiator, 1));
+    REQUIRE(initiator->send(replace_of("SYN-106-T-A", "SYN-106-T-B", "100", "101.00")));
+    REQUIRE(wait_answers(*initiator, 2));
+    const auto &outcome = run.finish();
+    initiator->stop();
+    CHECK(outcome.status == Status::fail);
+    const auto summary = read_json(run.out() / "summary.json");
+    CHECK(summary.at("status") == "fail");
+    CHECK(expectation(summary, 0).at("result") == "met");
+    CHECK(expectation(summary, 1).at("result") == "not_received");
+    CHECK(step_states(summary) ==
+          "ack:executed expect:executed accept_replace:executed expect:failed accept_cancel:not_reached");
+  }
 }
 
 } // namespace faulthex::test

@@ -183,6 +183,12 @@ Not part of 0.2.0-alpha.1.
   lock for it. A message QuickFIX only stores, with the session logged off, is
   still unconfirmed, and handed over still does not mean delivered. Evidence,
   verdicts and exit codes are otherwise unchanged.
+- **A met `expect` is an `executed` step in `summary.json`.** Every `expect`
+  step the script reached was listed in `scripts[].steps[]` as `failed`, also
+  in a run that passed, because the state was taken from a report hand-off and
+  an `expect` sends none. It now follows the expectation: `executed` when met,
+  `failed` when reached and not met (`client_expectations` says why). Verdicts,
+  exit codes, `client_expectations` and `broker_state.json` are unchanged.
 
 ## [0.2.0-alpha.1] - Unreleased
 

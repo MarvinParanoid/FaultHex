@@ -920,7 +920,10 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
   `outcome`: `completed` (every script finished), `ended_by_policy` (an
   `end_run` policy ended the run) or `not_completed`;
 - `scripts`: each script's state and every step, `executed`, `failed` or
-  `not_reached`, with its planned and actual time and how late it was;
+  `not_reached`, with its planned and actual time and how late it was. An
+  `expect` sends nothing: it is `executed` when its expectation was met and
+  `failed` when the script reached it and it was not met, for whatever reason;
+  `client_expectations` says which;
 - for every step that sends a report, its `stages`: `business_transition`
   (`committed`, `refused`, or `not_attempted` when the step never reached
   the broker's book), `report_constructed`, `pre_send` (`passed`, `failed`),
