@@ -92,7 +92,7 @@ Two more send a report again ([Repeating a report](#repeating-a-report)):
 
 | File | The broker | Send | Check in your application |
 |---|---|---|---|
-| `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest | a limit buy for 100 at 100.00 | Filled 100, two executions, not 140 |
+| `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest @ 101.00 | a limit buy for 100 at 101.00 | Filled 100 at an average of 100.6, two executions; not 140 at 100.428571 |
 | `stale-cancel-reject-then-client-cancel.json` | refuses a cancel, sends the refusal again while your replace is pending, confirms the replace, waits for a cancel | a limit buy, a cancel, a replace to 101.00, a cancel | your last cancel names the replace in OrigClOrdID (41) |
 
 The files' own `description` gives the quantities and prices.
@@ -100,7 +100,7 @@ The files' own `description` gives the quantities and prices.
 There is no example file for an expiry; the step is
 [`{ "expire": {} }`](#steps), in the place of `cancel`.
 
-Six more, already set up for automated tests, are in the repository with
+Seven more, already set up for automated tests, are in the repository with
 [complete Go and Python tests](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
 
 ## The file
@@ -639,6 +639,9 @@ Nothing here is a session-level retransmission (PossDupFlag 43=Y, answered by
 your FIX engine below your application). A repeat reaches your application's
 message handler as any other report does.
 
+For a walk-through with a test that fails, see
+[Application replay](https://github.com/MarvinParanoid/FaultHex/blob/main/docs/application-replay.md).
+
 ### The step
 
 ```json
@@ -749,14 +752,15 @@ fill, MsgSeqNum 3) sent as MsgSeqNum 4 under the same ExecID:
 {
   "status": "Filled",
   "cum_qty": 100,
+  "avg_px": "100.600000",
   "executions": 2,
   "trades": [
-    { "event_id": 11, "exec_id": "SIM-EXEC-20261227191933006-2", "px": "100.00", "qty": 40 },
-    { "event_id": 13, "exec_id": "SIM-EXEC-20261227191933006-3", "px": "100.00", "qty": 60 }
+    { "event_id": 11, "exec_id": "SIM-EXEC-20261228054345522-2", "px": "100.00", "qty": 40 },
+    { "event_id": 13, "exec_id": "SIM-EXEC-20261228054345522-3", "px": "101.00", "qty": 60 }
   ],
   "repeats": [
     { "step": 2, "label": "", "state": "sent", "msg_type": "8",
-      "exec_id": "SIM-EXEC-20261227191933006-2", "poss_resend": false,
+      "exec_id": "SIM-EXEC-20261228054345522-2", "poss_resend": false,
       "msg_seq_num": 4, "event_id": 12,
       "source_step": 1, "source_label": "fill1", "source_action": "trade",
       "source_msg_seq_num": 3, "source_event_id": 11 }
@@ -781,7 +785,7 @@ fill, MsgSeqNum 3) sent as MsgSeqNum 4 under the same ExecID:
 
 | File | The broker | Send | Check in your application |
 |---|---|---|---|
-| `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest @ 100.00 | a limit buy for 100 at 100.00 | Filled 100, two executions, not 140 |
+| `duplicate-partial-fill.json` | fills 40 @ 100.00, sends that fill again, fills the rest @ 101.00 | a limit buy for 100 at 101.00 | Filled 100 at an average of 100.6, two executions; not 140 at 100.428571 |
 | `stale-cancel-reject-then-client-cancel.json` | refuses your cancel; while your replace is Pending Replace, sends that refusal again; confirms the replace; waits for a cancel | a limit buy for 100 at 100.00 (X), a cancel (Y), a replace to 101.00 (W), then a cancel | the order is held under W at 101.00 after Replaced; your last cancel names W in OrigClOrdID (41). A cancel that names X fails the run |
 
 In a test with the pytest helper, `connect`, `buy` and `wait_done` standing for
@@ -800,6 +804,7 @@ def test_a_repeated_fill_is_booked_once(faulthex):
 
     # Your application's books: the test.
     assert order.cum_qty == Decimal("100")
+    assert order.avg_px == Decimal("100.6")
     assert order.executions == 2
 
     result = broker.wait()

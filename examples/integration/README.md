@@ -18,7 +18,9 @@ python3 -m venv ~/faulthex-venv
 (cd examples/integration/python && ~/faulthex-venv/bin/python -m pytest)
 ```
 
-The parentheses keep the change of directory to that one line.
+The parentheses keep the change of directory to that one line. Go keeps the
+result of a passing test and does not notice a changed scenario file: after you
+edit one, run `go test -count=1 ./...`.
 
 `trader.go` and `trader.py` are the applications; they do not know FaultHex.
 `trader_test.go` and `test_trader.py` are the examples to copy from. Every test
@@ -38,3 +40,8 @@ fills, two orders at once, a run that is expected to fail.
 The `acceptance` files check what a failing test prints, also when the application
 loses an execution, invents one, or keeps a replaced ClOrdID while the broker's
 verdict is PASS.
+
+`repeat_test.go` receives the same fill twice (`scenarios/duplicate-partial-fill.json`):
+the application books it once, by its ExecID. Run it with `DOUBLE_COUNT=1` to see an
+application that books it twice fail the test while the broker's run passes; see
+[Application replay](../../docs/application-replay.md).

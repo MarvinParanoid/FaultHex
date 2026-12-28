@@ -1,0 +1,16 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "duplicate-partial-fill",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "qty": "100" },
+      "steps": [
+        { "ack": {} },
+        { "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+        { "repeat_report": { "step": "fill1" } },
+        { "trade": { "qty": "rest", "px": "101.00" } }
+      ] }
+  ],
+  "unmatched_orders": "end_run",
+  "end": { "after_last_step_ms": 0, "logout": "await_initiator" }
+}

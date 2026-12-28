@@ -1,15 +1,15 @@
 {
   "schema": "faulthex.scenario/1",
   "name": "duplicate-partial-fill",
-  "description": "Buy 100 at a limit of 100.00: 40 @ 100.00, the same 40 reported again (same ExecID, new MsgSeqNum), then the rest @ 100.00. The broker executes 100, not 140; the client must book 100 in two executions.",
+  "description": "Buy 100 at a limit of 101.00: 40 @ 100.00, the same 40 reported again (same ExecID, new MsgSeqNum), then the rest @ 101.00. The broker executes 100 at an average of 100.600000; a client that books the repeat has 140 at 100.428571. The client must book 100 in two executions.",
   "orders": [
     { "id": "o1",
-      "match": { "side": "buy", "ord_type": "limit", "qty": "100", "limit_px": "100.00" },
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100", "limit_px": "101.00" },
       "steps": [
         {"ack": {}},
         {"trade": {"qty": "40", "px": "100.00"}, "label": "fill1"},
         {"repeat_report": {"step": "fill1"}, "after_ms": 200},
-        {"trade": {"qty": "rest", "px": "100.00"}, "after_ms": 200}
+        {"trade": {"qty": "rest", "px": "101.00"}, "after_ms": 200}
       ] }
   ]
 }
