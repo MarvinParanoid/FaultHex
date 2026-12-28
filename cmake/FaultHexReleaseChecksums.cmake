@@ -13,7 +13,11 @@
 # Check a finished set, for example before it is published:
 #   cmake -D VERIFY_DIR=<dir> -P cmake/FaultHexReleaseChecksums.cmake
 #
-# Optional: -D VERSION=<version>; default: FAULTHEX_VERSION in CMakeLists.txt.
+# Optional:
+#   -D VERSION=<version>     default: FAULTHEX_VERSION in CMakeLists.txt
+#   -D REVISION=<commit>     each archive's BUILD-INFO.txt has to name it
+#   -D PLATFORMS=<list>      default: "linux;windows". One platform alone, if
+#                            the other is not released
 #
 # Anything missing, extra, ambiguous or different is fatal. A matching sum
 # says the archive is the one the sum was made from; it is not a signature.
@@ -37,15 +41,52 @@ if(NOT VERSION MATCHES "^[0-9A-Za-z.-]+$")
   fail("'${VERSION}' is not a version")
 endif()
 
-# The platforms a release has, in the order SHA256SUMS lists them.
-set(archives
-  "faulthex-${VERSION}-linux-x86_64.tar.gz"
-  "faulthex-${VERSION}-windows-x86_64.zip")
+if(NOT DEFINED PLATFORMS)
+  set(PLATFORMS linux windows)
+endif()
+# In the order SHA256SUMS lists them.
+set(archives "")
+foreach(platform linux windows)
+  if(platform IN_LIST PLATFORMS)
+    set(extension "tar.gz")
+    if(platform STREQUAL "windows")
+      set(extension "zip")
+    endif()
+    list(APPEND archives "faulthex-${VERSION}-${platform}-x86_64.${extension}")
+    list(REMOVE_ITEM PLATFORMS ${platform})
+  endif()
+endforeach()
+if(PLATFORMS OR NOT archives)
+  fail("PLATFORMS may name linux and windows, not '${PLATFORMS}'")
+endif()
+
+# Fatal unless the archive's BUILD-INFO.txt names REVISION.
+function(check_revision dir archive work)
+  if(NOT DEFINED REVISION)
+    return()
+  endif()
+  set(info "faulthex-${VERSION}/BUILD-INFO.txt")
+  file(REMOVE_RECURSE "${work}")
+  file(MAKE_DIRECTORY "${work}")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${dir}/${archive}" -- "${info}"
+    WORKING_DIRECTORY "${work}" OUTPUT_VARIABLE out ERROR_VARIABLE out RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0 OR NOT EXISTS "${work}/${info}")
+    fail("cannot read ${info} in ${archive}: ${out}")
+  endif()
+  file(STRINGS "${work}/${info}" line REGEX "^source_revision: ")
+  file(REMOVE_RECURSE "${work}")
+  if(NOT line STREQUAL "source_revision: ${REVISION}")
+    fail("${archive} is not of ${REVISION}: ${line}")
+  endif()
+endfunction()
 
 if(VERIFY_DIR)
   get_filename_component(VERIFY_DIR "${VERIFY_DIR}" ABSOLUTE)
   faulthex_check_checksums("${VERIFY_DIR}/SHA256SUMS" "${VERIFY_DIR}" ${archives})
-  message(STATUS "${VERIFY_DIR}/SHA256SUMS matches both archives of ${VERSION}")
+  foreach(archive IN LISTS archives)
+    check_revision("${VERIFY_DIR}" "${archive}" "${VERIFY_DIR}/.revision")
+  endforeach()
+  message(STATUS "${VERIFY_DIR}/SHA256SUMS matches: ${archives}")
   return()
 endif()
 
@@ -87,6 +128,7 @@ endforeach()
 foreach(archive IN LISTS archives)
   get_filename_component(dir "${path_of_${archive}}" DIRECTORY)
   faulthex_check_checksums("${path_of_${archive}.sha256}" "${dir}" "${archive}")
+  check_revision("${dir}" "${archive}" "${OUTPUT_DIR}.revision")
 endforeach()
 
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
