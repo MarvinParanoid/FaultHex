@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // Options changes the defaults. The zero value of every field is usable.
@@ -138,8 +139,9 @@ type CancelReject struct {
 
 // String is short: a failed test prints it.
 func (o Order) String() string {
+	id := strconv.Quote(o.ClOrdID) // it may hold any byte
 	return fmt.Sprintf("order %s %s: %s, %d of %d at %s, trades: %d",
-		o.Script, o.ClOrdID, o.Status, o.CumQty, o.OrderQty, o.AvgPx, len(o.Trades))
+		o.Script, id[1:len(id)-1], o.Status, o.CumQty, o.OrderQty, o.AvgPx, len(o.Trades))
 }
 
 // Reject is one message refused at the session or the business level.
@@ -525,8 +527,9 @@ func readBook(dir string, s *summary) (orders []Order, err error) {
 	}
 	for _, field := range *s.Text.Cut {
 		if strings.HasSuffix(field, "cl_ord_id") {
-			return nil, fmt.Errorf("this run has a ClOrdID that FaultHex cut to 128 bytes in its evidence (%s); "+
-				"two of them could look the same. Use shorter ClOrdIDs", field)
+			return nil, fmt.Errorf("a ClOrdID of this run is longer than 128 bytes, and FaultHex cut it in its evidence "+
+				"(%s). Two cut ones could look the same, so no order of the run can be compared. "+
+				"The scenario's result stands. Use ClOrdIDs of at most 128 bytes in this test", field)
 		}
 	}
 	text, err := readPublished(filepath.Join(dir, "broker_state.json"), time.Now().Add(heldTimeout), nil)
@@ -597,6 +600,33 @@ func (e entry) text(field string) string {
 	return v
 }
 
+var escaped = regexp.MustCompile(`\\x[0-9A-F]{2}`)
+
+// wire returns a text from the wire as it was there. FaultHex writes a
+// backslash, a control character and a byte that is not UTF-8 as \xHH, and
+// nothing else so. Undone once, and written again to prove that nothing was
+// guessed.
+func (e entry) wire(written string) string {
+	value := escaped.ReplaceAllStringFunc(written, func(x string) string {
+		b, _ := strconv.ParseUint(x[2:], 16, 8)
+		return string([]byte{byte(b)})
+	})
+	again := ""
+	for rest := value; rest != ""; {
+		r, n := utf8.DecodeRuneInString(rest)
+		if r < 0x20 || r == 0x7F || r == '\\' || r == utf8.RuneError && n == 1 {
+			again += fmt.Sprintf(`\x%02X`, rest[0])
+		} else {
+			again += rest[:n]
+		}
+		rest = rest[n:]
+	}
+	if again != written {
+		e.fail("%q is not a text as FaultHex writes it", written)
+	}
+	return value
+}
+
 func (e entry) quantity(field string) int64 {
 	v := get[int64](e, field)
 	if v < 0 {
@@ -636,15 +666,18 @@ func (e entry) entries(field, kind, key string) (out []entry) {
 }
 
 func (e entry) order() Order {
-	o := Order{Script: e.text("script"), OrderID: e.text("order_id"), ClOrdID: e.text("cl_ord_id"),
-		Symbol: e.text("symbol"), Side: e.text("side"), OrdType: e.text("ord_type"),
+	o := Order{Script: e.text("script"), OrderID: e.text("order_id"), ClOrdID: e.wire(e.text("cl_ord_id")),
+		Symbol: e.wire(e.text("symbol")), Side: e.text("side"), OrdType: e.text("ord_type"),
 		OrderQty: e.quantity("order_qty"), Price: e.limit("price"), Status: e.text("status"),
 		CumQty: e.quantity("cum_qty"), LeavesQty: e.quantity("leaves_qty"), AvgPx: e.price("avg_px")}
 	if o.OrdStatus = ordStatus[o.Status]; o.OrdStatus == "" {
 		e.fail("status is %q", o.Status)
 	}
+	if _, ok := e.fields["versions"]; !ok {
+		e.fail("versions is missing: this FaultHex is older than this helper")
+	}
 	for _, v := range e.entries("versions", "version", "cl_ord_id") {
-		o.Versions = append(o.Versions, Version{v.text("cl_ord_id"), v.quantity("order_qty"), v.limit("price")})
+		o.Versions = append(o.Versions, Version{v.wire(v.text("cl_ord_id")), v.quantity("order_qty"), v.limit("price")})
 	}
 	if len(o.Versions) == 0 {
 		e.fail("versions is empty")
@@ -653,7 +686,7 @@ func (e entry) order() Order {
 		if _, ok := x.fields["cl_ord_id"]; !ok {
 			x.fail("cl_ord_id is missing: this FaultHex is older than this helper")
 		}
-		trade := Trade{x.text("exec_id"), x.quantity("qty"), x.price("px"), x.text("cl_ord_id")}
+		trade := Trade{x.text("exec_id"), x.quantity("qty"), x.price("px"), x.wire(x.text("cl_ord_id"))}
 		if !slices.ContainsFunc(o.Versions, func(v Version) bool { return v.ClOrdID == trade.ClOrdID }) {
 			x.fail("cl_ord_id is %q, which is no version of the order", trade.ClOrdID)
 		}
@@ -661,7 +694,7 @@ func (e entry) order() Order {
 	}
 	for _, r := range e.entries("cancel_rejects", "cancel reject", "cl_ord_id") {
 		o.CancelRejects = append(o.CancelRejects,
-			CancelReject{get[string](r, "cl_ord_id"), get[string](r, "orig_cl_ord_id"), r.quantity("cxl_rej_reason")})
+			CancelReject{r.wire(get[string](r, "cl_ord_id")), r.wire(get[string](r, "orig_cl_ord_id")), r.quantity("cxl_rej_reason")})
 	}
 	return o
 }

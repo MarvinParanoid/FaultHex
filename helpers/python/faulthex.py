@@ -112,7 +112,7 @@ class Order:
     cancel_rejects: Tuple[CancelReject, ...]
 
     def __repr__(self):
-        return (f"<Order {self.script} {self.cl_ord_id}: {self.status}, {self.cum_qty} of {self.order_qty} "
+        return (f"<Order {self.script} {repr(self.cl_ord_id)[1:-1]}: {self.status}, {self.cum_qty} of {self.order_qty} "
                 f"at {self.avg_px}, trades: {len(self.trades)}>")
 
 
@@ -485,8 +485,9 @@ def _read_book(directory, summary):
         raise ValueError(f"summary.json does not say which ClOrdIDs were cut, or which orders came ({e!r}); "
                          "the FaultHex binary and the helper do not fit together") from None
     if cut:
-        raise ValueError("this run has a ClOrdID that FaultHex cut to 128 bytes in its evidence "
-                         f"({', '.join(cut)}); two of them could look the same. Use shorter ClOrdIDs")
+        raise ValueError("a ClOrdID of this run is longer than 128 bytes, and FaultHex cut it in its evidence "
+                         f"({', '.join(cut)}). Two cut ones could look the same, so no order of the run can be "
+                         "compared. The scenario's result stands. Use ClOrdIDs of at most 128 bytes in this test")
     try:
         book = _Entry("broker_state.json", json.loads(_read(directory / "broker_state.json")))
     except ValueError as e:
@@ -502,7 +503,9 @@ def _read_book(directory, summary):
 
 def _order(o):
     of = f" of {o.name}"
-    versions = tuple(Version(v.text("cl_ord_id"), v.quantity("order_qty"), v.price("price", optional=True))
+    if "versions" not in o.fields:
+        raise ValueError(f"{o.name} has no versions: this FaultHex is older than this helper")
+    versions = tuple(Version(v.wire("cl_ord_id"), v.quantity("order_qty"), v.price("price", optional=True))
                      for v in o.entries("versions", "version", "cl_ord_id", of))
     status = o.text("status")
     if status not in _ORD_STATUS:
@@ -513,14 +516,14 @@ def _order(o):
     for t in trades:
         if "cl_ord_id" not in t.fields:
             raise ValueError(f"{t.name} has no cl_ord_id: this FaultHex is older than this helper")
-        if t.text("cl_ord_id") not in [v.cl_ord_id for v in versions]:
+        if t.wire("cl_ord_id") not in [v.cl_ord_id for v in versions]:
             raise ValueError(f"{t.name} has the cl_ord_id {t.text('cl_ord_id')!r}, which is no version of the order")
     return Order(
-        o.text("script"), o.text("order_id"), o.text("cl_ord_id"), o.text("symbol"), o.text("side"), o.text("ord_type"),
+        o.text("script"), o.text("order_id"), o.wire("cl_ord_id"), o.wire("symbol"), o.text("side"), o.text("ord_type"),
         o.quantity("order_qty"), o.price("price", optional=True), status, _ORD_STATUS[status],
         o.quantity("cum_qty"), o.quantity("leaves_qty"), o.price("avg_px"), versions,
-        tuple(Trade(t.text("exec_id"), t.quantity("qty"), t.price("px"), t.text("cl_ord_id")) for t in trades),
-        tuple(CancelReject(r.text("cl_ord_id", empty=True), r.text("orig_cl_ord_id", empty=True), r.quantity("cxl_rej_reason"))
+        tuple(Trade(t.text("exec_id"), t.quantity("qty"), t.price("px"), t.wire("cl_ord_id")) for t in trades),
+        tuple(CancelReject(r.wire("cl_ord_id", empty=True), r.wire("orig_cl_ord_id", empty=True), r.quantity("cxl_rej_reason"))
               for r in o.entries("cancel_rejects", "cancel reject", "cl_ord_id", of)))
 
 
@@ -542,6 +545,17 @@ class _Entry:
 
     def text(self, field, empty=False):
         return self._get(field, lambda v: isinstance(v, str) and (v or empty), "a text")
+
+    def wire(self, field, empty=False):
+        """A text from the wire, as it was there. FaultHex writes a backslash, a
+        control character and a byte that is not UTF-8 as \\xHH, and nothing else
+        so. Undone once, and written again to prove that nothing was guessed.
+        Such a byte becomes what errors="surrogateescape" makes of it."""
+        written = self.text(field, empty)
+        value = re.sub(rb"\\x([0-9A-F]{2})", lambda m: bytes([int(m[1], 16)]), written.encode()).decode("utf-8", "surrogateescape")
+        if written != re.sub(r"[\x00-\x1f\x7f\\\udc80-\udcff]", lambda m: f"\\x{ord(m[0]) & 0xFF:02X}", value):
+            raise ValueError(f"{self.name}: {field} is {written!r}, which FaultHex does not write")
+        return value
 
     def quantity(self, field):
         return self._get(field, lambda v: type(v) is int and 0 <= v < 2**63, "a quantity")

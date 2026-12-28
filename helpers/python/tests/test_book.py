@@ -218,6 +218,9 @@ def test_an_older_faulthex(book):
     with pytest.raises(FaultHexError, match="trade 'E2' of order 'o1' has no cl_ord_id: this FaultHex is older than this helper"):
         with book(old) as broker:
             broker.wait().order("o1")
+    with pytest.raises(FaultHexError, match="order 'o1' has no versions: this FaultHex is older than this helper"):
+        with book(without(an_order(trades=[]), "versions")) as broker:  # older still
+            broker.wait().order("o1")
     with book(old) as broker:  # what does not ask for the book works as before
         broker.wait().require_pass()
     with book(an_order(trades=[], cum_qty=0, leaves_qty=100, avg_px="0.000000", status="New")) as broker:
@@ -237,13 +240,12 @@ def test_unknown_fields_are_ignored(book):
                                    "requests.cl_ord_id", "requests.orig_cl_ord_id", "some_new.cl_ord_id"])
 def test_a_cut_cl_ord_id_closes_the_whole_book(book, field):
     long, other = an_order("o1", CUT), an_order("o2", "Y")
-    with pytest.raises(FaultHexError, match=f"cut to 128 bytes in its evidence .*{field}.*Use shorter ClOrdIDs"):
+    with pytest.raises(FaultHexError, match=f"longer than 128 bytes.*{field}.*Use ClOrdIDs of at most 128 bytes"):
         with book(long, other, summary=a_summary(long, other, cut=["orders.text", field])) as broker:
             broker.wait().order("o2")
 
 
-@pytest.mark.parametrize("cl_ord_id", ["P" * 127, "P" * 128, CUT, "A\\x5C1", "A\\xFF2"],
-                         ids=["127", "128", "whole, but looks cut", "backslash", "escaped byte"])
+@pytest.mark.parametrize("cl_ord_id", ["P" * 127, "P" * 128, CUT], ids=["127", "128", "whole, but looks cut"])
 def test_a_whole_cl_ord_id_is_not_taken_for_a_cut_one(book, cl_ord_id):
     order = an_order("o1", cl_ord_id)
     with book(order, summary=a_summary(order, cut=["broker_state.symbol", "session.sequence.detail"])) as broker:
@@ -259,6 +261,31 @@ def test_not_said_to_be_whole_is_not_whole(book, encoding):
         summary["text_encoding"] = encoding
     with pytest.raises(FaultHexError, match="does not say which ClOrdIDs were cut"):
         with book(an_order(), summary=summary) as broker:
+            broker.wait().order("o1")
+
+
+# ---- a text from the wire, written with \\xHH where it is not plain (F-I54) ----
+
+@pytest.mark.parametrize("written, sent", [
+    (r"A\x5C1", r"A\1"), (r"A\x5Cx5C1", r"A\x5C1"), (r"A\x5C\x5C1", r"A\\1"), (r"A\x5Cx5Cx5C1", r"A\x5Cx5C1"),
+    (r"\x5C", "\\"), (r"\x5Cx", r"\x"), (r"\x5Cx41", r"\x41"), (r"\x5Cx5c", r"\x5c"), (r"\x5Cu0041", r"\u0041"),
+    (r"A\x021", "A\x021"), (r"A\x5Cx021", r"A\x021"), (r"\x7F", "\x7f"),
+    (r"\xE9", "\udce9"), (r"\x5CxE9", r"\xE9"), (r"\xE2\x82", "\udce2\udc82"), ("\u00e9", "\u00e9"),
+    ("\ufffd\u20ac\U0001F600", "\ufffd\u20ac\U0001F600"), (r"\x5C" * 128, "\\" * 128), ("x5C", "x5C")], ids=ascii)
+def test_a_text_from_the_wire(book, written, sent):
+    """Every pair looks like another one."""
+    refused = {"cl_ord_id": written, "orig_cl_ord_id": written, "cxl_rej_reason": 2}
+    with book(an_order("o1", written, symbol=written, cancel_rejects=[refused])) as broker:
+        order = broker.wait().order("o1")
+        print(order)  # whatever is in it
+    assert {order.cl_ord_id, order.symbol, order.versions[1].cl_ord_id, order.trades[0].cl_ord_id,
+            order.cancel_rejects[0].cl_ord_id, order.cancel_rejects[0].orig_cl_ord_id} == {sent}
+
+
+@pytest.mark.parametrize("damaged", [r"A\1", "\\", r"\x", r"\x5", r"\x5c", r"\x41", r"\xC3\xA9", "\\x5C\\", "A\x02", "A\x7f"], ids=ascii)
+def test_a_text_faulthex_does_not_write(book, damaged):
+    with pytest.raises(FaultHexError, match="cl_ord_id is .* which FaultHex does not write"):
+        with book(an_order("o1", damaged)) as broker:
             broker.wait().order("o1")
 
 

@@ -291,6 +291,9 @@ func TestAnOlderFaultHex(t *testing.T) {
 	if orders, err := read(t, text(bookOf(o)), summaryOf(nil, nil, o)); err != nil || len(orders) != 1 {
 		t.Errorf("nothing in it is unknown: %v", err)
 	}
+	delete(o, "versions") // older still
+	_, err = read(t, text(bookOf(o)), summaryOf(nil, nil, o))
+	wantError(t, err, `order "o1": versions is missing: this FaultHex is older than this helper`)
 }
 
 func TestUnknownFieldsAreIgnored(t *testing.T) {
@@ -320,9 +323,9 @@ func TestCutClOrdID(t *testing.T) {
 		"requests.cl_ord_id", "requests.orig_cl_ord_id", "some_new.cl_ord_id"} {
 		long, other := anOrder("o1", cut, cut), anOrder("o2", "Y", "Y")
 		_, err := read(t, text(bookOf(long, other)), summaryOf(nil, []string{"orders.text", field}, long, other))
-		wantError(t, err, "cut to 128 bytes in its evidence", field, "Use shorter ClOrdIDs")
+		wantError(t, err, "longer than 128 bytes", field, "Use ClOrdIDs of at most 128 bytes")
 	}
-	for _, whole := range []string{strings.Repeat("P", 127), strings.Repeat("P", 128), cut, `A\x5C1`, `A\xFF2`} {
+	for _, whole := range []string{strings.Repeat("P", 127), strings.Repeat("P", 128), cut} {
 		o := anOrder("o1", whole, whole)
 		orders, err := read(t, text(bookOf(o)), summaryOf(nil, []string{"broker_state.symbol", "session.sequence.detail"}, o))
 		if err != nil || orders[0].Trades[1].ClOrdID != whole {
@@ -335,6 +338,40 @@ func TestCutClOrdID(t *testing.T) {
 		s["text_encoding"] = encoding
 		_, err := read(t, text(bookOf(o)), s)
 		wantError(t, err, "does not say which ClOrdIDs were cut")
+	}
+}
+
+// What FaultHex writes, and what was sent. Every pair looks like another one.
+func TestTextFromTheWire(t *testing.T) {
+	for written, sent := range map[string]string{
+		`A\x5C1`: `A\1`, `A\x5Cx5C1`: `A\x5C1`, `A\x5C\x5C1`: `A\\1`, `A\x5Cx5Cx5C1`: `A\x5Cx5C1`, `\x5C`: `\`, `\x5Cx`: `\x`,
+		`\x5Cx41`: `\x41`, `\x5Cx5c`: `\x5c`, `\x5Cu0041`: `\u0041`, `A\x021`: "A\x021", `A\x5Cx021`: `A\x021`, `\x7F`: "\x7f",
+		`\xE9`: "\xe9", `\x5CxE9`: `\xE9`, `\xE2\x82`: "\xe2\x82", "\u00e9": "\u00e9", "\ufffd\u20ac\U0001F600": "\ufffd\u20ac\U0001F600",
+		strings.Repeat(`\x5C`, 128): strings.Repeat(`\`, 128), "x5C": "x5C"} {
+		o := anOrder("o1", written, written)
+		o["symbol"] = written
+		refused := o["cancel_rejects"].([]object)[0]
+		refused["cl_ord_id"], refused["orig_cl_ord_id"] = written, written
+		orders, err := read(t, text(bookOf(o)), summaryOf(nil, nil, o))
+		if err != nil {
+			t.Errorf("%q: %v", written, err)
+			continue
+		}
+		got := orders[0]
+		for _, value := range []string{got.ClOrdID, got.Symbol, got.Versions[1].ClOrdID, got.Trades[0].ClOrdID,
+			got.CancelRejects[0].ClOrdID, got.CancelRejects[0].OrigClOrdID} {
+			if value != sent {
+				t.Errorf("%q was sent as %q, not as %q", written, sent, value)
+			}
+		}
+	}
+	for _, damaged := range []string{`A\1`, `\`, `\x`, `\x5`, `\x5c`, `\x41`, `\xC3\xA9`, `\x5C\`, "A\x02", "A\x7f"} {
+		o := anOrder("o1", damaged, damaged)
+		_, err := read(t, text(bookOf(o)), summaryOf(nil, nil, o))
+		wantError(t, err, "is not a text as FaultHex writes it")
+	}
+	if got := (Order{ClOrdID: "A\n\xff\""}).String(); !strings.Contains(got, `A\n\xff\":`) {
+		t.Error(got)
 	}
 }
 
