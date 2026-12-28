@@ -16,6 +16,10 @@
 # The archives to publish are the ones of the accepted run, not a second build:
 # see "Release archives" in docs/building.md.
 #
+# The actions run on the runner, never in the AlmaLinux container, whose glibc is
+# older than what their Node.js needs. They are pinned by commit, so that what
+# makes the archives does not change between two runs.
+#
 # This workflow publishes nothing: no GitHub Release, no tag, no push, no
 # deployment. It needs no secret and reads the repository only.
 
@@ -51,7 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -60,7 +64,7 @@ jobs:
           docker run --rm -v "$PWD:/faulthex-checkout" -w /faulthex-checkout -e "RELEASE_REVISION=$GITHUB_SHA" \
             "$(cat tools/release/linux-image.txt)" tools/release/build-linux-kit.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: faulthex-linux-x86_64
           path: |
@@ -69,7 +73,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: logs-linux-x86_64
@@ -94,11 +98,11 @@ jobs:
           - debian:12
           - debian:13
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: faulthex-linux-x86_64
           path: kits
@@ -128,7 +132,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -167,9 +171,14 @@ jobs:
         run: |
           cmake -D BUILD_DIR=build/msvc-release -D OUTPUT_DIR=dist -D RELEASE=ON -D "SOURCE_REVISION=$env:GITHUB_SHA" -P cmake/FaultHexPackage.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dumpbin /nologo /dependents build/msvc-release/src/faulthex.exe
 
-      - uses: actions/upload-artifact@v4
+      # The same bytes as in the archive: packaging compared them.
+      - name: The program needs only DLLs of Windows
+        run: |
+          cmake -D PROGRAM=build/msvc-release/src/faulthex.exe -D LISTING=build/msvc-release/imports.txt -P cmake/FaultHexWindowsImports.cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: faulthex-windows-x86_64
           path: |
@@ -178,12 +187,13 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: logs-windows-x86_64
           path: |
             build/msvc-release/BUILD-INFO.txt.in
+            build/msvc-release/imports.txt
             build/msvc-release/CMakeCache.txt
             build/msvc-release/CMakeFiles/CMakeConfigureLog.yaml
             build/msvc-release/Testing/Temporary/LastTest.log
@@ -201,16 +211,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: faulthex-linux-x86_64
           path: kits/linux
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: faulthex-windows-x86_64
           path: kits/windows
@@ -222,7 +232,17 @@ jobs:
         working-directory: release
         run: sha256sum --check --strict SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - name: PowerShell agrees
+        shell: pwsh
+        working-directory: release
+        run: |
+          foreach ($Archive in Get-ChildItem -File -Path faulthex-*.tar.gz, faulthex-*.zip) {
+            $Expected = (Select-String -LiteralPath SHA256SUMS -SimpleMatch "  $($Archive.Name)").Line.Split(' ')[0]
+            if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Expected) { Write-Error "$Archive"; exit 1 }
+            "$($Archive.Name): OK"
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: faulthex-SHA256SUMS
           path: release/SHA256SUMS

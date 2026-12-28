@@ -263,7 +263,7 @@ endif()
 
 # The checks behind the kits, in every configuration: each one accepts a good
 # input and refuses every damaged one.
-foreach(check release_checksums kit_docs build_info source_revision)
+foreach(check release_checksums kit_docs build_info source_revision windows_imports)
   add_test(NAME kit.check.${check} COMMAND ${CMAKE_COMMAND}
     "-DWORK=${FAULTHEX_CLI_RUNS}/kit check ${check}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/${check}.cmake"
