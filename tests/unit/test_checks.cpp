@@ -25,6 +25,7 @@
 #include <vector>
 
 using faulthex::experiment::compare_ledgers;
+using faulthex::experiment::evaluate_execution_delivered;
 using faulthex::experiment::evaluate_only_expected_disruption;
 using faulthex::experiment::evaluate_recovery;
 using faulthex::experiment::evaluate_transport_intact;
@@ -1035,5 +1036,177 @@ TEST_CASE("a late replay write keeps the rest of the recovery chain as it was",
         Check{.id = "ledgers.agree", .kind = CheckKind::invariant, .statement = "",
               .satisfied = false, .observed = {}, .evidence = {}}};
     CHECK(classify(checks) == Status::error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// REL-B.1 W01 -- the baseline's report, written after the end of the scenario
+// ---------------------------------------------------------------------------
+//
+// `faulthex demo baseline` ends its scenario as soon as the client has applied
+// the fill. The relay records `frame_forwarded` from its own thread when the
+// write completes, and the client can read the bytes and apply the report
+// before that thread runs: on a busy machine the record lands after
+// `scenario_complete`. Cut there, a delivered report looked missing and the
+// run was an ERROR (12 of 60 runs on a loaded CPU). The sequence below is the
+// one such a run wrote, up to the end of the scenario.
+
+namespace {
+
+const nlohmann::json kTrade{{"connection", 1}, {"direction", "b2c"}, {"frame", report(3, false)}};
+
+/// A baseline run up to `scenario_complete`, the fill decoded and not yet
+/// recorded as written.
+Journal baseline_until_the_fill() {
+  Journal j;
+  j.open(1);
+  j.frame(1, "c2b", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.frame(1, "b2c", {{"msg_type", "A"}, {"seq_num", 1}, {"poss_dup", false}});
+  j.frame(1, "c2b", {{"msg_type", "D"}, {"seq_num", 2}, {"poss_dup", false}});
+  j.frame(1, "b2c", {{"msg_type", "8"}, {"exec_id", "ACK-001"}, {"exec_type", "0"},
+                     {"seq_num", 2}, {"poss_dup", false}});
+  j.add("frame_observed", kTrade);
+  return j;
+}
+
+Journal one(const char *type, const nlohmann::json &context) {
+  Journal j;
+  j.add(type, context);
+  return j;
+}
+
+} // namespace
+
+TEST_CASE("W01: a report written during the scenario was delivered", "[checks][w01]") {
+  // W01-T01, the order a quiet machine produces.
+  auto during = baseline_until_the_fill();
+  during.add("frame_forwarded", kTrade);
+  const auto found = evaluate_execution_delivered(during.records(), kExecId);
+  CHECK(found.held);
+  CHECK(found.observed == "ExecutionReport(TRADE-001) frames forwarded b2c: 1");
+  CHECK(found.evidence == std::vector<std::uint64_t>{during.records().back().id});
+}
+
+TEST_CASE("W01: a report decoded during the scenario and written after it was delivered",
+          "[checks][w01]") {
+  // W01-T02, the order of the runs that ended in ERROR.
+  const auto during = baseline_until_the_fill();
+  auto after = one("frame_forwarded", kTrade);
+  after.records().back().id = 100; // recorded after scenario_complete
+  const auto found = evaluate_execution_delivered(during.records(), kExecId, after.records());
+  CHECK(found.held);
+
+  // Read the way it was read before W01 -- the scenario's own records only --
+  // the same run is a missing report.
+  CHECK_FALSE(evaluate_execution_delivered(during.records(), kExecId).held);
+
+  // W01-T06: the late record is cited, so the evidence still says which event
+  // proves the delivery; and what is said about it reads as in a quiet run.
+  CHECK(found.evidence == std::vector<std::uint64_t>{100});
+  CHECK(found.observed == "ExecutionReport(TRADE-001) frames forwarded b2c: 1");
+
+  // The transport check already read this order this way.
+  CHECK(evaluate_transport_intact(during.records(), after.records()).held);
+}
+
+TEST_CASE("W01: a report that was not written is not delivered, whenever it was recorded",
+          "[checks][w01]") {
+  const auto during = baseline_until_the_fill();
+
+  SECTION("W01-T03: no ending at all") {
+    CHECK_FALSE(evaluate_execution_delivered(during.records(), kExecId, {}).held);
+  }
+  SECTION("W01-T03: never decoded, nothing written") {
+    Journal quiet;
+    quiet.open(1);
+    CHECK_FALSE(evaluate_execution_delivered(quiet.records(), kExecId).held);
+  }
+  SECTION("W01-T04: the write failed after the end") {
+    CHECK_FALSE(evaluate_execution_delivered(
+                    during.records(), kExecId, one("frame_write_failed", kTrade).records())
+                    .held);
+  }
+  SECTION("W01-T04: the frame was abandoned after the end") {
+    CHECK_FALSE(evaluate_execution_delivered(
+                    during.records(), kExecId, one("frame_abandoned", kTrade).records())
+                    .held);
+  }
+  SECTION("W01-T07: written after the end and also failed, in either order") {
+    for (const char *other : {"frame_write_failed", "frame_abandoned"}) {
+      CAPTURE(other);
+      Journal first;
+      first.add("frame_forwarded", kTrade);
+      first.add(other, kTrade);
+      Journal last;
+      last.add(other, kTrade);
+      last.add("frame_forwarded", kTrade);
+      CHECK_FALSE(evaluate_execution_delivered(during.records(), kExecId, first.records()).held);
+      CHECK_FALSE(evaluate_execution_delivered(during.records(), kExecId, last.records()).held);
+    }
+  }
+  SECTION("W01-T07: written twice after the end") {
+    Journal twice;
+    twice.add("frame_forwarded", kTrade);
+    twice.add("frame_forwarded", kTrade);
+    CHECK_FALSE(evaluate_execution_delivered(during.records(), kExecId, twice.records()).held);
+  }
+}
+
+TEST_CASE("W01: only the late ending of that very frame counts", "[checks][w01]") {
+  // W01-T05: what is recorded after the end is the runner's teardown, except
+  // the one ending of a frame decoded before it.
+  const auto during = baseline_until_the_fill();
+
+  SECTION("a frame decoded after the end, and written") {
+    Journal quiet = during;
+    quiet.records().pop_back(); // the fill was never decoded during the scenario
+    Journal after;
+    after.add("frame_observed", kTrade);
+    after.add("frame_forwarded", kTrade);
+    CHECK_FALSE(evaluate_execution_delivered(quiet.records(), kExecId, after.records()).held);
+  }
+  SECTION("another report written after the end") {
+    auto other = kTrade;
+    other["frame"]["exec_id"] = "TRADE-002";
+    CHECK_FALSE(evaluate_execution_delivered(
+                    during.records(), kExecId, one("frame_forwarded", other).records())
+                    .held);
+  }
+  SECTION("the same report written on another connection") {
+    auto elsewhere = kTrade;
+    elsewhere["connection"] = 2;
+    CHECK_FALSE(evaluate_execution_delivered(
+                    during.records(), kExecId, one("frame_forwarded", elsewhere).records())
+                    .held);
+  }
+  SECTION("an ending two decoded frames could claim") {
+    auto twice_decoded = during;
+    twice_decoded.add("frame_observed", kTrade);
+    CHECK_FALSE(evaluate_execution_delivered(
+                    twice_decoded.records(), kExecId, one("frame_forwarded", kTrade).records())
+                    .held);
+  }
+}
+
+TEST_CASE("W01: a late write is one delivery, never a second one", "[checks][w01]") {
+  // W01-T08 (I05): the baseline expects one report; two are not one.
+  SECTION("two reports of the execution, one written during and one after") {
+    auto during = baseline_until_the_fill();
+    during.add("frame_forwarded", kTrade);
+    auto second = kTrade;
+    second["frame"]["seq_num"] = 4;
+    during.add("frame_observed", second);
+    CHECK_FALSE(evaluate_execution_delivered(
+                    during.records(), kExecId, one("frame_forwarded", second).records())
+                    .held);
+  }
+  SECTION("written during and again after: one delivery here, an ERROR from the transport") {
+    auto during = baseline_until_the_fill();
+    during.add("frame_forwarded", kTrade);
+    const auto again = one("frame_forwarded", kTrade);
+    // Counted as before W01: the write during the scenario.
+    CHECK(evaluate_execution_delivered(during.records(), kExecId, again.records()).held);
+    // The second ending is the transport check's to judge (F-1).
+    CHECK_FALSE(evaluate_transport_intact(during.records(), again.records()).held);
   }
 }
