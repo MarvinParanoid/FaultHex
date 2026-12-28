@@ -28,9 +28,9 @@ no archives there is not published yet; take path B.**
 
 `faulthex-<version>-linux-x86_64.tar.gz` needs Linux on x86_64 with glibc 2.28 or
 newer and the distribution's own `libstdc++`. It is tested on AlmaLinux 8, Ubuntu
-22.04 and 24.04, and Debian 12 and 13; other distributions with such a glibc should
-do. Those with another C library, such as Alpine, cannot run it. There is nothing to
-compile, and no container is needed. In the directory with the archive and
+22.04 and 24.04, Debian 12 and 13, and Arch Linux; other distributions are not
+tested. Those with another C library, such as Alpine, cannot run it. There is no
+archive for ARM or macOS. There is nothing to compile, and no container is needed. In the directory with the archive and
 `SHA256SUMS`:
 
 ```bash
@@ -43,8 +43,8 @@ export FAULTHEX_EXAMPLES="$PWD/faulthex-0.2.0-alpha.1/share/doc/faulthex/example
 `OK` after the archive's name means that it is intact; it is not a signature.
 `BUILD-INFO.txt` in the extracted directory names the commit it was built from. Keep
 that directory together: the program finds its FIX dictionary,
-`share/faulthex/FIX44.xml`, relative to itself. The Go and Python helpers are not in
-the archive; take them from the same commit of the repository.
+`share/faulthex/FIX44.xml`, relative to itself. The Go and Python helpers and their
+examples are not in the archive; [step 5](#5-write-an-automated-test) gets them.
 
 ### Path B: build from source
 
@@ -250,6 +250,14 @@ until it listens, check its result, and stop it.
 | Go | [helpers/go](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/go/README.md) | [with QuickFIX/Go](https://github.com/MarvinParanoid/FaultHex/tree/main/examples/integration/go) |
 | pytest | [helpers/python](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/python/README.md) | [with asyncfix](https://github.com/MarvinParanoid/FaultHex/tree/main/examples/integration/python) |
 
+If you have the program from an archive, get the helpers and examples of the same
+version, not the newest ones. They need no C++ compiler:
+
+```bash
+git clone https://github.com/MarvinParanoid/FaultHex.git
+git -C FaultHex checkout "$("$FAULTHEX_BIN" --version | awk '$1 == "revision" { print $2 }')"
+```
+
 You write a scenario, the few lines that point your client at the broker, and the
 assertions about your application's state. A further case is another JSON file and
 a line in a table of tests; FaultHex is not rebuilt.
@@ -397,9 +405,10 @@ The same steps. Keep one PowerShell window open: the variables live in it.
 
 ### Get the program on Windows
 
-**From an archive.** Windows PowerShell 5.1 or PowerShell 7 is enough; no Visual C++
-Redistributable is needed. The program is not signed, so Windows may warn before it
-runs. In the directory with the ZIP from the version's page under
+**From an archive.** The ZIP is for x64 Windows. Windows PowerShell 5.1 or PowerShell 7
+is enough; Visual Studio, a Visual C++ Redistributable, .NET, Go and Python are not
+needed to run the program. It is not signed, so Windows SmartScreen may warn before it
+runs. Check its sum first, as below, and leave your protection software on. In the directory with the ZIP from the version's page under
 [Releases](https://github.com/MarvinParanoid/FaultHex/releases) and its `SHA256SUMS`:
 
 ```powershell
@@ -432,8 +441,12 @@ $Examples = Join-Path $PWD.Path 'examples'
 
 ### Run it on Windows
 
+The results go to a new directory below `%LOCALAPPDATA%\FaultHex\runs`, so the
+program's own directory can be read-only. Run the first two lines again before you
+repeat a command: a result is never overwritten.
+
 ```powershell
-$Runs = Join-Path $HOME 'faulthex-runs'
+$Runs = Join-Path $env:LOCALAPPDATA "FaultHex\runs\$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 New-Item -ItemType Directory -Force $Runs | Out-Null
 & $env:FAULTHEX_BIN --version
 & $env:FAULTHEX_BIN demo baseline --out (Join-Path $Runs 'baseline')
@@ -470,6 +483,9 @@ Press **Ctrl+C** (or Ctrl+Break) in its window. The run ends as an ERROR,
 `Termination: interrupted`, writes its artifacts and exits with code 2. If an
 initiator is logged on, the broker sends it a Logout first.
 
+- **Ending the process by force is different.** `Stop-Process`, `taskkill /F`, *End task*
+  in the Task Manager and a CI step that is killed give the program no chance to act:
+  no Logout, and no complete `summary.json`. Do not read such a run as a result.
 - Ctrl+C also reaches PowerShell, which stops a script, or the rest of a line
   with several commands. The exit code a wrapper script or a CI step reports
   can then be its own. `summary.json` in the run's directory has the verdict.

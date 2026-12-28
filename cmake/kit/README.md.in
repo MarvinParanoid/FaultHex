@@ -16,20 +16,23 @@ location.
 
 ## First run
 
-Linux:
+From this directory, which may be read-only; the results go to a new directory in your
+own. Linux:
 
 ```bash
+RUNS=~/faulthex-runs/$(date +%Y%m%d-%H%M%S)
 bin/faulthex --version
-bin/faulthex demo baseline --out runs/baseline
-bin/faulthex demo duplicate --client buggy --out runs/buggy
+bin/faulthex demo baseline --out "$RUNS/baseline"
+bin/faulthex demo duplicate --client buggy --out "$RUNS/buggy"
 ```
 
 Windows (PowerShell):
 
 ```powershell
+$Runs = Join-Path $env:LOCALAPPDATA "FaultHex\runs\$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 .\bin\faulthex.exe --version
-.\bin\faulthex.exe demo baseline --out runs\baseline
-.\bin\faulthex.exe demo duplicate --client buggy --out runs\buggy
+.\bin\faulthex.exe demo baseline --out (Join-Path $Runs 'baseline')
+.\bin\faulthex.exe demo duplicate --client buggy --out (Join-Path $Runs 'buggy')
 ```
 
 The baseline ends with PASS (exit code 0). The second demo ends with FAIL
@@ -38,7 +41,9 @@ deliberate defect, and FaultHex finds it.
 
 The release archive for Linux needs x86_64 with glibc 2.28 or newer and the
 distribution's `libstdc++`; a kit built on another system may need newer ones. The
-Windows archive needs x64 Windows and nothing else.
+Windows archive needs x64 Windows; no other software has to be installed. The
+[quickstart](@FAULTHEX_KIT_DOC@quickstart.md) names the tested systems, and says how to
+[check a scenario, start the broker and stop it on Windows](@FAULTHEX_KIT_DOC@quickstart.md#windows-powershell).
 
 `faulthex serve` is the broker for your own client. It needs a FIX 4.4 initiator
 that you run yourself, and waits for it; the kit does not contain one. A PASS of
@@ -59,24 +64,24 @@ Examples and a matching configuration are in
 The reference is [scenarios.md](@FAULTHEX_KIT_DOC@scenarios.md).
 
 From the top directory of the kit, check a scenario without running it, then
-run it (Linux; on Windows use `.\bin\faulthex.exe` and backslashes):
+run it (Linux; the quickstart has the same for Windows):
 
 ```bash
 bin/faulthex scenario validate share/doc/faulthex/examples/scenarios/new-partial-filled.json \
   --config share/doc/faulthex/examples/scenarios/serve-scenario.json
 bin/faulthex serve --config share/doc/faulthex/examples/scenarios/serve-scenario.json \
-  --scenario share/doc/faulthex/examples/scenarios/new-partial-filled.json --out runs/scenario
+  --scenario share/doc/faulthex/examples/scenarios/new-partial-filled.json --out "$RUNS/scenario"
 ```
 
 The broker then listens on `127.0.0.1:19877` as `SIM_BROKER` and waits for
 your FIX 4.4 initiator (`SIM_INITIATOR`); the kit does not contain one. The
-evidence of the run is in `runs/scenario/`: `summary.json` (verdict, scenario
+evidence of the run is in the `--out` directory: `summary.json` (verdict, scenario
 outcome, every step), `broker_state.json` (the broker's book at the end),
 `events.jsonl` (the journal) and `manifest.json`.
 
 For automated tests in Go or pytest, the source repository has helpers that start
-and check the broker, with complete examples. They are not in this kit; take them
-from the commit that `BUILD-INFO.txt` names:
+and check the broker, with complete examples. They are not in this kit, and need no
+C++ compiler; take them from the commit that `BUILD-INFO.txt` names:
 <https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md>.
 
 ## Documentation

@@ -295,8 +295,22 @@ tools/release/check-linux-kit.sh <kit directory> <new work directory>
 
 `.github/workflows/kits.yml` makes the archives of a release. It is started by hand,
 for one commit named by its full id, and needs no tag. It packages with
-`-D RELEASE=ON`, which refuses anything but an unmodified checkout of exactly that
-commit and an executable built from it.
+`-D RELEASE=ON`, which refuses
+
+- anything but a checkout of exactly that commit, without changed files and without
+  untracked ones in `cmake/`, `docs/`, `examples/`, `include/` or `src/`;
+- an executable that was not built from it;
+- a build directory that was ever configured or built while there were such changes,
+  also if they have been undone since. `faulthex-local-changes.txt` in it lists the
+  first ones. Undoing an edit does not always undo its object file: Ninja does not
+  compile a file again that was put back with its old time. Use a new build directory.
+
+Without `RELEASE=ON` the packager makes a kit for your own use, also from changed
+sources; its revision then ends in `-modified`. Do not publish such a kit, even if its
+name is the same. The packager guards against mistakes, not against someone who wants
+to deceive it, and it does not see compiler flags or dependencies you replaced in the
+build directory. The workflow starts from a new checkout and a new build directory
+on a new machine, which rules those out too.
 
 The archives to publish are the files of the run that was accepted. They are not
 built again after that, not even for the tag: a second build gives other files, which
@@ -319,8 +333,8 @@ endings on every platform:
   ```
 
   It hashes each archive again, compares it with its `.sha256`, and stops on
-  a missing, extra or different file. With `-D REVISION=<commit>` each archive has
-  to be of that commit, and `-D PLATFORMS=linux` or `windows` makes the file for one
+  a missing, extra or different file, and on archives of different commits.
+  With `-D REVISION=<commit>` they have to be of that commit, and `-D PLATFORMS=linux` or `windows` makes the file for one
   platform alone. To check a finished set before it is
   published:
 
