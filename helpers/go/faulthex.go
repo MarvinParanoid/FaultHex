@@ -442,9 +442,11 @@ type rejects struct {
 func (b *Broker) readResult() (*Result, error) {
 	code := b.cmd.ProcessState.ExitCode()
 	exit := b.cmd.ProcessState.String()
-	text, err := os.ReadFile(filepath.Join(b.Dir, "summary.json"))
-	if err != nil {
+	text, err := readPublished(filepath.Join(b.Dir, "summary.json"), time.Now().Add(heldTimeout), nil)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("it ended (%s) without summary.json", exit)
+	} else if err != nil {
+		return nil, fmt.Errorf("it ended (%s), but summary.json could not be read: %w", exit, err)
 	}
 	var s summary
 	if err := json.Unmarshal(text, &s); err != nil {
@@ -527,7 +529,7 @@ func readBook(dir string, s *summary) (orders []Order, err error) {
 				"two of them could look the same. Use shorter ClOrdIDs", field)
 		}
 	}
-	text, err := os.ReadFile(filepath.Join(dir, "broker_state.json"))
+	text, err := readPublished(filepath.Join(dir, "broker_state.json"), time.Now().Add(heldTimeout), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +720,7 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 		default:
 		}
 		if m := listeningLine.FindStringSubmatch(b.output(0)); m != nil {
-			return b.takeEndpoint(m[1], m[2])
+			return b.takeEndpoint(m[1], m[2], deadline)
 		}
 		if ended {
 			output := b.output(-4096)
@@ -737,7 +739,7 @@ func (b *Broker) waitReady(timeout time.Duration) error {
 
 // takeEndpoint takes the port from the line, provided that ready.json names the
 // same run. An older FaultHex, which needs a given port, does not write it.
-func (b *Broker) takeEndpoint(host, port string) error {
+func (b *Broker) takeEndpoint(host, port string, deadline time.Time) error {
 	type endpoint struct {
 		Schema, Address string
 		Port            int
@@ -749,9 +751,11 @@ func (b *Broker) takeEndpoint(host, port string) error {
 	if host != b.Host || b.Port == 0 || asked != 0 && asked != b.Port {
 		return fmt.Errorf("FaultHex listens on %s:%s, not on %s:%d", host, port, b.Host, asked)
 	}
-	text, err := os.ReadFile(filepath.Join(b.Dir, "ready.json"))
+	text, err := readPublished(filepath.Join(b.Dir, "ready.json"), deadline, b.exited)
 	if asked != 0 && errors.Is(err, os.ErrNotExist) {
 		return nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("FaultHex listens, but its ready.json could not be read: %w", err)
 	}
 	var ready endpoint
 	if err == nil {
@@ -783,6 +787,28 @@ func (b *Broker) output(from int64) string {
 }
 
 // ---- small things ----
+
+const heldTimeout = 2 * time.Second
+
+// readPublished reads a file FaultHex has published whole. On Windows another
+// program, such as a virus scanner, can hold a new file for some milliseconds.
+// So an error other than a missing file is tried again, until the deadline or
+// until the process has exited.
+func readPublished(path string, deadline time.Time, exited <-chan struct{}) ([]byte, error) {
+	for {
+		last := time.Now().After(deadline)
+		select {
+		case <-exited: // never, if nil
+			last = true
+		default:
+		}
+		text, err := os.ReadFile(path)
+		if err == nil || last || errors.Is(err, os.ErrNotExist) {
+			return text, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 func findBinary(explicit string) (string, error) {
 	name, source := explicit, "Options.Binary"

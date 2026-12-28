@@ -62,8 +62,12 @@ def main():
         publish(port=40001)
     elif mode == "foreign-file":
         publish(initiator_comp_id="SOMEBODY_ELSE")
+    elif mode == "unreadable-file":  # for good: a directory
+        (out / "ready.json").mkdir()
     elif mode not in ("old", "no-file"):
         publish()
+    if mode in ("held", "held-exit"):  # as a virus scanner on Windows would, but for longer
+        (out / "ready.json").chmod(0)
     if mode == "file-only":  # left by another run; this process says nothing
         time.sleep(60)
     if mode == "crlf":
@@ -81,6 +85,18 @@ def main():
     say(ready)
 
     # after it
+    if mode == "held":
+        time.sleep(0.3)
+        (out / "ready.json").chmod(0o644)
+        finish(0)
+        (out / "summary.json").chmod(0)
+        if os.fork() == 0:  # the summary stays held for a while after this process has ended
+            time.sleep(0.3)
+            (out / "summary.json").chmod(0o644)
+        return 0
+    if mode == "held-exit":
+        time.sleep(0.1)
+        return finish(0)
     if mode == "no-summary":
         return 0
     if mode == "damaged":

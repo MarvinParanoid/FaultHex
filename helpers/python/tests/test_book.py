@@ -190,7 +190,7 @@ def test_a_damaged_field_is_named(book, where, field, value):
 
 
 @pytest.mark.parametrize("state, message", [
-    (None, "broker_state.json"), ("", "cannot be used"), ('{"schema":"faul', "cannot be used"), ("[]", "is not an object"),
+    (None, "broker_state.json"), ("", "broker_state.json is damaged"), ('{"schema":"faul', "broker_state.json is damaged"), ("[]", "is not an object"),
     ('{"schema":"faulthex.broker_state/2","orders":[]}', "unknown schema 'faulthex.broker_state/2'"),
     ('{"orders":[]}', "schema is missing"), ('{"schema":"faulthex.broker_state/1"}', "orders is missing"),
     ('{"schema":"faulthex.broker_state/1","orders":[7]}', "order 7 is not an object"),

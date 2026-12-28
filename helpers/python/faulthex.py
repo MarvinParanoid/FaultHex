@@ -371,9 +371,11 @@ class Broker:
     def _read_result(self):
         code = self._process.returncode
         try:
-            s = json.loads((self.dir / "summary.json").read_text(encoding="utf-8"))
-        except OSError:
+            s = json.loads(_read(self.dir / "summary.json"))
+        except FileNotFoundError:
             raise FaultHexError(f"it ended (exit code {code}) without summary.json") from None
+        except OSError as e:
+            raise FaultHexError(f"it ended (exit code {code}), but summary.json could not be read: {e}") from None
         except ValueError as e:
             raise FaultHexError(f"summary.json is damaged ({e}); exit code {code}") from None
         try:
@@ -430,7 +432,7 @@ class Broker:
             ended = self._process.poll() is not None
             line = re.search(r"^Listening: (\S+):(\d+)\r?\n", self._output(), re.M)
             if line:
-                return self._take_endpoint(line[1], int(line[2]))
+                return self._take_endpoint(line[1], int(line[2]), deadline)
             if ended:
                 code, output = self._process.returncode, self._output(tail=True)
                 if not self.port and code == 64 and "session.listen_port" in output:
@@ -441,17 +443,19 @@ class Broker:
                 raise FaultHexError(f"FaultHex did not listen within {self._ready_timeout} s:\n{self._output(tail=True)}")
             time.sleep(0.005)
 
-    def _take_endpoint(self, host, port):
+    def _take_endpoint(self, host, port, deadline):
         """Takes the port from the line, provided that ready.json names the same
         run. An older FaultHex, which needs a given port, does not write it."""
         asked, self.port = self.port, port
         if host != self.host or not port or asked not in (0, port):
             raise FaultHexError(f"FaultHex listens on {host}:{port}, not on {self.host}:{asked}")
         try:
-            ready = json.loads((self.dir / "ready.json").read_text(encoding="utf-8"))
+            ready = json.loads(_read(self.dir / "ready.json", deadline, self._process))
         except (OSError, ValueError) as e:
             if asked and isinstance(e, FileNotFoundError):
                 return
+            if isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+                raise FaultHexError(f"FaultHex listens, but its ready.json could not be read: {e}") from None
             raise FaultHexError(f"FaultHex listens, but its ready.json is missing or damaged: {e}") from None
         want = {"schema": "faulthex.ready/1", "address": host, "port": port,
                 "broker_comp_id": self.broker_comp_id, "initiator_comp_id": self.initiator}
@@ -483,7 +487,10 @@ def _read_book(directory, summary):
     if cut:
         raise ValueError("this run has a ClOrdID that FaultHex cut to 128 bytes in its evidence "
                          f"({', '.join(cut)}); two of them could look the same. Use shorter ClOrdIDs")
-    book = _Entry("broker_state.json", json.loads((directory / "broker_state.json").read_text(encoding="utf-8")))
+    try:
+        book = _Entry("broker_state.json", json.loads(_read(directory / "broker_state.json")))
+    except ValueError as e:
+        raise ValueError(f"broker_state.json is damaged: {e}") from None
     if book.text("schema") != "faulthex.broker_state/1":
         raise ValueError(f"broker_state.json has the unknown schema {book.text('schema')!r}")
     orders = tuple(_order(o) for o in book.entries("orders", "order", "script"))
@@ -579,6 +586,24 @@ def _rejects(kind, section):
     for inbound, n in counted.items():  # counted by FaultHex, but not listed one by one
         found += [Reject(kind, inbound, "a message", "details not recorded")] * n
     return found
+
+
+def _read(path, deadline=None, process=None):
+    """A file FaultHex has published whole. On Windows another program, such as a
+    virus scanner, can hold a new file for some milliseconds. So an error other
+    than a missing file is tried again: until the deadline, by default for two
+    seconds, but no longer than `process` runs."""
+    deadline = deadline or time.monotonic() + 2
+    while True:
+        last = time.monotonic() > deadline or process and process.poll() is not None
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if last:
+                raise
+        time.sleep(0.005)
 
 
 def _find_binary(explicit):

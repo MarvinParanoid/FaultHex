@@ -7,6 +7,7 @@ the real FaultHex  test_real.py
 import asyncio
 import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,23 @@ def test_never_ready(fake, mode):
     with pytest.raises(FaultHexError, match="did not listen within"):
         with fake(mode, ready_timeout=0.5):
             pass
+
+
+def test_held_files(fake):
+    """WIN-02: a file that another program holds for a moment is read when it is
+    free. Stands in for a sharing violation on Windows; it does not prove one."""
+    begin = time.monotonic()
+    with fake("held") as broker:
+        assert time.monotonic() - begin > 0.3 and broker.port == 40000
+        broker.wait().require_pass()
+
+
+@pytest.mark.parametrize("mode, why", [("unreadable-file", "Is a directory"), ("held-exit", "Permission denied")])
+def test_a_file_that_stays_unreadable(fake, mode, why):
+    begin = time.monotonic()
+    with pytest.raises(FaultHexError, match=f"ready.json could not be read: .*{why}"):
+        fake(mode, ready_timeout=1).start()
+    assert time.monotonic() - begin < 5
 
 
 def test_endpoint(fake):
