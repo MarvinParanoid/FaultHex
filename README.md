@@ -127,6 +127,31 @@ what the application booked: Canceled, 40 executed at 100.00.
 through it; [Cancel and replace on request](docs/scenarios.md#cancel-and-replace-on-request)
 is the reference.
 
+## The same execution, twice
+
+What does your client do when it receives a fill twice? One more step sends the
+40 @ 100.00 report again, with the same ExecID under a new MsgSeqNum:
+
+```json
+{ "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+{ "repeat_report": { "step": "fill1" } },
+{ "trade": { "qty": "rest", "px": "101.00" } }
+```
+
+The broker still executes 100 at 100.6, and its run is a PASS. A client that
+books the repeat holds 140 at 100.428571, and only your test can see that:
+
+```text
+the application's books differ from the broker's:
+               broker      application
+  CumQty       100         140
+  AvgPx        100.600000  100.428571
+  executions   2           3
+```
+
+[Application replay](docs/application-replay.md) runs this test, with the Go
+example, and shows where to look in the evidence.
+
 ## Install
 
 There is nothing to download yet, so the first step is a build. On Linux you need

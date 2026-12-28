@@ -26,6 +26,13 @@ Not part of 0.2.0-alpha.1.
   message of the run. Two examples: `duplicate-partial-fill.json` and
   `stale-cancel-reject-then-client-cancel.json`. Reference in
   `docs/scenarios.md`, Repeating a report.
+- **Application replay, step by step:** `docs/application-replay.md`. The Go
+  example has a test with a repeated fill (`repeat_test.go`, scenario
+  `duplicate-partial-fill.json`). With `DOUBLE_COUNT=1` the application books
+  the repeat as a second trade: the test fails while the broker's run passes.
+  The example application now skips a report whose ExecID it has already
+  booked. In `examples/scenarios/duplicate-partial-fill.json` the rest is
+  filled at 101.00, so a repeat booked twice also changes the average price.
 - **`"listen_port": 0` in every `serve` profile** takes any free loopback port. A
   port taken between the choice and the bind is replaced by another, up to eight
   times, before the run is ready. A fixed port behaves as before.
