@@ -31,7 +31,21 @@ target_compile_definitions(faulthex_build_info PRIVATE
   FAULTHEX_JSON_COMMIT="${FAULTHEX_JSON_COMMIT}"
   FAULTHEX_COMPILER="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
   FAULTHEX_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
+  FAULTHEX_PLATFORM="${FAULTHEX_TARGET_OS}-${FAULTHEX_TARGET_ARCH}"
 )
+# Runs in every build. Only a changed revision changes the header.
+set(_faulthex_revision_dir "${PROJECT_BINARY_DIR}/generated")
+add_custom_target(faulthex_source_revision
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DHEADER=${_faulthex_revision_dir}/faulthex_source_revision.hpp"
+    "-DGIVEN=${FAULTHEX_SOURCE_REVISION}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexSourceRevision.cmake"
+  BYPRODUCTS "${_faulthex_revision_dir}/faulthex_source_revision.hpp"
+  COMMENT "Reading the source revision"
+  VERBATIM
+)
+add_dependencies(faulthex_build_info faulthex_source_revision)
+target_include_directories(faulthex_build_info PRIVATE "${_faulthex_revision_dir}")
 
 # After faulthex::build_info: the experiment stamps every manifest with the
 # same provenance `--version` reports.
@@ -41,3 +55,9 @@ add_subdirectory(serve)
 add_executable(faulthex cli/main.cpp)
 faulthex_add_target_defaults(faulthex)
 target_link_libraries(faulthex PRIVATE faulthex::build_info faulthex::experiment faulthex::serve)
+add_custom_command(TARGET faulthex POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" "-DBINARY=$<TARGET_FILE:faulthex>"
+    "-DRECORD=${PROJECT_BINARY_DIR}/faulthex-executable.sha256"
+    -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexBuildRecord.cmake"
+  VERBATIM
+)

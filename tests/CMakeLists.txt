@@ -243,7 +243,7 @@ endif()
 
 # The checks behind the kits, in every configuration: each one accepts a good
 # input and refuses every damaged one.
-foreach(check release_checksums kit_docs build_info)
+foreach(check release_checksums kit_docs build_info source_revision)
   add_test(NAME kit.check.${check} COMMAND ${CMAKE_COMMAND}
     "-DWORK=${FAULTHEX_CLI_RUNS}/kit check ${check}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/${check}.cmake"
@@ -273,6 +273,12 @@ string(REPLACE "." "\\." _faulthex_version_regex "${FAULTHEX_VERSION}")
 add_test(NAME cli.version_reports_version COMMAND faulthex --version)
 set_tests_properties(cli.version_reports_version PROPERTIES
   PASS_REGULAR_EXPRESSION "^faulthex ${_faulthex_version_regex}\n"
+  TIMEOUT 30
+)
+
+add_test(NAME cli.version_reports_revision COMMAND faulthex --version)
+set_tests_properties(cli.version_reports_revision PROPERTIES
+  PASS_REGULAR_EXPRESSION "\n  revision       ([0-9a-f]+(-modified)?|unknown)\n  platform       ${FAULTHEX_TARGET_OS}-${FAULTHEX_TARGET_ARCH}\n"
   TIMEOUT 30
 )
 

@@ -12,6 +12,11 @@ namespace faulthex {
 /// to a reproducible build.
 struct BuildInfo {
   std::string_view faulthex_version;
+  /// The commit the executable was built from: a full commit id, the same with
+  /// "-modified" if tracked files had local changes, or "unknown".
+  std::string_view source_revision;
+  /// "linux-x86_64" or "windows-x86_64".
+  std::string_view platform;
   std::string_view quickfix_commit;
   /// The patch stack applied on top of the commit: "0001-0007", how many
   /// patches, and the SHA-256 that identifies their content and order.

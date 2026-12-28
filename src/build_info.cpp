@@ -1,5 +1,7 @@
 #include "faulthex/build_info.hpp"
 
+#include "faulthex_source_revision.hpp"
+
 #include <asio/version.hpp>
 #include <nlohmann/json.hpp>
 
@@ -38,6 +40,12 @@
 #ifndef FAULTHEX_BUILD_TYPE
 #error "FAULTHEX_BUILD_TYPE must be supplied by the build system"
 #endif
+#ifndef FAULTHEX_PLATFORM
+#error "FAULTHEX_PLATFORM must be supplied by the build system"
+#endif
+#ifndef FAULTHEX_SOURCE_REVISION
+#error "FAULTHEX_SOURCE_REVISION must be supplied by the build system"
+#endif
 
 namespace faulthex {
 namespace {
@@ -53,6 +61,8 @@ static_assert(NLOHMANN_JSON_VERSION_MAJOR == 3 && NLOHMANN_JSON_VERSION_MINOR ==
 
 constexpr BuildInfo kBuildInfo{
     .faulthex_version = FAULTHEX_VERSION,
+    .source_revision = FAULTHEX_SOURCE_REVISION,
+    .platform = FAULTHEX_PLATFORM,
     .quickfix_commit = FAULTHEX_QUICKFIX_COMMIT,
     .quickfix_patch_range = FAULTHEX_QUICKFIX_PATCH_RANGE,
     .quickfix_patch_count = FAULTHEX_QUICKFIX_PATCH_COUNT,
@@ -109,6 +119,8 @@ std::string build_info_text() {
   const BuildInfo &info = kBuildInfo;
   return std::format(
       "faulthex {}\n"
+      "  revision       {}\n"
+      "  platform       {}\n"
       "  build          {} ({})\n"
       "  quickfix       {}\n"
       "  quickfix patch {} ({} patches, stack {})\n"
@@ -116,6 +128,8 @@ std::string build_info_text() {
       "  nlohmann/json  {} ({})\n"
       "  FIX44 dict     {}{}\n",
       info.faulthex_version,
+      info.source_revision,
+      info.platform,
       info.build_type,
       info.compiler,
       info.quickfix_commit,
