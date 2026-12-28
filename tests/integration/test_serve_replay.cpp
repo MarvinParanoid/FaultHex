@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <format>
+#include <initializer_list>
 #include <set>
 #include <string>
 #include <utility>
@@ -550,13 +551,170 @@ TEST_CASE("M1.3 T09 (S39): a fill of the previous order version repeated after t
   CHECK(text_of(order.at("status")) == "Filled");
   CHECK(order.at("cum_qty").get<std::int64_t>() == 100);
   CHECK(text_of(order.at("avg_px")) == "100.600000");
-  CHECK(order.at("trades").size() == 2);
-  for (const auto &t : order.at("trades")) {
-    CHECK_FALSE(t.contains("cl_ord_id")); // I-C-B's, not M1.3's
-  }
+  // Each trade names the version it executed under (I-C-B): the repeat,
+  // sent after the replace, neither adds a trade nor moves the first one to B.
+  const auto &trades = order.at("trades");
+  REQUIRE(trades.size() == 2);
+  CHECK(order.at("executions").get<std::int64_t>() == 2);
+  // exec_ids lists every report's ExecID once (New, fill, Replaced, fill):
+  // the repeat adds none.
+  CHECK(order.at("exec_ids").size() == order.at("reports").size());
+  CHECK(order.at("exec_ids").size() == 4);
+  CHECK(text_of(trades.at(0).at("cl_ord_id")) == "SYN-M13-09-A");
+  CHECK(text_of(trades.at(1).at("cl_ord_id")) == "SYN-M13-09-B");
+  CHECK(text_of(trades.at(0).at("exec_id")) == tag(ms[1], 17));
+  CHECK(text_of(trades.at(1).at("exec_id")) == tag(ms[4], 17));
+  CHECK(tag(ms[3], 17) == tag(ms[1], 17));
   REQUIRE(order.at("versions").size() == 2);
+  CHECK(text_of(order.at("versions").at(0).at("cl_ord_id")) == "SYN-M13-09-A");
   CHECK(text_of(order.at("versions").at(1).at("cl_ord_id")) == "SYN-M13-09-B");
   CHECK(text_of(order.at("cl_ord_id")) == "SYN-M13-09-B");
+  REQUIRE(order.at("repeats").size() == 1);
+  CHECK(text_of(order.at("repeats").at(0).at("state")) == "sent");
+}
+
+// T09b: whenever a fill is repeated, the trade stays with the version it
+// executed under. Fills before the replace request, while it is pending and
+// after it was accepted; each repeated at every later point it can be.
+TEST_CASE("M1.3 T09b: repeats before, during and after a replace leave each trade with its version",
+          "[serve][replay][m1.3]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "label": "before" },
+                               { "repeat_report": { "step": "before" }, "after_ms": 50 },
+                               { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 5000 } },
+                               { "pending_replace": {} },
+                               { "trade": { "qty": "20", "px": "100.00" }, "label": "during" },
+                               { "repeat_report": { "step": "before" }, "after_ms": 50 },
+                               { "repeat_report": { "step": "during" }, "after_ms": 50 },
+                               { "accept_replace": {} },
+                               { "repeat_report": { "step": "before" }, "after_ms": 50 },
+                               { "repeat_report": { "step": "during" }, "after_ms": 50 },
+                               { "trade": { "qty": "rest", "px": "limit" }, "label": "after", "after_ms": 50 },
+                               { "repeat_report": { "step": "before" }, "after_ms": 50 },
+                               { "repeat_report": { "step": "after" }, "after_ms": 50 })"));
+  const std::string a = "SYN-M13-09B-A", b = "SYN-M13-09B-B";
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order(a, "100", "100.00")));
+  REQUIRE_ANSWERS(initiator, 3);
+  REQUIRE(initiator->send(replace_of(a, b, "100", "101.00")));
+  REQUIRE_ANSWERS(initiator, 13);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto ms = answers(*initiator);
+  REQUIRE(ms.size() == 13);
+  // 0 New, 1 before, 2 its repeat, 3 Pending Replace, 4 during (order still
+  // Pending Replace), 5-6 repeats, 7 Replaced, 8-9 repeats, 10 after (Filled),
+  // 11-12 repeats.
+  CHECK(shape(ms) == "8:0/0 8:F/1 8:F/1 8:E/E 8:F/E 8:F/1 8:F/E 8:5/1 8:F/1 8:F/E 8:F/2 8:F/1 8:F/2");
+  // Each repeat is its source's frame under a new header: tag 11, 17, 39 and
+  // the rest as first sent, whenever it was sent.
+  for (const std::size_t i : std::initializer_list<std::size_t>{2, 5, 8, 11}) {
+    CHECK(frame_difference(ms[1], ms[i], false) == "");
+  }
+  for (const std::size_t i : std::initializer_list<std::size_t>{6, 9}) {
+    CHECK(frame_difference(ms[4], ms[i], false) == "");
+  }
+  CHECK(frame_difference(ms[10], ms[12], false) == "");
+  // The fill during Pending Replace belongs to the version then in force.
+  for (const std::size_t i : std::initializer_list<std::size_t>{1, 2, 4, 5, 6, 8, 9, 11}) {
+    CHECK(tag(ms[i], 11) == a);
+  }
+  CHECK(tag(ms[7], 11) == b);
+  CHECK(tag(ms[10], 11) == b);
+  CHECK(tag(ms[12], 11) == b);
+  CHECK(tag(ms[4], 31) == "100.00"); // the old terms until the replace is accepted
+  CHECK(tag(ms[10], 31) == "101.00"); // the new ones after
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  const auto &trades = order.at("trades");
+  REQUIRE(trades.size() == 3);
+  CHECK(order.at("executions").get<std::int64_t>() == 3);
+  const std::string versions[] = {a, a, b};
+  const std::int64_t quantities[] = {40, 20, 40};
+  const std::string prices[] = {"100.00", "100.00", "101.00"};
+  const std::size_t sources[] = {1, 4, 10};
+  std::set<std::string> exec_ids;
+  for (std::size_t i = 0; i < 3; ++i) {
+    CHECK(text_of(trades.at(i).at("cl_ord_id")) == versions[i]);
+    CHECK(trades.at(i).at("qty").get<std::int64_t>() == quantities[i]);
+    CHECK(text_of(trades.at(i).at("px")) == prices[i]);
+    CHECK(text_of(trades.at(i).at("exec_id")) == tag(ms[sources[i]], 17));
+    exec_ids.insert(text_of(trades.at(i).at("exec_id")));
+  }
+  CHECK(exec_ids.size() == 3);
+  // Every report's ExecID once (New, before, Pending Replace, during,
+  // Replaced, after): none of the seven repeats adds one.
+  CHECK(order.at("exec_ids").size() == order.at("reports").size());
+  CHECK(order.at("exec_ids").size() == 6);
+  for (const auto &id : exec_ids) {
+    CHECK(std::ranges::count(order.at("exec_ids"), json(id)) == 1);
+  }
+  const auto &repeats = order.at("repeats");
+  REQUIRE(repeats.size() == 7);
+  const std::string sourced[] = {"before", "before", "during", "before", "during", "before", "after"};
+  const std::size_t sent_as[] = {2, 5, 6, 8, 9, 11, 12};
+  for (std::size_t i = 0; i < 7; ++i) {
+    CHECK(text_of(repeats.at(i).at("state")) == "sent");
+    CHECK(text_of(repeats.at(i).at("source_label")) == sourced[i]);
+    CHECK(repeats.at(i).at("msg_seq_num").get<std::int64_t>() == std::stoll(tag(ms[sent_as[i]], 34)));
+  }
+  REQUIRE(order.at("versions").size() == 2);
+  CHECK(text_of(order.at("versions").at(0).at("cl_ord_id")) == a);
+  CHECK(text_of(order.at("versions").at(0).at("price")) == "100.00");
+  CHECK(text_of(order.at("versions").at(1).at("cl_ord_id")) == b);
+  CHECK(text_of(order.at("versions").at(1).at("price")) == "101.00");
+  CHECK(order.at("request").is_null()); // the replace was answered; no repeat reopened it
+  CHECK(text_of(order.at("status")) == "Filled");
+  CHECK(order.at("cum_qty").get<std::int64_t>() == 100);
+  CHECK(order.at("leaves_qty").get<std::int64_t>() == 0);
+  CHECK(text_of(order.at("avg_px")) == "100.400000"); // (40 x 100 + 20 x 100 + 40 x 101) / 100
+  CHECK(text_of(order.at("cl_ord_id")) == b);
+}
+
+// T09c: a refused replace leaves the version in force; a repeat of a fill
+// sent before and after the refusal keeps that version, and so do later fills.
+TEST_CASE("M1.3 T09c: a refused replace and repeats keep the order and its trades on one version",
+          "[serve][replay][m1.3]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_one(R"({ "ack": {} },
+                               { "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+                               { "expect": { "request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 5000 } },
+                               { "reject_replace": {} },
+                               { "repeat_report": { "step": "fill1" }, "after_ms": 100 },
+                               { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 100 })"));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(limit_order("SYN-M13-09C-A", "100", "100.00")));
+  REQUIRE_ANSWERS(initiator, 2);
+  REQUIRE(initiator->send(replace_of("SYN-M13-09C-A", "SYN-M13-09C-B", "100", "101.00")));
+  REQUIRE_ANSWERS(initiator, 5);
+  const auto &outcome = run.finish();
+  initiator->stop();
+  CHECK(outcome.status == Status::pass);
+  const auto ms = answers(*initiator);
+  REQUIRE(ms.size() == 5);
+  CHECK(shape(ms) == "8:0/0 8:F/1 9:r2/1 8:F/1 8:F/2");
+  CHECK(tag(ms[2], 434) == "2");
+  CHECK(frame_difference(ms[1], ms[3], false) == "");
+  CHECK(tag(ms[3], 11) == "SYN-M13-09C-A");
+  CHECK(tag(ms[4], 11) == "SYN-M13-09C-A");
+  CHECK(tag(ms[4], 31) == "100.00"); // the refused terms never applied
+  const auto state = read_json(run.out() / "broker_state.json");
+  const auto &order = state.at("orders").at(0);
+  REQUIRE(order.at("versions").size() == 1);
+  CHECK(text_of(order.at("versions").at(0).at("cl_ord_id")) == "SYN-M13-09C-A");
+  CHECK(text_of(order.at("cl_ord_id")) == "SYN-M13-09C-A");
+  CHECK(order.at("cancel_rejects").size() == 1);
+  CHECK(order.at("request").is_null());
+  const auto &trades = order.at("trades");
+  REQUIRE(trades.size() == 2);
+  CHECK(order.at("executions").get<std::int64_t>() == 2);
+  for (const auto &t : trades) {
+    CHECK(text_of(t.at("cl_ord_id")) == "SYN-M13-09C-A");
+  }
+  CHECK(text_of(order.at("avg_px")) == "100.000000");
+  CHECK(order.at("cum_qty").get<std::int64_t>() == 100);
 }
 
 // T10 / S41.
