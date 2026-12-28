@@ -556,9 +556,9 @@ terms, confirmed B and filled the rest:
     { "cl_ord_id": "B", "exec_id": "SIM-EXEC-20261227082629180-5", "order_qty": 150, "price": "101.00" }
   ],
   "trades": [
-    { "event_id": 11, "exec_id": "SIM-EXEC-20261227082629180-2", "px": "100.00", "qty": 40 },
-    { "event_id": 18, "exec_id": "SIM-EXEC-20261227082629180-4", "px": "100.00", "qty": 20 },
-    { "event_id": 20, "exec_id": "SIM-EXEC-20261227082629180-6", "px": "101.00", "qty": 90 }
+    { "cl_ord_id": "A", "event_id": 11, "exec_id": "SIM-EXEC-20261227082629180-2", "px": "100.00", "qty": 40 },
+    { "cl_ord_id": "A", "event_id": 18, "exec_id": "SIM-EXEC-20261227082629180-4", "px": "100.00", "qty": 20 },
+    { "cl_ord_id": "B", "event_id": 20, "exec_id": "SIM-EXEC-20261227082629180-6", "px": "101.00", "qty": 90 }
   ],
   "cancel_rejects": [
     { "cl_ord_id": "C", "orig_cl_ord_id": "A", "cxl_rej_reason": 3, "ord_status": "E",
@@ -579,7 +579,10 @@ What each field says:
   accepted replace with the ExecID of its Replaced report. A cancel is not a
   version, and a refused replace never becomes one. The last entry holds the
   terms in force; `order_qty` and `price` at the top level say the same.
-- `trades` are the executions, in order, with ExecID, quantity and price.
+- `trades` are the executions, in order, with ExecID, quantity, price and, in
+  `cl_ord_id`, the ClOrdID the trade was reported under: that of the version it
+  executed under, never a later one. Above, the 20 at 100.00 executed while B was
+  pending, so under A, on the old terms.
   `executions` counts them, `cum_qty` adds them up, `executed_notional` is the
   sum of quantity × price in hundredths (1509000 = 15090.00), and `avg_px` is
   that sum divided by `cum_qty`, at six decimals, half up.
@@ -591,10 +594,6 @@ What each field says:
 
 What it cannot tell you:
 
-- A trade does not name the version it executed under. It was reported under
-  the ClOrdID in force at that moment: a trade whose ExecID comes before a
-  version's `exec_id` in `exec_ids` belongs to the earlier version. Above, the
-  20 at 100.00 executed while B was pending, under A, on the old terms.
 - It shows what the broker handed to its FIX engine (`hand_off`), not what your
   application received.
 - It says nothing about your application's book.
@@ -604,6 +603,14 @@ To check your application, compare its own figures with these: status,
 [Comparing prices and averages](#comparing-prices-and-averages)), the number of
 executions, and the ClOrdID it holds the order under. Your application has to
 expose those for the test to read; FaultHex cannot read them.
+
+In a Go or Python test you need not parse the file: the helpers give you an order
+as `result.Order(t, "o1")` or `result.order("o1")`. See
+[Comparing with the broker's book](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md#comparing-with-the-brokers-book).
+
+A ClOrdID longer than 128 bytes is cut in the evidence, and two of them could then
+look the same. `summary.json` names every cut field in `text_encoding` →
+`truncated_fields`; do not compare ClOrdIDs of a run in which one of them is there.
 
 ## Other messages
 
@@ -683,7 +690,7 @@ Besides the artifacts of [serve.md](serve.md), the run directory holds:
 | File                | Contents                                                      |
 |---------------------|---------------------------------------------------------------|
 | `scenario.json`     | the scenario as understood, defaults made explicit            |
-| `broker_state.json` | every order the broker held at the end: quantities, AvgPx, executed notional, status, its trades (ExecID, quantity, price) and its reports (ExecID, ExecType, hand-off), each with the event that recorded it. Written also when a run ends early |
+| `broker_state.json` | every order the broker held at the end: quantities, AvgPx, executed notional, status, its trades (ExecID, ClOrdID, quantity, price) and its reports (ExecID, ExecType, hand-off), each with the event that recorded it. Written also when a run ends early |
 
 `summary.json` adds:
 

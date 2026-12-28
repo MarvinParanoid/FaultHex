@@ -55,6 +55,14 @@ Not part of 0.2.0-alpha.1.
   Both example applications can cancel, and their tests check a client's own
   cancel after a partial fill, with what the application booked
   (`partial-then-cancel-expected.json`, the scenario shown in the README).
+- **The broker's book in Go and Python tests.** `Result.Order` and `Result.Orders`
+  (`order`, `orders` in Python) give the orders of `broker_state.json` with exact
+  prices, to compare with the application's own. They require the PASS, or an outcome
+  the test has named, and refuse a book that is damaged, comes from an older FaultHex,
+  or belongs to a run with a cut ClOrdID.
+- **`cl_ord_id` in `broker_state.json` → `trades`:** the ClOrdID each trade was
+  reported under, so after a replace that of the version it executed under. The schema
+  stays `faulthex.broker_state/1`; no other field changes.
 - **`scenario` profile of `faulthex serve`: a declarative broker.** A separate
   JSON file (`faulthex.scenario/1`) describes, per expected order, what the
   broker does: acknowledge, execute in parts at given prices, reject, hold,
@@ -94,6 +102,9 @@ Not part of 0.2.0-alpha.1.
 
 ### Changed
 
+- **The test helpers read a published file again while another program holds it**, as
+  a virus scanner can on Windows: `ready.json` until the time limit for the start, the
+  results for up to two seconds. A missing file is still an error at once.
 - **The warning for a second cancel or replace while one is unresolved** gives that
   reason. It said that the scenario does not handle the request. The answer
   (CxlRejReason 3), the verdict and `summary.json` → `unexpected` are unchanged.
