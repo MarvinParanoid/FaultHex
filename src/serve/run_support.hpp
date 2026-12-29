@@ -108,8 +108,12 @@ public:
   /// Writes the records not yet written. `log` is the engine's whole log.
   void take(const fixtures::SessionMessageLog &log, const Note &note);
 
+  /// M1.3: for an inbound reject whose reference names exactly one
+  /// transmission of the run, that transmission; null otherwise.
+  using Transmission = std::function<json(const fixtures::SessionMessageRecord &)>;
   /// summary.json -> session.session_rejects
-  [[nodiscard]] json rejects_json(const fixtures::EngineCounters &counters) const;
+  [[nodiscard]] json rejects_json(const fixtures::EngineCounters &counters,
+                                  const Transmission &transmission = {}) const;
   /// summary.json -> session.session_messages
   [[nodiscard]] json messages_json() const;
   /// One line per Session Reject the broker's engine sent for an incoming
@@ -119,7 +123,8 @@ public:
   /// Journal ids of the events behind engine_refusals().
   [[nodiscard]] std::vector<std::uint64_t> engine_refusal_events() const;
   /// summary.json -> session.business_message_rejects (F-M43)
-  [[nodiscard]] json business_rejects_json(const fixtures::EngineCounters &counters) const;
+  [[nodiscard]] json business_rejects_json(const fixtures::EngineCounters &counters,
+                                           const Transmission &transmission = {}) const;
   /// The warning about BusinessMessageRejects the initiator sent, if it sent
   /// any: how many, what the first refers to, and that the broker's result
   /// does not cover the client's acceptance. Empty when there was none.

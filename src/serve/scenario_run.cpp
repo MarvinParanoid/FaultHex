@@ -23,6 +23,7 @@
 #include "faulthex/serve/identity.hpp"
 #include "faulthex/serve/lifecycle.hpp"
 #include "faulthex/serve/refusal.hpp"
+#include "faulthex/serve/replay.hpp"
 #include "faulthex/serve/report_check.hpp"
 #include "faulthex/serve/request_routing.hpp"
 #include "faulthex/serve/scenario.hpp"
@@ -193,6 +194,14 @@ struct StepRecord {
   /// step did not reach the ledger), committed or refused. A committed
   /// transition stays committed whatever happens to its report.
   std::string_view transition{"not_attempted"};
+  // M1.3. Of a step that sends: what toApp saw of its first transmission and
+  // exactly what was sent, kept so that a repeat can be checked against it.
+  std::optional<fixtures::SendReceipt> receipt;
+  std::optional<model::ExecutionReport> sent_report;
+  std::optional<fixtures::CancelReject> cancel_reject;
+  // Of a repeat_report step.
+  RepeatState repeat{RepeatState::not_reached};
+  std::uint64_t source_event_id{};
 };
 
 /// F-M29: what became of one sending step, stage by stage. The transition
@@ -233,11 +242,19 @@ struct ScriptRun {
   std::optional<std::size_t> active;          ///< the expect whose window is open
   std::uint64_t expect_timer{};
   std::optional<HeldRequest> held;            ///< a request held for the next expect
-  /// When the hand-off of this script's latest report or OrderCancelReject
-  /// to the FIX engine began: the causal boundary of the next expect (F-M48).
-  std::optional<Clock::time_point> handoff_started;
+  /// The hand-off of this script's latest report or OrderCancelReject to
+  /// the FIX engine: the causal boundary of the next expect (F-M48). A
+  /// repeat_report never moves it (D-M13-05).
+  struct HandOffMark {
+    Clock::time_point started;       ///< when the hand-off began
+    std::optional<std::size_t> step; ///< the step that sent it; none for an answer to a request
+  };
+  std::optional<HandOffMark> handoff;
   std::vector<std::string> refused_cl_ord_ids; ///< requests about this order the broker refused
   std::vector<json> cancel_rejects;           ///< every OrderCancelReject about this order
+  /// M1.3: by step, whether a repeat_report names it: only those steps keep
+  /// a copy of what they sent.
+  std::vector<bool> referenced;
 };
 
 class ScenarioRun {
@@ -247,6 +264,13 @@ public:
         journal_(options.out, options.journal_limits), queue_(clock_), scripts_(scenario_.orders.size()) {
     for (std::size_t i = 0; i < scripts_.size(); ++i) {
       const auto &steps = scenario_.orders[i].steps;
+      scripts_[i].referenced.assign(steps.size(), false);
+      for (const auto &st : steps) {
+        if (st.action == Action::repeat_report) {
+          scripts_[i].referenced.at(st.repeat_source) = true;
+          has_repeats_ = true;
+        }
+      }
       for (std::size_t k = 0; k < steps.size(); ++k) {
         if (steps[k].action == Action::expect) {
           ExpectRecord record;
@@ -314,7 +338,18 @@ private:
   void snapshot_order(std::size_t script, ExpectRecord &record);
   HandOff send_cancel_reject(fixtures::BrokerEngine &engine, std::optional<std::size_t> script,
                                  const RequestFacts &facts, int reason, const std::string &text,
-                                 RequestRecord &logged);
+                                 RequestRecord &logged, std::optional<std::size_t> step = std::nullopt,
+                                 bool retain = false);
+  // M1.3: Application Replay.
+  void repeat_step(fixtures::BrokerEngine &engine, std::size_t script, const Step &step, StepRecord &record);
+  /// Records which event a MsgSeqNum of a session stands for.
+  void remember_transmission(const std::optional<fixtures::SendReceipt> &receipt, std::uint64_t event_id,
+                             std::string_view kind, std::optional<std::size_t> script, std::optional<std::size_t> step);
+  [[nodiscard]] bool repeat_due(std::size_t script, std::size_t step) const;
+  /// For summary.json: which transmission an inbound reject names (M1.3),
+  /// only in a scenario with repeats.
+  [[nodiscard]] detail::SessionEvidence::Transmission transmission_of() const;
+  [[nodiscard]] json repeat_json(std::size_t script, const StepRecord *record, std::size_t step) const;
   void after_replace(std::size_t script);
   void answer_request_step(fixtures::BrokerEngine &engine, std::size_t script, const Step &step, StepRecord &record);
   [[nodiscard]] json client_expectations_json() const;
@@ -415,6 +450,25 @@ private:
   std::vector<RequestRecord> requests_;
   std::vector<EarlierRequest> earlier_requests_;
   std::set<std::string> order_cl_ord_ids_;
+
+  // M1.3.
+  bool has_repeats_{};
+  struct Transmission {
+    std::uint64_t event_id{};
+    std::string kind; ///< original or application_replay
+    std::string msg_type;
+    std::optional<std::size_t> script;
+    std::optional<std::size_t> step;
+  };
+  /// Every transmission of the run whose MsgSeqNum toApp saw, by session
+  /// ordinal and MsgSeqNum. Not bounded by the session message log.
+  std::map<std::pair<std::size_t, std::uint64_t>, Transmission> transmissions_;
+  std::vector<std::string> repeat_failures_;
+  std::size_t retained_messages_{};
+  std::vector<std::uint64_t> repeat_failure_events_;
+  /// What the latest send_cancel_reject sent, and what toApp saw of it.
+  fixtures::CancelReject last_cancel_reject_;
+  std::optional<fixtures::SendReceipt> last_cancel_reject_receipt_;
 
   std::string tag_{run_tag()};
   std::size_t next_order_{1};
@@ -735,7 +789,7 @@ void ScenarioRun::refuse_unbound(fixtures::BrokerEngine &engine, const fixtures:
   }
   const bool before = engine.logged_on();
   const auto sent = engine.refuse(answer);
-  const auto hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  const auto hand_off = classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent));
   note("order_refused", {{"code", code},
                          {"form", answer.form == fixtures::OrderRefusal::Form::execution_report
                                       ? "execution_report_rejected"
@@ -947,6 +1001,9 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
     script.state = ScriptState::interrupted;
     script.detail = "the session was not logged on when the step was due";
     record.detail = script.detail;
+    if (step.action == Action::repeat_report) {
+      record.repeat = RepeatState::not_sent;
+    }
     record.event_id = note("step_not_executed", {{"script", plan.id}, {"step", script.next}, {"detail", script.detail},
                                                  {"stages", stages_json(record)}});
     maybe_finish();
@@ -959,6 +1016,10 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   }
   if (step.action == Action::reject_cancel || step.action == Action::reject_replace) {
     answer_request_step(engine, i, step, record);
+    return;
+  }
+  if (step.action == Action::repeat_report) {
+    repeat_step(engine, i, step, record);
     return;
   }
 
@@ -984,7 +1045,8 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   case Action::accept_replace:  report = ledger_.accept_replace(script.order_id, exec_id); break;
   case Action::expect:
   case Action::reject_cancel:
-  case Action::reject_replace:  break; // handled above
+  case Action::reject_replace:
+  case Action::repeat_report:   break; // handled above
   case Action::trade: {
     // At the limit in force: after an accepted replace, the new one.
     const auto o = current();
@@ -1036,9 +1098,13 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   }
 
   const bool before = engine.logged_on();
-  script.handoff_started = Clock::now();
-  const auto sent = engine.send_report(*report);
-  record.hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  script.handoff = ScriptRun::HandOffMark{.started = Clock::now(), .step = script.next};
+  const auto sent = engine.send_report_observed(*report, script.referenced.at(script.next));
+  record.hand_off = classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent));
+  if (sent) {
+    record.receipt = *sent;
+    record.sent_report = *report;
+  }
   record.detail = sent ? std::string{} : sent.error();
   record.event_id = note(sent ? "report_sent" : "report_send_failed",
                          {{"script", plan.id}, {"step", script.next}, {"label", step.label},
@@ -1046,6 +1112,7 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
                           {"planned_ms", record.planned_ms}, {"actual_ms", record.actual_ms},
                           {"late_by_ms", record.late_by_ms}, {"hand_off", to_string(record.hand_off)},
                           {"stages", stages_json(record)}, {"report", record.report}});
+  remember_transmission(record.receipt, record.event_id, "original", i, script.next);
   if (record.hand_off != HandOff::handed_to_session) {
     // The ledger keeps what happened; what was reported is unknown, so the
     // script goes no further.
@@ -1132,14 +1199,19 @@ void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::
     error = "the request lacks ClOrdID or OrigClOrdID; no OrderCancelReject can name it";
   } else {
     const bool before = engine.logged_on();
-    const auto sent = engine.send_cancel_reject(reject);
-    event["hand_off"] = to_string(classify_hand_off(sent.has_value(), before, engine.logged_on()));
+    const auto sent = engine.send_cancel_reject_observed(reject, false);
+    event["hand_off"] = to_string(classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent)));
     if (!sent) {
       error = sent.error();
+    } else {
+      last_cancel_reject_receipt_ = *sent;
     }
   }
   event["detail"] = error;
   const auto id = note(cancel ? "cancel_request_refused" : "replace_request_refused", event);
+  if (error.empty()) {
+    remember_transmission(last_cancel_reject_receipt_, id, "original", std::nullopt, std::nullopt);
+  }
   classify_input("unsupported_by_scenario", id, cancel ? "order_cancel_request" : "order_cancel_replace_request");
   if (unexpected_.size() < kMaxListed) {
     unexpected_.push_back(json{{"event_id", id}, {"kind", cancel ? "order_cancel_request" : "order_cancel_replace_request"}});
@@ -1271,7 +1343,8 @@ void ScenarioRun::fail_expectation(std::size_t i, ExpectRecord &record, ExpectRe
 
 HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::optional<std::size_t> script,
                                             const RequestFacts &facts, int reason, const std::string &text,
-                                            RequestRecord &logged) {
+                                            RequestRecord &logged, std::optional<std::size_t> step, bool retain) {
+  last_cancel_reject_receipt_.reset();
   fixtures::CancelReject reject;
   reject.cl_ord_id = facts.cl_ord_id.value_or("");
   reject.orig_cl_ord_id = facts.orig_cl_ord_id.value_or("");
@@ -1317,14 +1390,19 @@ HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::opt
   }
   const bool before = engine.logged_on();
   if (script) {
-    scripts_[*script].handoff_started = Clock::now();
+    scripts_[*script].handoff = ScriptRun::HandOffMark{.started = Clock::now(), .step = step};
   }
-  const auto sent = engine.send_cancel_reject(reject);
-  const auto hand_off = classify_hand_off(sent.has_value(), before, engine.logged_on());
+  const auto sent = engine.send_cancel_reject_observed(reject, retain);
+  const auto hand_off = classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent));
+  last_cancel_reject_ = reject;
+  if (sent) {
+    last_cancel_reject_receipt_ = *sent;
+  }
   logged.hand_off = std::string{to_string(hand_off)};
   event["hand_off"] = logged.hand_off;
   event["detail"] = sent ? std::string{} : sent.error();
   const auto id = note("cancel_reject_sent", event);
+  remember_transmission(last_cancel_reject_receipt_, id, "original", script, step);
   if (script) {
     scripts_[*script].cancel_rejects.push_back(json{{"cl_ord_id", logged.cl_ord_id},
                                                     {"orig_cl_ord_id", logged.orig_cl_ord_id},
@@ -1438,7 +1516,8 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
     const auto sent = engine.refuse(bmr);
     record.answer = "business_message_reject";
     record.text = routing.text;
-    record.hand_off = std::string{to_string(classify_hand_off(sent.has_value(), before, engine.logged_on()))};
+    record.hand_off =
+        std::string{to_string(classify_hand_off(sent.has_value(), before, fixtures::logged_on_at_hand_off(sent)))};
     classify_input("fix_violation", record.event_id, "a limit replace without Price (44)");
     note("business_message_reject_sent", {{"ref_msg_type", "G"}, {"reason", 5}, {"text", routing.text},
                                           {"hand_off", record.hand_off}});
@@ -1507,13 +1586,23 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
     // every earlier step done -- and the request was registered after the
     // hand-off of the report before it began. Otherwise the client cannot
     // have acted on what the scenario puts before the expectation.
-    const bool at_point = owner->next == target.step;
-    const bool after_report = owner->handoff_started && at >= *owner->handoff_started;
+    // Repeats change nothing the client acts on: a script whose only steps
+    // left before the expect are repeat_report stands at its point (D-M13-05).
+    bool at_point = owner->next <= target.step;
+    for (std::size_t k = owner->next; at_point && k < target.step; ++k) {
+      at_point = scenario_.orders[*script].steps[k].action == Action::repeat_report;
+    }
+    const bool after_report = owner->handoff && at >= owner->handoff->started;
     if (at_point && after_report) {
       record.decision = "held";
       owner->held = request;
-      note("request_held", {{"script", scenario_.orders[*script].id}, {"step", target.step},
-                            {"request_event_id", record.event_id}});
+      json held{{"script", scenario_.orders[*script].id}, {"step", target.step},
+                {"request_event_id", record.event_id}};
+      if (has_repeats_) {
+        // M1.3: the step whose hand-off the request came after; a repeat is never it.
+        held["after_step"] = owner->handoff->step ? json(*owner->handoff->step) : json(nullptr);
+      }
+      note("request_held", held);
       classify_input("conformant", record.event_id, "held for the next expect");
       return;
     }
@@ -1715,7 +1804,12 @@ void ScenarioRun::answer_request_step(fixtures::BrokerEngine &engine, std::size_
   logged.index = requests_.size();
   logged.cl_ord_id = text_.put("requests.cl_ord_id", refusal->cl_ord_id);
   logged.orig_cl_ord_id = text_.put("requests.orig_cl_ord_id", refusal->orig_cl_ord_id);
-  const auto hand_off = send_cancel_reject(engine, i, facts, reason, text, logged);
+  const auto hand_off = send_cancel_reject(engine, i, facts, reason, text, logged, script.next,
+                                          script.referenced.at(script.next));
+  record.receipt = last_cancel_reject_receipt_;
+  if (script.referenced.at(script.next)) {
+    record.cancel_reject = last_cancel_reject_; // only a repeat's source keeps it
+  }
   script.refused_cl_ord_ids.push_back(refusal->cl_ord_id);
   record.report = json{{"msg_type", "9"},
                        {"cl_ord_id", logged.cl_ord_id},
@@ -1748,6 +1842,214 @@ void ScenarioRun::answer_request_step(fixtures::BrokerEngine &engine, std::size_
   }
   script.state = ScriptState::completed;
   maybe_finish();
+}
+
+// ---------------------------------------------------------------------------
+// M1.3 Application Replay
+// ---------------------------------------------------------------------------
+
+void ScenarioRun::remember_transmission(const std::optional<fixtures::SendReceipt> &receipt, std::uint64_t event_id,
+                                        std::string_view kind, std::optional<std::size_t> script,
+                                        std::optional<std::size_t> step) {
+  if (!receipt || !receipt->observed || receipt->msg_seq_num == 0) {
+    return;
+  }
+  transmissions_.try_emplace(std::pair{receipt->session_ordinal, receipt->msg_seq_num},
+                             Transmission{.event_id = event_id,
+                                          .kind = std::string{kind},
+                                          .msg_type = receipt->msg_type,
+                                          .script = script,
+                                          .step = step});
+}
+
+/// A repeat_report step sends the report its source step sent, again, as a
+/// new application message. The ledger is read, never changed: no
+/// transition, no ExecID, no hand-off boundary for F-M48. Four checks stand
+/// between the source and the wire: the ledger still holds the report first
+/// sent (R-1); the retained copy is the message that report maps to (R-2);
+/// toApp finds the outgoing message to be the retained copy under a new
+/// header (R-3); toApp saw it go out under a number of its own, after the
+/// source's, in the source's session (R-4).
+void ScenarioRun::repeat_step(fixtures::BrokerEngine &engine, std::size_t i, const Step &step, StepRecord &record) {
+  auto &script = scripts_[i];
+  const auto &plan = scenario_.orders[i];
+  const auto index = script.next;
+  const auto &source_plan = plan.steps.at(step.repeat_source);
+  const auto source =
+      std::ranges::find_if(script.steps, [&](const StepRecord &r) { return r.index == step.repeat_source; });
+  json context{{"script", plan.id},
+               {"step", index},
+               {"label", step.label},
+               {"source_step", step.repeat_source},
+               {"source_label", source_plan.label},
+               {"source_action", to_string(source_plan.action)},
+               {"poss_resend", step.poss_resend},
+               {"planned_ms", record.planned_ms},
+               {"actual_ms", record.actual_ms},
+               {"late_by_ms", record.late_by_ms}};
+  const auto stop = [&](RepeatState state, std::string detail, std::string_view event) {
+    record.repeat = state;
+    record.detail = detail;
+    script.state = ScriptState::interrupted;
+    script.detail = std::format("the repeat of step {} was {}: {}", step.repeat_source, to_string(state), detail);
+    context["state"] = to_string(state);
+    context["hand_off"] = to_string(record.hand_off);
+    context["detail"] = detail;
+    record.event_id = note(event, context);
+    repeat_failures_.push_back(std::format("script '{}' step {}: {}", plan.id, index, script.detail));
+    repeat_failure_events_.push_back(record.event_id);
+    if (record.hand_off == HandOff::submission_unconfirmed) {
+      unconfirmed_hand_offs_.push_back(std::format("script '{}' step {}: {}", plan.id, index, script.detail));
+      hand_off_events_.push_back(record.event_id);
+    }
+    maybe_finish();
+  };
+  // Validation and the script's own order make this unreachable: a script
+  // goes no further than a step whose report was not handed to the session.
+  if (source == script.steps.end() || source->hand_off != HandOff::handed_to_session || !source->receipt
+      || !source->receipt->observed || !source->receipt->retained) {
+    stop(RepeatState::not_sent, "the source step's first transmission is not on record", "repeat_not_sent");
+    return;
+  }
+  const auto &first = *source->receipt;
+  record.source_event_id = source->event_id;
+  context["source_event_id"] = source->event_id;
+  context["source_msg_seq_num"] = first.msg_seq_num;
+  context["msg_type"] = first.msg_type;
+  context["exec_id"] = source->exec_id.empty() ? json(nullptr) : json(source->exec_id);
+
+  std::string mismatch;
+  std::string_view ledger_check = "not_applicable"; // an OrderCancelReject is no execution of the ledger
+  if (source->cancel_reject) {
+    mismatch = engine.retained_mismatch(*first.retained, *source->cancel_reject);
+  } else if (!source->sent_report) {
+    mismatch = "the report first sent is not on record";
+  } else {
+    const auto reissued = ledger_.reissue(source->exec_id);
+    if (!reissued) {
+      mismatch = std::format("the ledger has no report {}: {}", source->exec_id, reissued.error().detail);
+    } else if (*reissued != *source->sent_report) {
+      mismatch = "the ledger's report differs from the one first sent";
+    } else {
+      ledger_check = "matched";
+      mismatch = engine.retained_mismatch(*first.retained, *reissued);
+    }
+  }
+  if (!mismatch.empty()) {
+    stop(RepeatState::not_sent, std::format("the source no longer matches what was first sent: {}", mismatch),
+         "repeat_not_sent");
+    return;
+  }
+
+  const bool before = engine.logged_on();
+  const auto sent = engine.replay(*first.retained, fixtures::ReplayOptions{.poss_resend = step.poss_resend});
+  const bool after = fixtures::logged_on_at_hand_off(sent);
+  RepeatObservation seen{.engine_accepted = sent.has_value(),
+                         .logged_on_before = before,
+                         .logged_on_after = after,
+                         .observed = false,
+                         .session_ordinal = 0,
+                         .msg_seq_num = 0,
+                         .msg_type = {},
+                         .source_session_ordinal = first.session_ordinal,
+                         .source_msg_seq_num = first.msg_seq_num,
+                         .source_msg_type = first.msg_type,
+                         .msg_seq_num_taken = false};
+  if (sent) {
+    seen.observed = sent->observed;
+    seen.session_ordinal = sent->session_ordinal;
+    seen.msg_seq_num = sent->msg_seq_num;
+    seen.msg_type = sent->msg_type;
+    seen.msg_seq_num_taken = transmissions_.contains(std::pair{sent->session_ordinal, sent->msg_seq_num});
+    record.receipt = *sent;
+    context["msg_seq_num"] = sent->msg_seq_num;
+  }
+  const auto outcome = repeat_outcome(seen);
+  record.hand_off = outcome.hand_off;
+  if (outcome.state != RepeatState::sent) {
+    stop(outcome.state, sent ? outcome.detail : sent.error(),
+         outcome.state == RepeatState::not_sent ? "repeat_not_sent" : "repeat_unconfirmed");
+    return;
+  }
+  record.repeat = RepeatState::sent;
+  context["state"] = to_string(RepeatState::sent);
+  context["hand_off"] = to_string(record.hand_off);
+  context["stages"] = json{{"business_transition", "none"},
+                           {"report_constructed", "reused"},
+                           {"pre_send", "identity_checked"},
+                           {"submission", to_string(record.hand_off)},
+                           {"delivery", "not_observed"}};
+  context["identity"] = json{{"ledger", ledger_check}, {"retained_body", "matched"}, {"outgoing_message", "matched"}};
+  context["report"] = source->report;
+  record.event_id = note("report_repeated", context);
+  remember_transmission(record.receipt, record.event_id, "application_replay", i, index);
+
+  script.last_done = Clock::now();
+  script.next += 1;
+  if (script.next < plan.steps.size()) {
+    schedule_step(i, script.last_done);
+    return;
+  }
+  script.state = ScriptState::completed;
+  maybe_finish();
+}
+
+detail::SessionEvidence::Transmission ScenarioRun::transmission_of() const {
+  if (!has_repeats_) {
+    return {};
+  }
+  return [this](const fixtures::SessionMessageRecord &r) -> json {
+    if (!r.ref_seq_num) {
+      return nullptr;
+    }
+    const auto found = transmissions_.find(std::pair{r.session_ordinal, *r.ref_seq_num});
+    if (found == transmissions_.end()) {
+      return nullptr;
+    }
+    // The MsgType must agree, whoever matched the number.
+    const auto &t = found->second;
+    if (r.ref_msg_type && t.msg_type != *r.ref_msg_type) {
+      return nullptr;
+    }
+    return json{{"event_id", t.event_id},
+                {"kind", t.kind},
+                {"script", t.script ? json(scenario_.orders[*t.script].id) : json(nullptr)},
+                {"step", t.step ? json(*t.step) : json(nullptr)}};
+  };
+}
+
+/// Whether the script got to `step`: it attempted it, went past it, or
+/// completed. A repeat it got to and did not send is a gap in the evidence.
+bool ScenarioRun::repeat_due(std::size_t i, std::size_t step) const {
+  const auto &s = scripts_[i];
+  if (s.state == ScriptState::completed) {
+    return true;
+  }
+  return std::ranges::any_of(s.steps, [&](const StepRecord &r) {
+    return r.index > step || (r.index == step && r.event_id != 0);
+  });
+}
+
+json ScenarioRun::repeat_json(std::size_t i, const StepRecord *record, std::size_t step) const {
+  const auto &plan = scenario_.orders[i].steps.at(step);
+  const auto &source = scenario_.orders[i].steps.at(plan.repeat_source);
+  const auto &s = scripts_[i];
+  const auto first = std::ranges::find_if(s.steps, [&](const StepRecord &r) { return r.index == plan.repeat_source; });
+  const bool known = first != s.steps.end() && first->receipt && first->receipt->observed;
+  const bool sent = record != nullptr && record->repeat == RepeatState::sent;
+  return json{{"step", step},
+              {"label", plan.label},
+              {"source_step", plan.repeat_source},
+              {"source_label", source.label},
+              {"source_action", to_string(source.action)},
+              {"msg_type", known ? json(first->receipt->msg_type) : json(nullptr)},
+              {"exec_id", known && !first->exec_id.empty() ? json(first->exec_id) : json(nullptr)},
+              {"poss_resend", plan.poss_resend},
+              {"state", to_string(record != nullptr ? record->repeat : RepeatState::not_reached)},
+              {"msg_seq_num", sent && record->receipt ? json(record->receipt->msg_seq_num) : json(nullptr)},
+              {"source_msg_seq_num", known ? json(first->receipt->msg_seq_num) : json(nullptr)},
+              {"event_id", record != nullptr && record->event_id != 0 ? json(record->event_id) : json(nullptr)},
+              {"source_event_id", known ? json(first->event_id) : json(nullptr)}};
 }
 
 void ScenarioRun::after_replace(std::size_t i) {
@@ -2147,6 +2449,57 @@ std::vector<Check> ScenarioRun::checks(const fixtures::EngineCounters &counters,
     add(CheckKind::evidence, "scenario.pre_send_checks_passed",
         "every report passed its pre-send check before it could be sent", pre_send_failures_.empty(),
         pre_send_failures_.empty() ? "all passed" : pre_send_failures_.front(), pre_send_events_);
+    if (has_repeats_) {
+      // M1.3 (F-M113): every repeat the run got to went out as a new message
+      // of its own -- a MsgSeqNum and an event no other step claims. A repeat
+      // after a failed client expectation is simply not reached.
+      std::string first_gap = repeat_failures_.empty() ? std::string{} : repeat_failures_.front();
+      std::vector<std::uint64_t> ids = repeat_failure_events_;
+      std::set<std::pair<std::size_t, std::uint64_t>> numbers;
+      std::set<std::uint64_t> events;
+      std::size_t sent = 0;
+      std::size_t planned = 0;
+      for (std::size_t i = 0; i < scripts_.size(); ++i) {
+        const auto &steps = scenario_.orders[i].steps;
+        for (std::size_t k = 0; k < steps.size(); ++k) {
+          if (steps[k].action != Action::repeat_report) {
+            continue;
+          }
+          ++planned;
+          const auto r = std::ranges::find_if(scripts_[i].steps, [&](const StepRecord &x) { return x.index == k; });
+          const bool is_sent = r != scripts_[i].steps.end() && r->repeat == RepeatState::sent;
+          std::string gap;
+          if (is_sent) {
+            const bool numbered = r->receipt && r->receipt->observed && r->receipt->msg_seq_num != 0;
+            if (!numbered || !numbers.emplace(r->receipt->session_ordinal, r->receipt->msg_seq_num).second
+                || r->event_id == 0 || !events.insert(r->event_id).second) {
+              gap = "its transmission is not its own";
+            } else {
+              ++sent;
+              continue;
+            }
+          } else if (repeat_due(i, k) && (r == scripts_[i].steps.end() || r->repeat == RepeatState::not_reached)) {
+            gap = "the script went past it, and it was not sent";
+          } else {
+            continue; // not reached, or already counted among the failures
+          }
+          if (first_gap.empty()) {
+            first_gap = std::format("script '{}' step {}: {}", scenario_.orders[i].id, k, gap);
+          }
+          if (r != scripts_[i].steps.end()) {
+            ids.push_back(r->event_id);
+          }
+        }
+      }
+      add(CheckKind::evidence, "scenario.repeats_sent",
+          "every repeat_report the run reached was handed to a logged-on session as a new message of its own, after "
+          "its source, in the same session",
+          first_gap.empty(),
+          !first_gap.empty() ? first_gap
+          : sent == planned  ? std::format("{} of {} sent", sent, planned)
+                             : std::format("{} of {} sent; the rest not reached", sent, planned),
+          ids);
+    }
   }
   add(CheckKind::evidence, "scenario.queue_within_capacity",
       std::format("no inbound event was lost: at most {} were waiting at once", queue_.capacity()),
@@ -2182,10 +2535,39 @@ json ScenarioRun::scripts_json() const {
       if (r == s.steps.end()) {
         steps.push_back(json{{"index", k}, {"action", to_string(plan.action)}, {"label", plan.label},
                              {"after_ms", plan.after_ms}, {"state", "not_reached"}});
+        if (plan.action == Action::repeat_report) {
+          steps.back()["repeat"] = repeat_json(i, nullptr, k);
+        }
         continue;
       }
-      const bool executed = plan.action == Action::hold ? r->detail.empty()
-                                                        : r->hand_off == HandOff::handed_to_session;
+      if (plan.action == Action::repeat_report) {
+        // M1.3: the report is the source's; this step adds a transmission.
+        steps.push_back(json{{"index", r->index},
+                             {"action", to_string(plan.action)},
+                             {"label", plan.label},
+                             {"after_ms", plan.after_ms},
+                             {"state", r->repeat == RepeatState::sent ? "executed" : "failed"},
+                             {"planned_ms", r->planned_ms},
+                             {"actual_ms", r->actual_ms},
+                             {"late_by_ms", r->late_by_ms},
+                             {"exec_id", nullptr},
+                             {"hand_off", to_string(r->hand_off)},
+                             {"stages", nullptr},
+                             {"detail", r->detail},
+                             {"event_id", r->event_id},
+                             {"repeat", repeat_json(i, &*r, k)}});
+        continue;
+      }
+      // An expect sends nothing: it is executed when its expectation was met,
+      // and failed when it was reached and not met, whatever the reason
+      // (client_expectations says which).
+      const auto met = [&] {
+        const auto e = std::ranges::find_if(s.expects, [&](const ExpectRecord &x) { return x.step == k; });
+        return e != s.expects.end() && e->result == ExpectResult::met;
+      };
+      const bool executed = plan.action == Action::hold     ? r->detail.empty()
+                            : plan.action == Action::expect ? met()
+                                                            : r->hand_off == HandOff::handed_to_session;
       steps.push_back(json{{"index", r->index},
                            {"action", to_string(plan.action)},
                            {"label", plan.label},
@@ -2263,6 +2645,20 @@ json ScenarioRun::broker_state(const model::BookSnapshot &book) const {
       }
       entry["bound_event_id"] = script->bound_event;
       entry["cancel_rejects"] = script->cancel_rejects;
+      if (has_repeats_) {
+        // M1.3: transmissions, not business: trades, reports and the book
+        // above are what they would be without them.
+        const auto si = static_cast<std::size_t>(script - scripts_.begin());
+        json repeats = json::array();
+        for (std::size_t k = 0; k < planned.size(); ++k) {
+          if (planned[k].action != Action::repeat_report) {
+            continue;
+          }
+          const auto r = std::ranges::find_if(script->steps, [&](const StepRecord &x) { return x.index == k; });
+          repeats.push_back(repeat_json(si, r == script->steps.end() ? nullptr : &*r, k));
+        }
+        entry["repeats"] = repeats;
+      }
     }
     json versions = json::array();
     for (const auto &v : o.versions) {
@@ -2444,8 +2840,8 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
         {"sequence", sequence_json(sequence_, counters, logon_decision_id_, termination_ == Termination::logon_timeout, text_)},
         {"arrivals", arrivals_json(arrivals_)},
         {"counters", to_json(counters)},
-        {"session_rejects", session_evidence_.rejects_json(counters)},
-        {"business_message_rejects", session_evidence_.business_rejects_json(counters)},
+        {"session_rejects", session_evidence_.rejects_json(counters, transmission_of())},
+        {"business_message_rejects", session_evidence_.business_rejects_json(counters, transmission_of())},
         {"session_messages", session_evidence_.messages_json()}}},
       {"broker_state", "broker_state.json"},
       {"orders_in_book", book.orders.size()},
@@ -2455,6 +2851,30 @@ json ScenarioRun::summary(const ServeOutcome &outcome, const fixtures::EngineCou
       {"text_encoding", text_.to_json()},
       {"events_recorded", journal_.events_recorded()},
       {"checks", checks}};
+  if (has_repeats_) {
+    // M1.3: planned = sent + not_sent + unconfirmed + not_reached.
+    std::map<RepeatState, std::size_t> by_state;
+    std::size_t planned = 0;
+    for (std::size_t i = 0; i < scripts_.size(); ++i) {
+      const auto &steps = scenario_.orders[i].steps;
+      for (std::size_t k = 0; k < steps.size(); ++k) {
+        if (steps[k].action != Action::repeat_report) {
+          continue;
+        }
+        ++planned;
+        const auto r = std::ranges::find_if(scripts_[i].steps, [&](const StepRecord &x) { return x.index == k; });
+        by_state[r == scripts_[i].steps.end() ? RepeatState::not_reached : r->repeat] += 1;
+      }
+    }
+    out["repeats"] = json{{"planned", planned},
+                          {"sent", by_state[RepeatState::sent]},
+                          {"not_sent", by_state[RepeatState::not_sent]},
+                          {"unconfirmed", by_state[RepeatState::unconfirmed]},
+                          {"not_reached", by_state[RepeatState::not_reached]},
+                          {"meaning", "repeat_report steps: sent is a hand-off of the source's message to the session "
+                                      "as a new application message, not a delivery; the business arrays of "
+                                      "broker_state.json do not count repeats"}};
+  }
   if (outcome.status == Status::fail) {
     std::size_t at = 0;
     if (const auto *e = first_failed_expectation(&at);
@@ -2547,6 +2967,7 @@ ServeOutcome ScenarioRun::execute() {
       auto &engine = *opened.engine;
       engine.stop();
       counters = engine.counters();
+      retained_messages_ = engine.retained_messages();
       sequence_ = engine.sequence();
       arrivals_ = engine.arrivals();
       drain_session(engine);
@@ -2570,6 +2991,7 @@ ServeOutcome ScenarioRun::execute() {
     completeness_detail_ = text_.put("evidence.detail", finished.error(), kMaxDetailText);
   }
   ServeOutcome outcome;
+  outcome.retained_messages = retained_messages_;
   outcome.artifacts = options_.out;
   outcome.termination = termination_;
   outcome.checks = checks(counters, book, finished.has_value(),

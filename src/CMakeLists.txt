@@ -53,6 +53,13 @@ add_subdirectory(experiment)
 add_subdirectory(serve)
 
 add_executable(faulthex cli/main.cpp)
+# Every narrow path and argument on Windows goes through the process code page:
+# argv, std::filesystem::path::string(), QuickFIX's file store and log. UTF-8
+# there keeps a path outside the system's legacy code page intact instead of
+# turning it into '?' or an exception (Windows 10 1903 and later honour it).
+if(WIN32)
+  target_sources(faulthex PRIVATE cli/faulthex.manifest)
+endif()
 faulthex_add_target_defaults(faulthex)
 target_link_libraries(faulthex PRIVATE faulthex::build_info faulthex::experiment faulthex::serve)
 add_custom_command(TARGET faulthex POST_BUILD

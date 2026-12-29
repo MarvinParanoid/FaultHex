@@ -118,6 +118,9 @@ struct SessionMessageRecord {
   enum class Direction : std::uint8_t { inbound, outbound };
   std::uint64_t ordinal{};  ///< 1, 2, ... in the order the engine saw them
   Direction direction{Direction::inbound};
+  /// M1.3: the accepted session it was seen in (the logon count then). In
+  /// memory only: a MsgSeqNum means something only within its session.
+  std::size_t session_ordinal{};
   std::string msg_type;     ///< 35, one or two letters or digits
   std::optional<std::uint64_t> msg_seq_num; ///< 34
   std::int64_t t_ms{};      ///< steady milliseconds since the engine was created
@@ -206,6 +209,42 @@ struct CancelReject {
   char response_to{'1'};      ///< 434: 1 cancel, 2 cancel/replace
   int reason{99};             ///< 102
   std::string text;           ///< 58: the broker's stable code
+};
+
+/// M1.3: what toApp saw of one message the caller handed to the session,
+/// on the caller's own thread -- the number it went out under. In memory
+/// only; nothing here is a claim of delivery.
+struct SendReceipt {
+  bool observed{};               ///< toApp saw it on the sending thread
+  std::size_t session_ordinal{}; ///< the accepted session it was sent in
+  std::uint64_t msg_seq_num{};   ///< 34, as QuickFIX assigned it
+  std::string msg_type;          ///< 35
+  /// M1.3-B.1: whether the engine was logged on when toApp saw this message.
+  /// QuickFIX calls toApp inside Session::sendRaw, under the session mutex it
+  /// keeps until it has written the message (or only stored it, when it is
+  /// not logged on); the engine's logon state changes only in onLogout, which
+  /// QuickFIX calls under that same mutex. So this is the state the message
+  /// was handed over in, and a Logout processed once the call has returned
+  /// does not change it. Still not a claim of delivery.
+  bool logged_on{};
+  /// A copy of the message as it was handed over, kept for replay; set only
+  /// when the send asked for it.
+  std::optional<std::size_t> retained;
+};
+
+/// M1.3-B.1: "logged on after" for the hand-off classification of one send:
+/// true only when the send succeeded and toApp saw this very message, on the
+/// sending thread, while the engine was logged on. A logon state read once
+/// the send call has returned can already reflect a Logout the initiator sent
+/// in answer to this message, and is not used.
+[[nodiscard]] bool logged_on_at_hand_off(const std::expected<SendReceipt, std::string> &sent) noexcept;
+
+/// M1.3: how a retained message is sent again (Application Replay). It
+/// always goes out as a new application message -- a new MsgSeqNum and
+/// SendingTime, no PossDupFlag(43), no OrigSendingTime(122), the body as it
+/// was -- with PossResend(97)=Y only when asked.
+struct ReplayOptions {
+  bool poss_resend{};
 };
 
 /// What the counterparty's Logon proposed.
@@ -351,9 +390,10 @@ public:
   /// Accepts the order received so far and sends its acknowledgement. Under
   /// the run session policy, only the first order of the run's first
   /// session, carrying neither PossDupFlag nor PossResend, can be accepted.
-  [[nodiscard]] std::expected<void, std::string> acknowledge();
-  /// Records one execution and sends its report.
-  [[nodiscard]] std::expected<void, std::string>
+  /// The receipt is what toApp saw of the acknowledgement (SendReceipt).
+  [[nodiscard]] std::expected<SendReceipt, std::string> acknowledge();
+  /// Records one execution and sends its report, with its receipt.
+  [[nodiscard]] std::expected<SendReceipt, std::string>
   fill(std::string exec_id, model::Quantity last_qty, model::Price last_px);
 
   /// Sends an already-issued report again as a new application message.
@@ -371,15 +411,37 @@ public:
   /// Sends the answer to an order the broker refuses. The ledger is not
   /// touched. Success means the FIX engine took the message for the
   /// session, as for every other send here; it says nothing of delivery.
-  [[nodiscard]] std::expected<void, std::string> refuse(const OrderRefusal &refusal);
+  [[nodiscard]] std::expected<SendReceipt, std::string> refuse(const OrderRefusal &refusal);
 
   /// Sends a report built elsewhere (the scenario runner's ReportFactory).
   /// The engine's own ledger is not involved.
-  [[nodiscard]] std::expected<void, std::string> send_report(const model::ExecutionReport &report) {
+  [[nodiscard]] std::expected<SendReceipt, std::string> send_report(const model::ExecutionReport &report) {
     return send(report);
   }
   /// Sends an OrderCancelReject. The ledger is not touched.
   [[nodiscard]] std::expected<void, std::string> send_cancel_reject(const CancelReject &reject);
+  /// M1.3: as send_report and send_cancel_reject, and says which MsgSeqNum
+  /// the message went out under, as toApp saw it on this thread. With
+  /// `retain`, keeps a copy of the message for replay(). Neither the receipt
+  /// nor the copy depends on the bounded record of outbound messages.
+  [[nodiscard]] std::expected<SendReceipt, std::string> send_report_observed(const model::ExecutionReport &report,
+                                                                             bool retain);
+  [[nodiscard]] std::expected<SendReceipt, std::string> send_cancel_reject_observed(const CancelReject &reject,
+                                                                                    bool retain);
+  /// M1.3: whether the retained message is, field for field and with the
+  /// same fields present, the message `report` maps to -- TransactTime(60)'s
+  /// value aside, which is taken when the report is first sent. An empty
+  /// string when it is; otherwise what differs.
+  [[nodiscard]] std::string retained_mismatch(std::size_t retained, const model::ExecutionReport &report) const;
+  /// The same for an OrderCancelReject: every field, its value included.
+  [[nodiscard]] std::string retained_mismatch(std::size_t retained, const CancelReject &reject) const;
+  /// M1.3: sends a retained message again as a new application message
+  /// (ReplayOptions). Before it leaves, toApp checks that its body is the
+  /// retained body and its header carries no 43 or 122 and 97 only as asked;
+  /// otherwise the FIX engine is told not to send it, and this fails.
+  [[nodiscard]] std::expected<SendReceipt, std::string> replay(std::size_t retained, ReplayOptions options);
+  /// How many messages are retained for replay.
+  [[nodiscard]] std::size_t retained_messages() const;
   /// Every OrderCancelRequest and OrderCancelReplaceRequest recorded.
   [[nodiscard]] std::vector<InboundRequest> inbound_requests() const;
   /// The session-level messages seen so far, and how many did not fit.
@@ -452,7 +514,12 @@ public:
 
 private:
   struct Impl;
-  [[nodiscard]] std::expected<void, std::string> send(const model::ExecutionReport &report);
+  [[nodiscard]] std::expected<SendReceipt, std::string> send(const model::ExecutionReport &report);
+  /// M1.3: hands `message` to the session and returns what toApp saw of it
+  /// on this thread; `replay` names the retained message it must match.
+  [[nodiscard]] std::expected<SendReceipt, std::string> send_watched(FIX::Message &message, bool retain,
+                                                                     std::optional<std::size_t> replay,
+                                                                     bool poss_resend, const std::string &what);
   /// Under the lock: records that something happened, and wakes waiters.
   void bump();
   /// Under the lock: keeps one session-level record (bounded).

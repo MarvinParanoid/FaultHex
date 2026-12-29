@@ -47,7 +47,9 @@ func TestPartialFills(t *testing.T) {
 }
 ```
 
-5. Run `go test ./...`.
+5. Run `go test -count=1 ./...`. Without `-count=1`, Go may show the cached result
+   of a passing test after you have changed only a scenario file: FaultHex reads
+   that file, so Go does not know about it.
 
 **The assertions in the middle are the test.** `RequirePass` alone stays green when
 your application books 60 of 100; see

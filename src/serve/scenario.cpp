@@ -52,7 +52,7 @@ const std::map<std::string, std::string, std::less<>> &aliases() {
 /// Keys and actions of later milestones: named, so the message can say they
 /// are not supported rather than unknown. No version is promised.
 bool future_feature(std::string_view key) {
-  constexpr std::array names{std::string_view{"repeat_report"},   std::string_view{"duplicate_trade"},
+  constexpr std::array names{std::string_view{"duplicate_trade"},
                              std::string_view{"disconnect"},      std::string_view{"suppress_report"},
                              std::string_view{"delay_report_ms"}, std::string_view{"deviation"},
                              std::string_view{"on_cancel"},       std::string_view{"on_replace"},
@@ -300,7 +300,7 @@ constexpr std::array kRejectReasons{
 constexpr std::initializer_list<std::string_view> kActions{
     "ack",          "trade",          "reject",         "cancel",        "expire",        "hold",
     "expect",       "pending_cancel", "pending_replace", "accept_cancel", "accept_replace", "reject_cancel",
-    "reject_replace"};
+    "reject_replace", "repeat_report"};
 
 struct CxlReason {
   std::string_view name;
@@ -326,7 +326,8 @@ std::optional<Step> parse_step(Checker &c, const json &value, const std::string 
       std::initializer_list<std::string_view> known{
           "ack",           "trade",          "reject",        "cancel",        "expire",
           "hold",          "expect",         "pending_cancel", "pending_replace", "accept_cancel",
-          "accept_replace", "reject_cancel", "reject_replace", "after_ms",      "label"};
+          "accept_replace", "reject_cancel", "reject_replace", "repeat_report", "after_ms",
+          "label"};
       c.unknown_key(path, key, {}, known);
       broken = true;
     }
@@ -336,7 +337,8 @@ std::optional<Step> parse_step(Checker &c, const json &value, const std::string 
       if (!broken) {
         c.error(path, "a step needs exactly one action", {},
                 "one of 'ack', 'trade', 'reject', 'cancel', 'expire', 'hold', 'expect', 'pending_cancel', "
-                "'pending_replace', 'accept_cancel', 'accept_replace', 'reject_cancel', 'reject_replace'");
+                "'pending_replace', 'accept_cancel', 'accept_replace', 'reject_cancel', 'reject_replace', "
+                "'repeat_report'");
       }
     } else {
       c.error(path, std::format("a step has exactly one action; this one has {}", actions.size()), {},
@@ -409,6 +411,33 @@ std::optional<Step> parse_step(Checker &c, const json &value, const std::string 
           step.expect_limit_px = *px;
         } else {
           ok = false;
+        }
+      }
+    } else {
+      ok = false;
+    }
+  } else if (name == "repeat_report") {
+    // M1.3: which earlier step's report to send again. The reference itself
+    // is resolved once every script is read (check_repeats).
+    step.action = Action::repeat_report;
+    if (c.object(args, apath, {"step"}, {"poss_resend"})) {
+      if (args.contains("step")) {
+        if (const auto ref = bounded_string(c, args["step"], key_path(apath, "step"), kMaxLabelLength, "step", false)) {
+          step.repeat_of = *ref;
+        } else {
+          ok = false;
+        }
+      } else {
+        ok = false;
+      }
+      if (args.contains("poss_resend")) {
+        const json &p = args["poss_resend"];
+        if (!p.is_boolean()) {
+          c.error(key_path(apath, "poss_resend"), "must be true or false", shown(p),
+                  "true sends the repeat with PossResend(97)=Y; leave it out for none");
+          ok = false;
+        } else {
+          step.poss_resend = p.get<bool>();
         }
       }
     } else {
@@ -601,9 +630,22 @@ void check_sequence(Checker &c, const OrderScript &script, const std::string &pa
   std::optional<model::RequestKind> open;  // an expect not yet answered
   bool reported = false;       // its pending_* was given
   bool replaced_unpinned = false;
+  bool held = false;           // a hold has been seen
+  std::size_t business = 0;    // steps seen so far that are not repeat_report
   for (std::size_t i = 0; i < steps.size(); ++i) {
     const auto &s = steps[i];
     const auto name = to_string(s.action);
+    // M1.3: a repeat is no business step. It may follow a terminal step or a
+    // full fill, and sit inside an unanswered request; its reference is
+    // checked by check_repeats. Only a hold must stay last.
+    if (s.action == Action::repeat_report) {
+      if (held) {
+        c.error(spath(i), "'repeat_report' after hold", {},
+                "a hold keeps the order until the end of the run and must be last; put the repeat before it");
+        return;
+      }
+      continue;
+    }
     const bool closing_refusal = exhausted && !ended && open
                               && (s.action == Action::reject_cancel || s.action == Action::reject_replace);
     if ((ended || exhausted) && !closing_refusal) {
@@ -621,16 +663,16 @@ void check_sequence(Checker &c, const OrderScript &script, const std::string &pa
       }
       return;
     }
-    if (i == 0 && s.action != Action::ack && s.action != Action::reject) {
+    if (business == 0 && s.action != Action::ack && s.action != Action::reject) {
       c.error(spath(i), std::format("'{}' before ack", name), {},
               "start with {\"ack\": {}} (or a single reject); schema/1 reports New before anything else");
       return;
     }
-    if (i > 0 && s.action == Action::ack) {
+    if (business > 0 && s.action == Action::ack) {
       c.error(spath(i), "ack appears more than once", {}, "an order is acknowledged once, by the first step");
       return;
     }
-    if (s.action == Action::reject && i > 0) {
+    if (s.action == Action::reject && business > 0) {
       c.error(spath(i), "reject after ack", {},
               "schema/1 rejects an order only instead of acknowledging it; to end an acknowledged order use "
               "cancel or expire");
@@ -756,11 +798,14 @@ void check_sequence(Checker &c, const OrderScript &script, const std::string &pa
     case Action::cancel:
     case Action::expire:
     case Action::hold:
+    case Action::repeat_report:
       break;
     }
     if (terminal(s.action) || s.action == Action::hold) {
       ended = true;
     }
+    held = held || s.action == Action::hold;
+    ++business;
   }
   if (open) {
     c.error(key_path(path, "steps"),
@@ -783,11 +828,76 @@ void check_sequence(Checker &c, const OrderScript &script, const std::string &pa
     }
     if (*tif == Tif::fok) {
       const auto trades = std::ranges::count_if(steps, [](const Step &s) { return s.action == Action::trade; });
-      const bool full = trades == 0 || (trades == 1 && steps.size() == 2 && exhausted);
+      const bool full = trades == 0 || (trades == 1 && business == 2 && exhausted);
       if (!full) {
         c.error(key_path(path, "steps"), "a FOK order is filled completely in one trade or not at all", {},
                 "use [ack, trade \"rest\"], [ack, cancel] or [reject]");
       }
+    }
+  }
+}
+
+/// M1.3: every repeat_report names one earlier step of its own script that
+/// sends a report, by a label no other step of that script carries. Resolves
+/// the reference (Step::repeat_source). Labels of other scripts are only
+/// looked at to say why a reference fails.
+void check_repeats(Checker &c, std::vector<OrderScript> &scripts) {
+  for (std::size_t k = 0; k < scripts.size(); ++k) {
+    auto &steps = scripts[k].steps;
+    const auto spath = [&](std::size_t i) { return index_path(key_path(index_path("$.orders", k), "steps"), i); };
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      auto &s = steps[i];
+      if (s.action != Action::repeat_report) {
+        continue;
+      }
+      const auto path = key_path(spath(i), "repeat_report.step");
+      const auto value = shown(json(s.repeat_of));
+      std::vector<std::size_t> same;
+      for (std::size_t j = 0; j < steps.size(); ++j) {
+        if (steps[j].label == s.repeat_of) {
+          same.push_back(j);
+        }
+      }
+      if (same.empty()) {
+        const auto other = std::ranges::find_if(scripts, [&](const OrderScript &o) {
+          return &o != &scripts[k]
+              && std::ranges::any_of(o.steps, [&](const Step &x) { return x.label == s.repeat_of; });
+        });
+        if (other != scripts.end()) {
+          c.error(path, std::format("labels a step of order '{}'; a report is repeated within its own order", other->id),
+                  value, "repeat a step of this order, or move the repeat to that order's steps");
+        } else {
+          c.error(path, "names no step of this order", value,
+                  "put \"label\" on the ack, trade, cancel or reject step whose report is to be sent again, and "
+                  "name that label here");
+        }
+        continue;
+      }
+      if (same.size() > 1) {
+        c.error(path,
+                std::format("is the label of {} steps of this order; the step a repeat names must be the only one "
+                            "with its label",
+                            same.size()),
+                value, "give the step to repeat its own label");
+        continue;
+      }
+      const auto j = same.front();
+      if (j >= i) {
+        c.error(path, j == i ? "names the repeat itself" : std::format("names a later step ({})", j), value,
+                "a repeat sends a report that was already sent: name an earlier step");
+        continue;
+      }
+      if (!sends_report(steps[j].action)) {
+        c.error(path,
+                std::format("names step {}, '{}', which sends no report of its own to repeat", j,
+                            to_string(steps[j].action)),
+                value,
+                steps[j].action == Action::repeat_report ? "name the step the earlier repeat names"
+                                                         : "name a step that sends an ExecutionReport or an "
+                                                           "OrderCancelReject");
+        continue;
+      }
+      s.repeat_source = j;
     }
   }
 }
@@ -936,8 +1046,13 @@ std::string_view to_string(Action action) noexcept {
   case Action::accept_replace:  return "accept_replace";
   case Action::reject_cancel:   return "reject_cancel";
   case Action::reject_replace:  return "reject_replace";
+  case Action::repeat_report:   return "repeat_report";
   }
   return "unknown";
+}
+
+bool sends_report(Action action) noexcept {
+  return action != Action::expect && action != Action::hold && action != Action::repeat_report;
 }
 
 bool answers_request(Action action) noexcept {
@@ -1074,11 +1189,25 @@ LoadResult parse_scenario(std::string_view text, const ScenarioLimits &limits) {
           s.after_last_step_ms = *ms;
         }
       }
+      bool logout_read = true;
       if (end.contains("logout")) {
         if (const auto l = choice<EndLogout>(c, end["logout"], "$.end.logout",
                                              {{"broker", EndLogout::broker}, {"await_initiator", EndLogout::await_initiator}})) {
           s.logout = *l;
+        } else {
+          logout_read = false;
         }
+      }
+      // W02: a valid choice, and the right one for a client that does not
+      // wait for anything after the last step. Said once, for a 0 written in
+      // the file: the default window is one second.
+      if (end.contains("after_last_step_ms") && s.after_last_step_ms == 0 && logout_read &&
+          s.logout == EndLogout::broker) {
+        c.warning("$.end",
+                  "after_last_step_ms is 0 and logout is broker: the broker may begin its Logout as soon as "
+                  "the last step is done, so a request your client sends after that may not be observed",
+                  "if your test depends on something the client does later, set after_last_step_ms long "
+                  "enough to cover it, or use \"logout\": \"await_initiator\"");
       }
     }
   }
@@ -1139,6 +1268,9 @@ LoadResult parse_scenario(std::string_view text, const ScenarioLimits &limits) {
           check_sequence(c, script, path);
           s.orders.push_back(std::move(script));
         }
+      }
+      if (s.orders.size() == orders.size()) {
+        check_repeats(c, s.orders);
       }
       // Ambiguous binding: an earlier, no narrower script takes every order
       // a later one would. Identical criteria are not ambiguous: they bind
@@ -1242,6 +1374,10 @@ std::string normalized_json(const Scenario &s) {
       case Action::reject_replace:
         if (st.cxl_rej_reason) args["reason"] = st.cxl_reason;
         if (!st.text.empty()) args["text"] = st.text;
+        break;
+      case Action::repeat_report:
+        args["step"] = st.repeat_of;
+        args["poss_resend"] = st.poss_resend;
         break;
       case Action::ack:
       case Action::expire:
@@ -1361,6 +1497,9 @@ Applicability walk_steps(const OrderScript &script, std::size_t from, WalkState 
   const auto &steps = script.steps;
   for (std::size_t i = from; i < steps.size(); ++i) {
     const auto &s = steps[i];
+    if (s.action == Action::repeat_report) {
+      continue; // sends a report again: changes nothing the walk counts
+    }
     const bool refusal = s.action == Action::reject_cancel || s.action == Action::reject_replace;
     if (leaves == 0 && s.action != Action::ack && s.action != Action::reject && !refusal) {
       return not_applicable("order_filled_before_step",
@@ -1436,7 +1575,12 @@ Applicability walk_steps(const OrderScript &script, std::size_t from, WalkState 
                             std::format("step {}: the average price would leave the supported range", i));
     }
   }
-  const Action last = steps.back().action;
+  // Repeats change nothing: the last step that does decides, and only steps
+  // that do count for FOK.
+  const auto business = std::ranges::count_if(steps, [](const Step &x) { return x.action != Action::repeat_report; });
+  const auto last_business = std::ranges::find_if(steps.rbegin(), steps.rend(),
+                                                  [](const Step &x) { return x.action != Action::repeat_report; });
+  const Action last = last_business == steps.rend() ? Action::repeat_report : last_business->action;
   if (leaves > 0 && last == Action::trade) {
     return not_applicable("order_left_working",
                           std::format("the trades leave {} of {} working with nothing left to do", leaves,
@@ -1447,7 +1591,7 @@ Applicability walk_steps(const OrderScript &script, std::size_t from, WalkState 
       return not_applicable("time_in_force_conflict",
                             std::format("hold on an {} order, which cannot stay working", to_string(tif)));
     }
-    if (tif == Tif::fok && trades > 0 && !(trades == 1 && leaves == 0 && steps.size() == 2)) {
+    if (tif == Tif::fok && trades > 0 && !(trades == 1 && leaves == 0 && business == 2)) {
       return not_applicable("time_in_force_conflict",
                             "a FOK order is filled completely in one trade or not at all");
     }

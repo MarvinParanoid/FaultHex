@@ -483,7 +483,7 @@ void SessionEvidence::take(const fixtures::SessionMessageLog &log, const Note &n
   }
 }
 
-json SessionEvidence::rejects_json(const fixtures::EngineCounters &counters) const {
+json SessionEvidence::rejects_json(const fixtures::EngineCounters &counters, const Transmission &transmission) const {
   using Direction = fixtures::SessionMessageRecord::Direction;
   json events = json::array();
   std::size_t recorded_out = 0;
@@ -495,6 +495,14 @@ json SessionEvidence::rejects_json(const fixtures::EngineCounters &counters) con
     (kept.record.direction == Direction::outbound ? recorded_out : recorded_in) += 1;
     auto entry = to_json(kept.record);
     entry["event_id"] = kept.event_id;
+    // A Session Reject has no confirmed reference of its own: a transmission
+    // only when RefSeqNum and RefMsgType both name it (the hook checks).
+    if (transmission && kept.record.direction == Direction::inbound && kept.record.ref_seq_num
+        && kept.record.ref_msg_type) {
+      if (auto found = transmission(kept.record); !found.is_null()) {
+        entry["transmission"] = std::move(found);
+      }
+    }
     events.push_back(std::move(entry));
   }
   return json{{"outbound", counters.session_rejects_sent},
@@ -519,7 +527,8 @@ json SessionEvidence::messages_json() const {
                           "event each in events.jsonl; counters stay exact when records are dropped"}};
 }
 
-json SessionEvidence::business_rejects_json(const fixtures::EngineCounters &counters) const {
+json SessionEvidence::business_rejects_json(const fixtures::EngineCounters &counters,
+                                            const Transmission &transmission) const {
   using Direction = fixtures::SessionMessageRecord::Direction;
   using Reference = fixtures::SessionMessageRecord::Reference;
   json events = json::array();
@@ -537,6 +546,11 @@ json SessionEvidence::business_rejects_json(const fixtures::EngineCounters &coun
     }
     auto entry = to_json(kept.record);
     entry["event_id"] = kept.event_id != 0 ? json(kept.event_id) : json(nullptr);
+    if (transmission && inbound && kept.record.reference == Reference::confirmed) {
+      if (auto found = transmission(kept.record); !found.is_null()) {
+        entry["transmission"] = std::move(found);
+      }
+    }
     events.push_back(std::move(entry));
   }
   return json{{"inbound", counters.business_rejects_received},

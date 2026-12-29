@@ -99,6 +99,12 @@ you know your application's model. `sameOrder` in
 those example projects. Their tests have a replace, two orders at once and runs that
 end otherwise than in a PASS.
 
+A report the scenario sends again (`repeat_report`) is not a trade: the book has the
+execution once, however often it was reported, and the API is the same with or without
+repeats. [repeat_test.go](../examples/integration/go/repeat_test.go) compares an
+application that receives a fill twice with the book; see
+[Application replay](../docs/application-replay.md).
+
 - **Nothing is compared for you.** A test that never asks for the book, or does not
   compare it, is as hollow as before.
 - **The book is the broker's side only.** It does not say that your client received
@@ -174,7 +180,7 @@ the client must log out by itself. Without it, the broker observes the session
 for one more second and logs out itself. The helpers never change a scenario.
 
 Ready-made scenarios, by what the broker does, are listed in
-[docs/scenarios.md](../docs/scenarios.md#examples). The eight in
+[docs/scenarios.md](../docs/scenarios.md#examples). The nine in
 [examples/integration/scenarios](../examples/integration/scenarios) already have
 these settings.
 

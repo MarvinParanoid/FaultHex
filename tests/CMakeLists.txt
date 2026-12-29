@@ -226,6 +226,28 @@ add_test(NAME cli.serve.kit.relocated COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(cli.serve.kit.relocated PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE FIXTURES_REQUIRED faulthex_kit)
 
+# The staged kit and its runs under Unicode paths no single legacy Windows
+# code page can hold (REL-W-01).
+add_test(NAME cli.unicode_paths COMMAND ${CMAKE_COMMAND}
+  "-DKIT=${FAULTHEX_KIT}"
+  "-DWORK=${FAULTHEX_CLI_RUNS}/unicode paths"
+  -DBINDIR=${CMAKE_INSTALL_BINDIR}
+  -DDATADIR=${CMAKE_INSTALL_DATADIR}
+  -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexUnicodePaths.cmake"
+)
+set_tests_properties(cli.unicode_paths PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE FIXTURES_REQUIRED faulthex_kit)
+add_test(NAME cli.serve.e2e.unicode COMMAND ${CMAKE_COMMAND}
+  -DFAULTHEX=$<TARGET_FILE:faulthex>
+  -DDRIVER=$<TARGET_FILE:faulthex_serve_driver>
+  -DDICTIONARY=${FAULTHEX_FIX44_XML}
+  -DSCENARIO=market
+  "-DRUN_ROOT=${FAULTHEX_CLI_RUNS}/serve e2e Müller Тест 東京 😀"
+  -P "${PROJECT_SOURCE_DIR}/cmake/FaultHexServeE2E.cmake"
+)
+set_tests_properties(cli.serve.e2e.unicode PROPERTIES
+  TIMEOUT ${_faulthex_serve_e2e_timeout} RUN_SERIAL TRUE)
+
 # The distribution kit, made as a user makes it (docs/building.md), from a
 # Release build only: install, content and path checks, archive, checksums,
 # then the extracted kit's --version and baseline demo. Revision and time

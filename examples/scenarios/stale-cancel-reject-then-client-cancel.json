@@ -1,0 +1,20 @@
+{
+  "schema": "faulthex.scenario/1",
+  "name": "stale-cancel-reject-then-client-cancel",
+  "description": "Buy 100 at 100.00 (ClOrdID X). The client's cancel Y is refused. The client replaces X with W at 101.00; while W is Pending Replace, the old refusal of Y arrives again. W is accepted. Then the client must cancel W: its cancel must name W in OrigClOrdID (41), not X.",
+  "orders": [
+    { "id": "o1",
+      "match": { "side": "buy", "ord_type": "limit", "qty": "100", "limit_px": "100.00" },
+      "steps": [
+        {"ack": {}},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"reject_cancel": {}, "label": "refused"},
+        {"expect": {"request": "replace", "qty": "100", "limit_px": "101.00", "within_ms": 10000}},
+        {"pending_replace": {}},
+        {"repeat_report": {"step": "refused"}, "after_ms": 200},
+        {"accept_replace": {}, "after_ms": 200},
+        {"expect": {"request": "cancel", "within_ms": 10000}},
+        {"accept_cancel": {}}
+      ] }
+  ]
+}

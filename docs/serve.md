@@ -825,9 +825,11 @@ rejected anything, and the artifacts were written.
 
 "Handed to a logged-on session" is checked explicitly. QuickFIX's send also
 succeeds while the session is logged off: it stores the message for a later
-resend and transmits nothing. `serve` sees the session's state only before
-and after the hand-off. A report therefore counts as submitted only if the
-session was logged on at both points (`handed_to_session`). Otherwise
+resend and transmits nothing. `serve` takes the session's state before the
+hand-off and as the FIX engine handed that very report over, while QuickFIX
+held the session's lock for it. A report therefore counts as submitted only if
+the session was logged on at both points (`handed_to_session`). A Logout your
+initiator sends once it has the report does not change that. Otherwise
 whether it was transmitted cannot be established either way. It is then
 recorded as `submission_unconfirmed`, and the run is an ERROR, not a PASS.
 

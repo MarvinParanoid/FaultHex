@@ -29,7 +29,10 @@ set(FAULTHEX_SCENARIO_EXAMPLES
   partial-then-replace-qty.json
   trade-during-pending-replace.json
   replace-rejected-order-continues.json
-  filled-during-pending-cancel.json)
+  filled-during-pending-cancel.json
+  # M1.3: a report the broker already sent, sent again (repeat_report).
+  duplicate-partial-fill.json
+  stale-cancel-reject-then-client-cancel.json)
 # The example the end-to-end check of an extracted kit runs.
 set(FAULTHEX_SCENARIO_E2E_EXAMPLE new-partial-filled.json)
 # The interactive example (M1.2) it runs, with the initiator cancelling.

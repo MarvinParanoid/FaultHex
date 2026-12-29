@@ -83,14 +83,17 @@ enum class ExternalBusiness : std::uint8_t { not_evaluated };
 /// sent" can be proved, and the hand-off is unconfirmed.
 enum class HandOff : std::uint8_t {
   not_attempted,          ///< the run never got as far as this report
-  handed_to_session,      ///< the engine accepted it; logged on before and after
+  handed_to_session,      ///< the engine accepted it; logged on before it and while toApp saw it
   submission_unconfirmed, ///< the engine accepted it; the session was not logged on throughout
   refused,                ///< the engine refused it
 };
 [[nodiscard]] std::string_view to_string(HandOff hand_off) noexcept;
 
 /// The classification above, from what the run can observe around one send.
-/// Only handed_to_session counts as evidence that the report was submitted
+/// "After" is the session's state when toApp saw that very message
+/// (fixtures::logged_on_at_hand_off), not a read taken once the send call has
+/// returned: by then a Logout sent in answer to the message can already have
+/// been processed (M1.3-B.1). Only handed_to_session counts as evidence that the report was submitted
 /// for transmission; even that is not evidence the initiator received or
 /// processed it.
 [[nodiscard]] HandOff classify_hand_off(bool engine_accepted, bool logged_on_before,
@@ -149,6 +152,10 @@ struct ServeOutcome {
   /// True when the run never started because the output directory could
   /// not be taken: the caller reports that as a usage error, not a run.
   bool refused_output{};
+  /// M1.3: messages the broker's engine kept a copy of for repeat_report --
+  /// one per step a repeat names, none in a scenario without repeats. In
+  /// memory only; never written.
+  std::size_t retained_messages{};
 };
 
 /// Human-readable progress, one line per call, for the terminal. Called on

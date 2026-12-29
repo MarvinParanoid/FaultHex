@@ -20,6 +20,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -367,8 +368,16 @@ TEST_CASE("serve: QuickFIX accepts a report while logged off and only stores it"
   REQUIRE(eventually(*s.broker, [&] { return !s.broker->logged_on(); }, kTimeout));
 
   const auto sent = s.broker->acknowledge();
-  CHECK(sent.has_value()); // the API reports success ...
+  REQUIRE(sent.has_value()); // the API reports success ...
   CHECK(serve::classify_hand_off(sent.has_value(), false, s.broker->logged_on())
+        == serve::HandOff::submission_unconfirmed);
+  // ... toApp saw the report (M1.3-B.1), with the session logged off: that it
+  // reached toApp is not taken as handed over, even beside a "logged on
+  // before" that no longer holds ...
+  CHECK(sent->observed);
+  CHECK_FALSE(sent->logged_on);
+  CHECK_FALSE(fixtures::logged_on_at_hand_off(sent));
+  CHECK(serve::classify_hand_off(sent.has_value(), true, fixtures::logged_on_at_hand_off(sent))
         == serve::HandOff::submission_unconfirmed);
 
   // ... the report is in the session store, for a resend ...
@@ -387,6 +396,67 @@ TEST_CASE("serve: QuickFIX accepts a report while logged off and only stores it"
   CHECK_FALSE(transmitted.empty());
   CHECK(transmitted.find("\x01" "35=8\x01") == std::string::npos);
   CHECK(s.initiator->received().empty());
+}
+
+// M1.3-B.1 (M13B-WIN-01): the order of events that turned a report already
+// written into submission_unconfirmed, without a hook or a delay. The report
+// is handed over while logged on, the initiator has it, and only then does
+// the initiator log out, as SQ-08's does on its last report. A logon state
+// read now says "logged off"; the receipt says what the session was while
+// QuickFIX held its lock for this report.
+TEST_CASE("serve: a Logout after a report was handed over does not unconfirm it",
+          "[serve][session][handoff][m1.3-b1]") {
+  Session s;
+  s.deliver(test::synthetic_order());
+
+  const bool before = s.broker->logged_on();
+  REQUIRE(before);
+  const auto acked = s.broker->acknowledge();
+  REQUIRE(acked.has_value());
+  // It was transmitted: the initiator has it, under the number toApp saw.
+  REQUIRE(s.initiator->wait_app(1, kTimeout));
+  const auto first = s.initiator->received().front();
+  CHECK(test::tag_text(first, FIX::FIELD::MsgType) == "8");
+  CHECK(test::tag_text(first, FIX::FIELD::ExecID) == "SIM-EXEC-1");
+  CHECK(test::tag_text(first, FIX::FIELD::MsgSeqNum) == std::to_string(acked->msg_seq_num));
+
+  REQUIRE(s.initiator->logout(kTimeout));
+  REQUIRE(eventually(*s.broker, [&] { return !s.broker->logged_on(); }, kTimeout));
+
+  CHECK(acked->observed);
+  CHECK(acked->logged_on);
+  CHECK(serve::classify_hand_off(acked.has_value(), before, fixtures::logged_on_at_hand_off(acked))
+        == serve::HandOff::handed_to_session);
+  // What the runner concluded when its read of the logon state came after
+  // the Logout: the false ERROR of SQ-08.
+  CHECK(serve::classify_hand_off(acked.has_value(), before, s.broker->logged_on())
+        == serve::HandOff::submission_unconfirmed);
+
+  // The next send, logged off: QuickFIX calls toApp and only stores it. Its
+  // own receipt says so; nothing of the send before carries over.
+  const auto filled = s.broker->fill("SIM-EXEC-2", 40, model::Price::from_scaled(10'000));
+  REQUIRE(filled.has_value());
+  CHECK(filled->observed);
+  CHECK_FALSE(filled->logged_on);
+  CHECK(filled->msg_seq_num > acked->msg_seq_num);
+  CHECK(serve::classify_hand_off(filled.has_value(), true, fixtures::logged_on_at_hand_off(filled))
+        == serve::HandOff::submission_unconfirmed);
+  CHECK(s.initiator->received().size() == 1);
+}
+
+TEST_CASE("logged_on_at_hand_off: only a send toApp saw while logged on", "[serve][handoff][m1.3-b1]") {
+  using Sent = std::expected<fixtures::SendReceipt, std::string>;
+  const auto receipt = [](bool observed, bool logged_on) {
+    fixtures::SendReceipt r;
+    r.observed = observed;
+    r.logged_on = logged_on;
+    return Sent{r};
+  };
+  CHECK(fixtures::logged_on_at_hand_off(receipt(true, true)));
+  CHECK_FALSE(fixtures::logged_on_at_hand_off(receipt(true, false)));
+  // Logged on, but not seen for this send: nothing ties the state to it.
+  CHECK_FALSE(fixtures::logged_on_at_hand_off(receipt(false, true)));
+  CHECK_FALSE(fixtures::logged_on_at_hand_off(Sent{std::unexpect, "sendToTarget refused ExecID X"}));
 }
 
 // P1.1.1 F-18: the engine's side of the refusal_send_failed path. An answer

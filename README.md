@@ -33,6 +33,9 @@ standard dictionary, and prices have at most two decimals. A scenario can make t
 - wait for your application to cancel or replace it, and answer as a broker
   would: Pending Cancel or Pending Replace, trades while the request is
   pending, then Canceled, Replaced or an OrderCancelReject;
+- send a report it already sent again, under a new MsgSeqNum: a fill twice, or an
+  old OrderCancelReject while a later replace is pending
+  ([Repeating a report](docs/scenarios.md#repeating-a-report));
 - handle several orders in one session, each in its own way.
 
 ## A scenario
@@ -124,6 +127,50 @@ what the application booked: Canceled, 40 executed at 100.00.
 through it; [Cancel and replace on request](docs/scenarios.md#cancel-and-replace-on-request)
 is the reference.
 
+## The same execution, twice
+
+What does your client do when it receives a fill twice? One more step sends the
+40 @ 100.00 report again, with the same ExecID under a new MsgSeqNum:
+
+```json
+{ "trade": { "qty": "40", "px": "100.00" }, "label": "fill1" },
+{ "repeat_report": { "step": "fill1" } },
+{ "trade": { "qty": "rest", "px": "101.00" } }
+```
+
+The broker still executes 100 at 100.6, and its run is a PASS. A client that
+books the repeat holds 140 at 100.428571, and only your test can see that. The Go
+example shows both, once FaultHex is built ([Install](#install)) and Go 1.23 or
+later is at hand:
+
+```bash
+cd examples/integration/go
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .                 # books it once: ok
+DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .  # books it twice: FAIL
+```
+
+`DOUBLE_COUNT=1` switches on a deliberate defect in the example application. The
+second command fails, exit code 1, while the broker's verdict stays PASS:
+
+```text
+    repeat_test.go:36: FaultHex scenario: PASS
+    repeat_test.go:38: Application assertion: FAIL, its books differ from the broker's (*):
+                      broker                     application
+          OrdStatus   2                          2
+          ClOrdID     A1                         A1
+        * CumQty      100                        140
+        * AvgPx       100.600000                 100.428571
+        * executions  2                          3
+        * notional    10060.00                   14060.00
+        * trades      A1 40@100.00 A1 60@101.00  A1 40@100.00 A1 40@100.00 A1 60@101.00
+        evidence: /tmp/faulthex-TestRepeatedFillIsBookedOnce-3566522528/run
+```
+
+The broker's column is FaultHex's own book of the run, read by the test.
+[Application replay](docs/application-replay.md) walks through the test and the
+evidence. This is not `faulthex demo duplicate`, which needs no client of yours:
+there FaultHex's built-in client books 80 instead of 40 ([Two modes](#two-modes)).
+
 ## Install
 
 ### From an archive
@@ -179,7 +226,7 @@ deliberate defect. With Go 1.23 or later and the sources you can also run the te
 of a small QuickFIX/Go application against the program:
 
 ```bash
-(cd examples/integration/go && go test -v ./...)
+(cd examples/integration/go && go test -count=1 -v ./...)
 ```
 
 ## Use it
@@ -220,7 +267,7 @@ What an unexpected order leads to depends on the
 
 `faulthex serve` is the broker for **your** client. `faulthex demo` runs fixed
 experiments between FaultHex's own client and broker. Fault injection is in the
-demo only:
+demo, except for a report sent again (`repeat_report`):
 
 | | `serve` | `demo` |
 |---|---|---|
@@ -230,7 +277,7 @@ demo only:
 | Partial fills | yes, any number, at prices with up to two decimals | one fixed partial fill |
 | Reject, cancel by the broker, expire | yes | no |
 | Cancel or replace **requested by the client** | yes, as the scenario says (`expect`); otherwise refused with an OrderCancelReject | no |
-| The same execution reported twice | no | yes |
+| The same execution reported twice | yes, as the scenario says (`repeat_report`) | yes |
 | A lost report, recovered by FIX resend | no | yes |
 | Checks the client's accounting | no, your test does | yes, of the built-in client |
 | Evidence as JSON | yes | yes |
@@ -283,7 +330,9 @@ the broker's book, and the FIX messages in `quickfix/`.
 - **Cancel and replace on request, within limits.** One open request per order;
   a replace cannot change Side, Symbol or OrdType. A request the scenario does not
   expect is refused with an OrderCancelReject.
-- **No faults for your own client.** Duplicate and lost reports are demo-only.
+- **Few faults for your own client.** A scenario can send a report again
+  (`repeat_report`); lost reports, changed fields and session-level faults are
+  demo-only or not available.
 - **One session per run**, always new: your client must log on with MsgSeqNum 1.
   Start several brokers for several sessions.
 - **Whole quantities, and prices of at most two decimals.** Zeros beyond them
