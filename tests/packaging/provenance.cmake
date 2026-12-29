@@ -80,6 +80,10 @@ file(WRITE "${stand_in_dir}/faulthex-local-changes.txt" " M src/cli/main.cpp\n")
 refuse_kit("a release from a build of changed sources" "was used while the sources had local changes"
   -DRELEASE=ON -DSOURCE_REVISION=${zeros})
 expect_ok("a developer's kit from there" ${package} -DSOURCE_REVISION=ctest -P "${package_script}")
+# That run succeeded, so it replaced the archive. A new ZIP has other metadata.
+if(CMAKE_HOST_WIN32)
+  hash_output(good)
+endif()
 
 stand_in(package "file(APPEND \"\${kit}/${exe}\" \"x\")")
 refuse_kit("an executable changed after the build" "is not the executable this build linked" -DSOURCE_REVISION=ctest)
