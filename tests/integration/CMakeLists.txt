@@ -49,6 +49,13 @@ target_link_libraries(faulthex_integration_tests PRIVATE
 # The other end of `faulthex serve` as a separate process, for the CLI
 # end-to-end tests in tests/CMakeLists.txt. Test-only; never installed.
 add_executable(faulthex_serve_driver serve_driver.cpp)
+# The driver takes the run's paths from its narrow argv as faulthex does, so it
+# runs in the same UTF-8 code page: on a host whose legacy code page cannot hold
+# a Unicode run directory (cli.serve.e2e.unicode) it would otherwise turn the
+# path into '?' and fail before faulthex is tested at all.
+if(WIN32)
+  target_sources(faulthex_serve_driver PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/faulthex.manifest")
+endif()
 faulthex_add_target_defaults(faulthex_serve_driver)
 target_include_directories(faulthex_serve_driver PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(faulthex_serve_driver PRIVATE
