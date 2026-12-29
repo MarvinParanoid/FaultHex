@@ -186,6 +186,12 @@ jobs:
           cmake -D PROGRAM=build/kit/bin/faulthex.exe -D LISTING=build/msvc-release/imports.txt -P cmake/FaultHexWindowsImports.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: The program has its UTF-8 manifest
+        shell: powershell
+        run: |
+          .\tools\release\Test-FaultHexManifest.ps1 -Exe build\kit\bin\faulthex.exe
+          exit $LASTEXITCODE
+
       - name: Run the extracted kit
         shell: powershell
         run: |
@@ -246,7 +252,11 @@ jobs:
 
       - name: sha256sum agrees
         working-directory: release
-        run: sha256sum --check --strict SHA256SUMS
+        # The annotations let a reader compare a download with this run itself, not
+        # only with a file from the same place.
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          sed -E 's/^([0-9a-f]{64})  (.+)$/::notice title=\2::sha256 \1/' SHA256SUMS
 
       - name: PowerShell agrees
         shell: pwsh

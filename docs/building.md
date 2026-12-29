@@ -315,7 +315,9 @@ on a new machine, which rules those out too.
 The workflow then extracts the Windows archive in Windows PowerShell and checks the
 program from there. `cmake/FaultHexWindowsImports.cmake` stops at a DLL that is not part
 of Windows, such as the Visual C++ runtime. If the program comes to need another DLL of
-Windows, add its name to the list there. `tools/release/check-windows-kit.ps1` compares
+Windows, add its name to the list there. `tools/release/Test-FaultHexManifest.ps1` reads
+the manifest resource of the program and stops unless it sets the UTF-8 code page; it
+needs no Visual Studio. `tools/release/check-windows-kit.ps1` compares
 its SHA-256 with the one recorded after the link, and runs the kit read-only from a
 directory with letters of several alphabets. The *Toolchain* step reports the system,
 its code pages and the compiler; the report is kept with the logs.
