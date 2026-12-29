@@ -4,9 +4,9 @@ All notable changes to FaultHex. Versions follow `MAJOR.MINOR.PATCH` with an
 optional prerelease suffix; while the major version is 0, any release may
 change interfaces.
 
-## [Unreleased]
+## [0.2.0-alpha.1] - Unreleased
 
-Not part of 0.2.0-alpha.1.
+Prerelease. Not yet published; the date is set when it is.
 
 ### Added
 
@@ -118,12 +118,14 @@ Not part of 0.2.0-alpha.1.
   Text and BusinessRejectRefID are never copied. A scenario's result and the
   exit codes are unchanged; `new-then-fill` and `session-only` still FAIL on
   any reject.
-
+- **`faulthex scenario validate` warns about an observation window of zero** when the
+  broker logs out by itself: it can then log out right after the last step, and what the
+  client sends later may not be recorded. The scenario stays valid. See The observation
+  window in `docs/scenarios.md`.
 - **Example `fast-ci.json`** for automated clients that log out by themselves:
   the scenario has no window after the last report and waits for the client's
   Logout. The default window of one second is unchanged. See "Short runs in
   CI" in `docs/scenarios.md`.
-
 - **`faulthex --version` names the commit** the program was built from, and its
   platform, in two new lines. Every build asks Git again, so a program built after a
   commit or checkout never shows an older one. Sources without Git say `unknown`,
@@ -131,92 +133,8 @@ Not part of 0.2.0-alpha.1.
 - **`executable` in `BUILD-INFO.txt`:** the SHA-256 of the program in the kit.
 - **`tools/release/build-linux-kit.sh`** builds, tests and packages the Linux kit in
   AlmaLinux 8, for x86_64 systems from glibc 2.28;
-  `tools/release/check-linux-kit.sh` tries an extracted kit on a system.
-
-### Changed
-
-- **Packaging refuses an executable that was not built from the current sources**, or
-  is not the one the build linked, and leaves an earlier archive alone when it fails.
-  `SOURCE_REVISION` is now a condition, not a text to write into `BUILD-INFO.txt`.
-  `RELEASE=ON` accepts only an unmodified checkout of exactly the named commit.
-- **README and quickstart begin with the release archives**; the build from source
-  comes second.
-- **The test helpers read a published file again while another program holds it**, as
-  a virus scanner can on Windows: `ready.json` until the time limit for the start, the
-  results for up to two seconds. A missing file is still an error at once.
-- **The warning for a second cancel or replace while one is unresolved** gives that
-  reason. It said that the scenario does not handle the request. The answer
-  (CxlRejReason 3), the verdict and `summary.json` → `unexpected` are unchanged.
-- **A Logon timeout no longer says that no Logon came.** The FIX engine can drop one
-  without telling the broker, so the message is now "No FIX session was established
-  before the Logon timeout", with what was expected and what arrived. Termination,
-  verdict and exit code are unchanged.
-- **A wrong `serve` or `scenario` command line** prints a short message that points to
-  `--help`, not the whole help text. Exit code 64, as before.
-- **The test helpers leave the port to FaultHex** and print its diagnosis. Their
-  interface is unchanged; the evidence is in `<directory>/run`, no longer in
-  `<directory>/1/run`. They need a FaultHex with `listen_port` 0, or a given port.
-- **The documentation starts from what you can use FaultHex for**: a scripted
-  broker for tests of your own FIX client. README and quickstart begin with a
-  build from source, as there is no binary release, and lead to a first automated
-  test. New: a table of `serve` and `demo` features, an index of the example
-  scenarios, troubleshooting, daily use and CI, and `go get` for the Go helper.
-- **The example tests check what the application booked** (status, quantity,
-  average price, number of executions), not the broker's PASS alone.
-- **`faulthex serve` no longer waits for the FIX engine's one-second poll** to
-  send its Logout or to stop listening, so runs end sooner. QuickFIX patch
-  0007 lets the acceptor's thread be woken; the patch stack is now 0001-0007.
-- `faulthex serve` sets TCP_NODELAY on its connection, so consecutive reports
-  are not held back by Nagle's algorithm.
-- **FIX 4.4 conformance of refusals:** an ExecutionReport *Rejected* carries
-  OrderQty (38) as the order gave it (or omits it for an order sized by
-  CashOrderQty); an order with neither is answered with a
-  BusinessMessageReject (380=5). A BusinessMessageReject about an order
-  carries BusinessRejectRefID (379) = its ClOrdID.
-- Reports carry the order's own Side. The `new-then-fill` profile still
-  accepts Buy only and refuses a Sell as before (`unsupported_side`).
-
-### Fixed
-
-- **A ZIP kit can be packaged with CMake 3.28 to 3.31.** They refused the time stamp
-  the script passed to `cmake -E tar`; CMake 4 accepts it.
-- **`visual_studio` in `BUILD-INFO.txt`** no longer repeats an incomplete version of
-  the developer prompt, such as `17.0`; it then has the year and edition alone.
-- **`THIRD_PARTY_NOTICES.md` counts seven QuickFIX patches**, not six, and says more
-  about the origin of `FIX44.xml` and the runtime in the Linux kit.
-- **A refused Logon ends a `scenario` run at once.** The run used to wait out
-  `timeouts_seconds.logon` and then report `logon_timeout` ("No Logon before
-  the logon timeout") although the Logon had been refused, with the reason in
-  `session.sequence`. It now ends with `logon_rejected` and the reason, as the
-  other profiles did. The refusal's Logout is still sent first.
-- **A price with zeros beyond two decimals is accepted as that price.** An
-  order with `Price` `100.0000` used to be refused as `unsupported_price`,
-  like `100.125`; initiators that format prices to four decimals (QuickFIX/Go,
-  QuickFIX/n) could place no limit order. It is now read as exactly `100.00`.
-  A non-zero digit beyond the second is still refused and never rounded.
-  Scenario files and the configuration keep the strict two-decimal form.
-- **A report the client logged out in answer to is no longer unconfirmed.**
-  Whether a report was handed to a logged-on session was decided from a logon
-  state read once the send had returned. A client that logs out as soon as it
-  has the report (or the repeat) could have its Logout processed first, and a
-  correct run ended as an ERROR, `submission_unconfirmed`. The state is now the
-  one the engine saw for that very message while QuickFIX held the session's
-  lock for it. A message QuickFIX only stores, with the session logged off, is
-  still unconfirmed, and handed over still does not mean delivered. Evidence,
-  verdicts and exit codes are otherwise unchanged.
-- **A met `expect` is an `executed` step in `summary.json`.** Every `expect`
-  step the script reached was listed in `scripts[].steps[]` as `failed`, also
-  in a run that passed, because the state was taken from a report hand-off and
-  an `expect` sends none. It now follows the expectation: `executed` when met,
-  `failed` when reached and not met (`client_expectations` says why). Verdicts,
-  exit codes, `client_expectations` and `broker_state.json` are unchanged.
-
-## [0.2.0-alpha.1] - Unreleased
-
-Prerelease. Not yet published; the date is set when it is.
-
-### Added
-
+  `tools/release/check-linux-kit.sh` and `check-windows-kit.ps1` try an extracted kit
+  on a system.
 - **`faulthex serve`: a simulated broker for your own FIX 4.4 initiator.** A
   QuickFIX acceptor on `127.0.0.1`, configured by a strict JSON file
   (CompIDs, port, accepted sides and order types, maximum quantity, fill price,
@@ -261,6 +179,46 @@ Prerelease. Not yet published; the date is set when it is.
 
 ### Changed
 
+- **Packaging refuses an executable that was not built from the current sources**, or
+  is not the one the build linked, and leaves an earlier archive alone when it fails.
+  Every file extracted from the archive is compared with the one that was checked.
+  `SOURCE_REVISION` is now a condition, not a text to write into `BUILD-INFO.txt`.
+  `RELEASE=ON` accepts only an unmodified checkout of exactly the named commit.
+- **README and quickstart begin with the release archives**; the build from source
+  comes second.
+- **The test helpers read a published file again while another program holds it**, as
+  a virus scanner can on Windows: `ready.json` until the time limit for the start, the
+  results for up to two seconds. A missing file is still an error at once.
+- **The warning for a second cancel or replace while one is unresolved** gives that
+  reason. It said that the scenario does not handle the request. The answer
+  (CxlRejReason 3), the verdict and `summary.json` → `unexpected` are unchanged.
+- **A Logon timeout no longer says that no Logon came.** The FIX engine can drop one
+  without telling the broker, so the message is now "No FIX session was established
+  before the Logon timeout", with what was expected and what arrived. Termination,
+  verdict and exit code are unchanged.
+- **A wrong `serve` or `scenario` command line** prints a short message that points to
+  `--help`, not the whole help text. Exit code 64, as before.
+- **The test helpers leave the port to FaultHex** and print its diagnosis. Their
+  interface is unchanged; the evidence is in `<directory>/run`, no longer in
+  `<directory>/1/run`. They need a FaultHex with `listen_port` 0, or a given port.
+- **The documentation starts from what you can use FaultHex for**: a scripted
+  broker for tests of your own FIX client. README and quickstart lead to a first
+  automated test. New: a table of `serve` and `demo` features, an index of the example
+  scenarios, troubleshooting, daily use and CI, and `go get` for the Go helper.
+- **The example tests check what the application booked** (status, quantity,
+  average price, number of executions), not the broker's PASS alone.
+- **`faulthex serve` no longer waits for the FIX engine's one-second poll** to
+  send its Logout or to stop listening, so runs end sooner. QuickFIX patch
+  0007 lets the acceptor's thread be woken; the patch stack is now 0001-0007.
+- `faulthex serve` sets TCP_NODELAY on its connection, so consecutive reports
+  are not held back by Nagle's algorithm.
+- **FIX 4.4 conformance of refusals:** an ExecutionReport *Rejected* carries
+  OrderQty (38) as the order gave it (or omits it for an order sized by
+  CashOrderQty); an order with neither is answered with a
+  BusinessMessageReject (380=5). A BusinessMessageReject about an order
+  carries BusinessRejectRefID (379) = its ClOrdID.
+- Reports carry the order's own Side. The `new-then-fill` profile still
+  accepts Buy only and refuses a Sell as before (`unsupported_side`).
 - **The binary reports its real version.** v0.1.0-alpha.1 printed `0.0.1`;
   the version is now defined once in the build and checked by tests.
 - **The FIX 4.4 dictionary is found only beside the executable**, at
@@ -269,7 +227,7 @@ Prerelease. Not yet published; the date is set when it is.
   never reads a `FIX44.xml` from the working directory. A kit can be moved as
   a whole; without its dictionary, `demo` and `serve` stop with exit code 2
   and name the missing file.
-- **QuickFIX is built with a patch stack** of six patches on v1.16.0,
+- **QuickFIX is built with a patch stack** of seven patches on v1.16.0,
   verified by SHA-256 and shipped in the kit: listeners bind `127.0.0.1` only,
   acceptor shutdown no longer races its own thread, and failed starts release
   their sockets.
@@ -283,6 +241,43 @@ Prerelease. Not yet published; the date is set when it is.
 
 ### Fixed
 
+- **A ZIP kit can be packaged with CMake 3.28 to 3.31.** They refused the time stamp
+  the script passed to `cmake -E tar`; CMake 4 accepts it.
+- **`visual_studio` in `BUILD-INFO.txt`** no longer repeats an incomplete version of
+  the developer prompt, such as `17.0`; it then has the year and edition alone.
+- **`THIRD_PARTY_NOTICES.md` counts seven QuickFIX patches**, not six, and says more
+  about the origin of `FIX44.xml` and the runtime in the Linux kit.
+- **A refused Logon ends a `scenario` run at once.** The run used to wait out
+  `timeouts_seconds.logon` and then report `logon_timeout` ("No Logon before
+  the logon timeout") although the Logon had been refused, with the reason in
+  `session.sequence`. It now ends with `logon_rejected` and the reason, as the
+  other profiles did. The refusal's Logout is still sent first.
+- **A price with zeros beyond two decimals is accepted as that price.** An
+  order with `Price` `100.0000` used to be refused as `unsupported_price`,
+  like `100.125`; initiators that format prices to four decimals (QuickFIX/Go,
+  QuickFIX/n) could place no limit order. It is now read as exactly `100.00`.
+  A non-zero digit beyond the second is still refused and never rounded.
+  Scenario files and the configuration keep the strict two-decimal form.
+- **A report the client logged out in answer to is no longer unconfirmed.**
+  Whether a report was handed to a logged-on session was decided from a logon
+  state read once the send had returned. A client that logs out as soon as it
+  has the report (or the repeat) could have its Logout processed first, and a
+  correct run ended as an ERROR, `submission_unconfirmed`. The state is now the
+  one the engine saw for that very message while QuickFIX held the session's
+  lock for it. A message QuickFIX only stores, with the session logged off, is
+  still unconfirmed, and handed over still does not mean delivered. Evidence,
+  verdicts and exit codes are otherwise unchanged.
+- **An intermittent ERROR in the built-in demo**, mostly on a busy machine. It came when
+  the last execution was delivered before the relay had recorded that it had written it.
+  A report that is not written, or written twice, still fails the check.
+- **Unicode paths on Windows.** The program, its configuration and its output can be in
+  directories with any letters, on Windows 10 version 1903 and newer.
+- **A met `expect` is an `executed` step in `summary.json`.** Every `expect`
+  step the script reached was listed in `scripts[].steps[]` as `failed`, also
+  in a run that passed, because the state was taken from a report hand-off and
+  an `expect` sends none. It now follows the expectation: `executed` when met,
+  `failed` when reached and not met (`client_expectations` says why). Verdicts,
+  exit codes, `client_expectations` and `broker_state.json` are unchanged.
 - The demo client's ledger no longer acts on a report it has not accepted,
   refuses a fill it has no order status for, and applies one report per
   `ExecID`.
@@ -310,14 +305,13 @@ Prerelease. Not yet published; the date is set when it is.
 ### Known limitations
 
 - Alpha: interfaces, configuration and artifact formats may change.
-- FIX 4.4 only. `serve`: one order per run, Buy only, Market and Limit, one
-  complete fill at a fixed price, no cancel or replace.
+- FIX 4.4 only. The `new-then-fill` profile takes one order per run, Buy only, with
+  one complete fill at a fixed price; the `scenario` profile does more.
 - `serve` does not evaluate the external application's business state, and
   nothing is remembered between runs.
 - Loopback only, no TLS, no authentication, no security review.
 - Data races inside QuickFIX reported by ThreadSanitizer remain.
-- The Linux kit is built on one distribution and needs a glibc and libstdc++
-  at least as new as that build machine's.
+- The Linux archive needs x86_64 and glibc 2.28 or newer.
 
 ## [0.1.0-alpha.1] - 2026-12-21
 
