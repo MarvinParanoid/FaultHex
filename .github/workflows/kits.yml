@@ -151,7 +151,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Toolchain
-        run: ./.github/scripts/windows-toolchain.ps1 -BuildDir build/msvc-release
+        run: ./.github/scripts/windows-toolchain.ps1 -BuildDir build/msvc-release | Tee-Object -FilePath build/msvc-release/toolchain.txt
 
       - name: Build
         run: |
@@ -172,11 +172,26 @@ jobs:
           cmake -D BUILD_DIR=build/msvc-release -D OUTPUT_DIR=dist -D RELEASE=ON -D "SOURCE_REVISION=$env:GITHUB_SHA" -P cmake/FaultHexPackage.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # The same bytes as in the archive: packaging compared them.
+      # From here on, the archive as a user has it, in the PowerShell of Windows.
+      - name: Extract the archive
+        shell: powershell
+        run: |
+          $Zip = @(Get-ChildItem -File -Path dist\faulthex-*.zip)
+          if ($Zip.Count -ne 1) { Write-Error "expected one ZIP, not $($Zip.Count)"; exit 1 }
+          Expand-Archive -LiteralPath $Zip[0].FullName -DestinationPath build\extracted
+          Move-Item -Path build\extracted\faulthex-* -Destination build\kit
+
       - name: The program needs only DLLs of Windows
         run: |
-          cmake -D PROGRAM=build/msvc-release/src/faulthex.exe -D LISTING=build/msvc-release/imports.txt -P cmake/FaultHexWindowsImports.cmake
+          cmake -D PROGRAM=build/kit/bin/faulthex.exe -D LISTING=build/msvc-release/imports.txt -P cmake/FaultHexWindowsImports.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run the extracted kit
+        shell: powershell
+        run: |
+          $Linked = (Get-Content -LiteralPath build\msvc-release\faulthex-executable.sha256).Trim()
+          .\tools\release\check-windows-kit.ps1 -Kit build\kit -Work build\kit-check -Sha256 $Linked -Revision $env:GITHUB_SHA
+          exit $LASTEXITCODE
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -193,6 +208,7 @@ jobs:
           name: logs-windows-x86_64
           path: |
             build/msvc-release/BUILD-INFO.txt.in
+            build/msvc-release/toolchain.txt
             build/msvc-release/imports.txt
             build/msvc-release/CMakeCache.txt
             build/msvc-release/CMakeFiles/CMakeConfigureLog.yaml

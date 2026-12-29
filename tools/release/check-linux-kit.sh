@@ -29,6 +29,15 @@ check() {
 . /etc/os-release
 echo "system  $PRETTY_NAME"
 check version 0 "$bin" --version
+# The program and its commit are the ones BUILD-INFO.txt names.
+sum=$(sha256sum "$bin")
+revision=$(sed -n 's/^  revision *//p' "$work/version.txt")
+if ! grep -q "^executable: bin/faulthex (sha256 ${sum%% *})\$" "$kit/BUILD-INFO.txt" ||
+   ! grep -q "^source_revision: $revision\$" "$kit/BUILD-INFO.txt"; then
+  echo "FAILED  BUILD-INFO.txt is not about this program"
+  exit 1
+fi
+echo "ok      BUILD-INFO.txt names this program and $revision"
 check help 0 "$bin" --help
 check baseline 0 "$bin" demo baseline --out "$work/run-baseline"
 check recovery 0 "$bin" demo recovery --out "$work/run-recovery"
