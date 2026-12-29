@@ -179,8 +179,8 @@ completed; the first step counts from the order's arrival.
   `duplicate_order` (6), `unsupported_order_characteristic` (11),
   `incorrect_quantity` (13), `other` (99, the default). The number is the
   OrdRejReason (103) sent.
-- `hold` does not keep the run going. Once every script is done, the `end` rules
-  apply, and the session closes even though the order is still open.
+- `hold` does not keep the session open: see
+  [The observation window](#the-observation-window).
 - `text` (up to 128 characters) goes into Text (58).
 
 The rules of a script, checked before anything runs:
@@ -229,7 +229,7 @@ The three ways to end a run:
 |---|---|---|
 | default: a window of 1000 ms, then the broker logs out | a client that does not log out by itself, or when you want to see what arrives late | a second per run |
 | `fast-ci.json`: window 0, `await_initiator` | an automated client that logs out once it has its reports | a client that forgets to log out waits for `timeouts_seconds.logout` |
-| window 0, `"logout": "broker"` | **avoid it in tests.** The broker logs out right after its last report | a Reject, BusinessMessageReject, cancel or replace your client sends after that report may come too late to be answered or seen |
+| window 0, `"logout": "broker"` | **avoid it in tests** | what your client sends after the last report can be missed: [The observation window](#the-observation-window) |
 
 To check that your client **does** something, cancel or replace, write an
 [`expect`](#cancel-and-replace-on-request) with a window: the request is then
@@ -260,7 +260,10 @@ instead only moves the race.
   give the window enough time for it, and require no warnings.
 - **A window of 0 with `"logout": "broker"`.** The broker may start its
   Logout right after the last step, so what your client sends later may be
-  neither answered nor recorded. The run's verdict does not change for that.
+  neither answered nor recorded: a request it should not have sent, or a
+  BusinessMessageReject about the last report. The run's verdict does not
+  change for that. A PASS is about the checks that were made, and nothing was
+  watched here. Give such a scenario a window, or let the client log out.
   `faulthex scenario validate` warns about this combination. It is still a
   valid scenario, and with an `expect` or `await_initiator` the window does not
   matter.
@@ -483,11 +486,6 @@ when you have it.
 `"after_last_step_ms": 0` does not promise the opposite, that such a request
 stays unanswered: one that the broker was already handling when the window
 closed can still get its answer. Do not build a test on either outcome.
-
-Together with `"logout": "broker"` it leaves no window at all: the broker logs out
-right after its last report. A request your client should not have sent, or a
-BusinessMessageReject about that report, can then go unnoticed, and the run still
-passes. Give such a scenario a window, or let the client log out.
 
 ### How requests are answered
 

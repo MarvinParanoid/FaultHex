@@ -3,11 +3,23 @@
 From nothing to an automated test of your own FIX client. FaultHex plays the
 broker; your application is the FIX initiator that connects to it.
 
+| You want to | You need | Read |
+|---|---|---|
+| **try FaultHex** | the program | steps [1](#1-get-the-program) and [2](#2-first-run): one PASS, one intended FAIL |
+| **see an application book a fill twice** | the program, Git, Go ≥ 1.23 | step 1, then [Reproduce a repeated fill](#reproduce-a-repeated-fill) |
+| **test your own FIX client** | the program and your client | steps 1, [3](#3-check-a-scenario), [4](#4-connect-your-fix-client) and [6](#6-read-the-result) |
+
+An archive gives you the program without a C++ compiler. FaultHex itself needs neither
+Go nor Python, and your application needs no library of FaultHex.
+
+All steps:
+
 1. [Get the program](#1-get-the-program): an archive, or a build from source
 2. [First run](#2-first-run), without any FIX client
 3. [Check a scenario](#3-check-a-scenario)
 4. [Connect your FIX client](#4-connect-your-fix-client)
 5. [Write an automated test](#5-write-an-automated-test), and
+   [reproduce a repeated fill](#reproduce-a-repeated-fill), or
    [test your client's cancel behaviour](#test-your-clients-cancel-behaviour)
 6. [Read the result](#6-read-the-result)
 7. [Troubleshooting](#7-troubleshooting)
@@ -216,7 +228,7 @@ Let the client:
 3. wait for three ExecutionReports: New, Partially Filled (40 @ 100.00) and
    Filled (60 @ 101.00);
 4. log out, or leave it to the broker, which logs out one second after its last
-   report.
+   report ([the observation window](scenarios.md#the-observation-window)).
 
 The broker follows along and ends with its verdict:
 
@@ -267,6 +279,26 @@ In another language, start `faulthex serve` yourself with `"listen_port": 0`, ta
 port from the line `Listening: 127.0.0.1:PORT`, and check the exit code and
 `summary.json`: [a complete example](serve.md#from-a-test-without-a-helper) has
 about twenty lines.
+
+### Reproduce a repeated fill
+
+The Go example has a test in which the broker sends the fill of 40 @ 100.00 a second
+time, under the same `ExecID`. With `FAULTHEX_BIN` set and the sources of the same
+version from above:
+
+```bash
+cd FaultHex/examples/integration/go
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .                 # ok, exit code 0
+DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .  # FAIL, exit code 1
+```
+
+`DOUBLE_COUNT=1` switches on a defect in the example application: it books the repeat as
+another trade. Both times the broker's run is a PASS with 100 executed at 100.6. The
+second time the application has 140 at 100.428571, and the test shows the two books side
+by side, with the directory of the evidence.
+[Application replay](https://github.com/MarvinParanoid/FaultHex/blob/main/docs/application-replay.md)
+explains it step by step. The `demo duplicate` of [step 2](#2-first-run) is another
+experiment, inside FaultHex, with 80 instead of 40.
 
 ### Test your client's cancel behaviour
 
@@ -409,8 +441,11 @@ The same steps. Keep one PowerShell window open: the variables live in it.
 **From an archive.** The ZIP is for x64 Windows. Windows PowerShell 5.1 or PowerShell 7
 is enough; Visual Studio, a Visual C++ Redistributable, .NET, Go and Python are not
 needed to run the program. It is not signed, so Windows SmartScreen may warn before it
-runs. Check its sum first, as below, and leave your protection software on. In the
-directory with the ZIP from the version's page under
+runs. Check its sum first, as below, and leave your protection software on. It is tested
+on Windows Server 2025; Windows 10 and 11 have not been tested yet. Paths can have any
+letters from Windows 10 version 1903 on; keep them below about 260 characters.
+
+In the directory with the ZIP from the version's page under
 [Releases](https://github.com/MarvinParanoid/FaultHex/releases) and its `SHA256SUMS`:
 
 ```powershell
@@ -479,9 +514,37 @@ $Cancel = Join-Path $Examples 'scenarios\partial-then-client-cancel.json'
 "exit=$LASTEXITCODE"
 ```
 
+To start the broker from a script and go on, use `Start-Process`. It passes the
+arguments on as one line, so each path needs its own quotation marks:
+
+```powershell
+$Arguments = 'serve --config "{0}" --scenario "{1}" --out "{2}"' -f $Config, $Scenario, (Join-Path $Runs 'serve-002')
+$Broker = Start-Process -FilePath $env:FAULTHEX_BIN -ArgumentList $Arguments -NoNewWindow -PassThru
+$null = $Broker.Handle   # without this, ExitCode stays empty in PowerShell 5.1
+# ... run your client ...
+$Broker.WaitForExit()
+"exit=$($Broker.ExitCode)"
+```
+
+[The repeated fill](#reproduce-a-repeated-fill) needs Git and Go on Windows too, and is
+tested on Linux only:
+
+```powershell
+$Revision = (& $env:FAULTHEX_BIN --version | Select-String '^  revision +(\S+)').Matches[0].Groups[1].Value
+git clone https://github.com/MarvinParanoid/FaultHex.git
+git -C FaultHex checkout $Revision
+Set-Location FaultHex\examples\integration\go
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
+$env:DOUBLE_COUNT = '1'
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
+Remove-Item Env:DOUBLE_COUNT
+```
+
 ### Stop a waiting broker
 
-Press **Ctrl+C** (or Ctrl+Break) in its window. The run ends as an ERROR,
+Press **Ctrl+C** in its window. (Ctrl+Break works too, but while a script runs it can
+open PowerShell's debugger instead, with a prompt that begins with `[DBG]`; `q` leaves
+it.) The run ends as an ERROR,
 `Termination: interrupted`, writes its artifacts and exits with code 2. If an
 initiator is logged on, the broker sends it a Logout first.
 

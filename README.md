@@ -140,8 +140,10 @@ What does your client do when it receives a fill twice? One more step sends the
 
 The broker still executes 100 at 100.6, and its run is a PASS. A client that
 books the repeat holds 140 at 100.428571, and only your test can see that. The Go
-example shows both, once FaultHex is built ([Install](#install)) and Go 1.23 or
-later is at hand:
+example shows both. It needs `FAULTHEX_BIN` ([Install](#install)), Go 1.23 or later,
+and the sources of the
+[same version as the program](docs/quickstart.md#5-write-an-automated-test), but no
+C++ compiler:
 
 ```bash
 cd examples/integration/go
@@ -222,8 +224,9 @@ No FIX client is needed for this:
 ```
 
 `--out` names a new directory for each run. The second demo has a client with a
-deliberate defect. With Go 1.23 or later and the sources you can also run the tests
-of a small QuickFIX/Go application against the program:
+deliberate defect. With Go 1.23 or later and the
+[sources of the same version](docs/quickstart.md#5-write-an-automated-test) you can
+also run the tests of a small QuickFIX/Go application against the program:
 
 ```bash
 (cd examples/integration/go && go test -count=1 -v ./...)
@@ -343,7 +346,8 @@ the broker's book, and the FIX messages in `quickfix/`.
 - **Synthetic data only.** The run directory keeps everything exchanged,
   including the raw FIX messages.
 - **Linux x86_64 and Windows x64.** The Go and Python helpers are tested on Linux
-  only. On Windows, stop a waiting broker with Ctrl+C, not by closing the console.
+  only. On Windows, stop a waiting broker with Ctrl+C, not by closing the console, and
+  keep paths below about 260 characters. Windows 10 and 11 have not been tested yet.
 - **Known QuickFIX data races** inside the FIX engine are not fixed; a teardown
   crash they caused is patched.
 

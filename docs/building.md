@@ -241,8 +241,8 @@ revision the sources have now; exactly the expected files, no file that names a
 directory of the build machine, LF line endings, no broken local link in the
 documentation, a complete `BUILD-INFO.txt` that agrees with the executable.
 It archives the kit and writes its checksums, then extracts the archive into a
-fresh directory and runs `faulthex --version` and `faulthex demo baseline`
-from there. Only then does the archive go to `<build>/dist`, or to
+fresh directory, compares every file with the one it checked, and runs
+`faulthex --version` and `faulthex demo baseline` from there. Only then does the archive go to `<build>/dist`, or to
 `-D OUTPUT_DIR=<dir>`; a run that fails leaves an earlier archive there as it was.
 The header of the script lists the other options. `-D FORMAT=zip` makes a ZIP on
 Linux too, for testing the packaging; the Windows kit has to be built on Windows.
@@ -312,9 +312,13 @@ to deceive it, and it does not see compiler flags or dependencies you replaced i
 build directory. The workflow starts from a new checkout and a new build directory
 on a new machine, which rules those out too.
 
-For the Windows kit the workflow also runs `cmake/FaultHexWindowsImports.cmake`. It
-stops at a DLL that is not part of Windows, such as the Visual C++ runtime. If the
-program comes to need another DLL of Windows, add its name to the list there.
+The workflow then extracts the Windows archive in Windows PowerShell and checks the
+program from there. `cmake/FaultHexWindowsImports.cmake` stops at a DLL that is not part
+of Windows, such as the Visual C++ runtime. If the program comes to need another DLL of
+Windows, add its name to the list there. `tools/release/check-windows-kit.ps1` compares
+its SHA-256 with the one recorded after the link, and runs the kit read-only from a
+directory with letters of several alphabets. The *Toolchain* step reports the system,
+its code pages and the compiler; the report is kept with the logs.
 
 The archives to publish are the files of the run that was accepted. They are not
 built again after that, not even for the tag: a second build gives other files, which
@@ -338,9 +342,9 @@ endings on every platform:
 
   It hashes each archive again, compares it with its `.sha256`, and stops on
   a missing, extra or different file, and on archives of different commits.
-  With `-D REVISION=<commit>` they have to be of that commit, and `-D PLATFORMS=linux` or `windows` makes the file for one
-  platform alone. To check a finished set before it is
-  published:
+  With `-D REVISION=<commit>` they have to be of that commit, and
+  `-D PLATFORMS=linux` or `windows` makes the file for one platform alone. To
+  check a finished set before it is published:
 
   ```bash
   cmake -D VERIFY_DIR=<dir> -P cmake/FaultHexReleaseChecksums.cmake

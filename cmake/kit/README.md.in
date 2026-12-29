@@ -3,8 +3,9 @@
 **A scriptable FIX 4.4 broker for integration testing trading applications.**
 Define execution scenarios in JSON, connect your real FIX client over TCP, and
 verify how your application handles fills, partial fills, rejections and
-cancellations, and whether it cancels or replaces its orders. Built-in experiments (`faulthex demo`) show duplicate and lost
-reports with a client of FaultHex's own.
+cancellations, and whether it cancels or replaces its orders. Built-in
+experiments (`faulthex demo`) show duplicate and lost reports with a client of
+FaultHex's own.
 
 > **Alpha.** For experiments on your own machine with synthetic data. Not
 > production software: no stability guarantee, no supported upgrade path, no
@@ -82,7 +83,8 @@ outcome, every step), `broker_state.json` (the broker's book at the end),
 For automated tests in Go or pytest, the source repository has helpers that start
 and check the broker, with complete examples. They are not in this kit, and need no
 C++ compiler; take them from the commit that `BUILD-INFO.txt` names:
-<https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md>.
+<https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/README.md>. With them, and
+Go, you can also see [an application book a repeated fill twice](@FAULTHEX_KIT_DOC@quickstart.md#reproduce-a-repeated-fill).
 
 ## Documentation
 
