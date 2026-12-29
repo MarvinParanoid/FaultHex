@@ -141,8 +141,10 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { Write-Error "no Visual Studio with the x64 C++ tools on this image"; exit 1 }
+          # All but PSModulePath (in any case): this is PowerShell 7, and Windows
+          # PowerShell 5.1 cannot run all modules in the directories it would name.
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+            if ($_ -match '^([^=]+)=(.*)$' -and $Matches[1] -ne 'PSModulePath') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
           }
 
       - name: Configure
