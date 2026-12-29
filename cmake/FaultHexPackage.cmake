@@ -34,8 +34,9 @@
 #   5. write <archive>.sha256, and SHA256SUMS with the same line, for this
 #      archive alone. The SHA256SUMS of a release, for both platforms, is made
 #      by cmake/FaultHexReleaseChecksums.cmake
-#   6. extract the archive into a fresh directory, check it lists the same files,
-#      and run `faulthex --version` and `faulthex demo baseline` from there
+#   6. extract the archive into a fresh directory, check that it has the same files
+#      with the same contents, the executable being the one of step 1, and run
+#      `faulthex --version` and `faulthex demo baseline` from there
 #   7. move the archive and its checksums to OUTPUT_DIR. A run that failed
 #      earlier leaves OUTPUT_DIR as it was, apart from its work directory
 #
@@ -359,6 +360,17 @@ endfunction()
 string(REPLACE "." "\\." product_version_regex "${product_version}")
 check_version("${kit}" "staged kit")
 
+# Every file as it has just been checked, for the comparison in step 6.
+function(hash_files out dir)
+  set(sums "")
+  foreach(file IN LISTS ARGN)
+    file(SHA256 "${dir}/${file}" sum)
+    list(APPEND sums "${sum}  ${file}")
+  endforeach()
+  set(${out} "${sums}" PARENT_SCOPE)
+endfunction()
+hash_files(staged_sums "${kit}" ${staged})
+
 # 4. Archive.
 if(FORMAT STREQUAL "tar.gz")
   find_program(TAR_EXECUTABLE NAMES gtar tar)
@@ -426,7 +438,16 @@ endif()
 file(GLOB_RECURSE extracted LIST_DIRECTORIES false RELATIVE "${verify}/${kit_name}" "${verify}/${kit_name}/*")
 list(SORT extracted)
 if(NOT extracted STREQUAL staged)
-  fail("the extracted kit differs from the staged one")
+  fail("the extracted kit does not have the files of the staged one")
+endif()
+hash_files(extracted_sums "${verify}/${kit_name}" ${extracted})
+if(NOT "${linked_sha256}  ${exe}" IN_LIST extracted_sums)
+  fail("${exe} in the archive is not the executable this build linked")
+endif()
+if(NOT extracted_sums STREQUAL staged_sums)
+  list(REMOVE_ITEM extracted_sums ${staged_sums})
+  string(REPLACE ";" "\n  " changed "${extracted_sums}")
+  fail("files in the archive differ from the ones that were checked\n  ${changed}")
 endif()
 check_version("${verify}/${kit_name}" "extracted kit")
 execute_process(COMMAND "${verify}/${kit_name}/${exe}" demo baseline --out demo-run

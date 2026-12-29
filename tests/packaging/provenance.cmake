@@ -92,6 +92,28 @@ refuse_kit("a missing licence" "quickfix-LICENSE" -DSOURCE_REVISION=ctest)
 stand_in(package "file(WRITE \"\${kit}/share/doc/faulthex/left-over.txt\" \"x\")")
 refuse_kit("a file nobody listed" "left-over.txt" -DSOURCE_REVISION=ctest)
 
+# A file that changes between the checks and the archive. The stand-in for GNU
+# tar damages the staged copy first; the program still runs after that.
+if(NOT CMAKE_HOST_WIN32)
+  find_program(real_tar NAMES gtar tar REQUIRED)
+  foreach(case "${exe}|is not the executable this build linked" "NOTICE|differ from the ones that were checked")
+    string(REGEX MATCH "^(.*)\\|(.*)$" _ "${case}")
+    set(name "${CMAKE_MATCH_1}")
+    set(said "${CMAKE_MATCH_2}")
+    stand_in(package "")
+    file(WRITE "${stand_in_dir}/bin/gtar" "#!/bin/sh
+if [ \"$1\" = --create ]; then
+  for last; do :; done
+  printf x >> \"$5/$last/${name}\"
+fi
+exec '${real_tar}' \"$@\"
+")
+    file(CHMOD "${stand_in_dir}/bin/gtar" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+    list(PREPEND package "${CMAKE_COMMAND}" -E env "PATH=${stand_in_dir}/bin:$ENV{PATH}")
+    refuse_kit("${name} changed while the archive was made" "${said}" -DSOURCE_REVISION=ctest)
+  endforeach()
+endif()
+
 stand_in(package "")
 file(REMOVE "${stand_in_dir}/faulthex-executable.sha256")
 refuse_kit("a build that did not finish" "was not linked by this build" -DSOURCE_REVISION=ctest)
