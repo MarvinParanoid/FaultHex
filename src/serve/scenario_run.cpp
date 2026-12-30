@@ -181,6 +181,7 @@ struct RequestRecord {
   /// The OrigClOrdID (41) of the OrderCancelReject the FIX engine took from
   /// the broker, through the allow-list; none when none was sent.
   std::optional<std::string> sent_orig_cl_ord_id;
+  bool cl_ord_id_used{}; ///< its ClOrdID had been used before, with other content
 };
 
 struct StepRecord {
@@ -363,6 +364,7 @@ private:
   [[nodiscard]] json requests_json() const;
   [[nodiscard]] std::vector<std::string> diagnosis(Status status) const;
   void explain_expectation(std::vector<std::string> &out, const ExpectRecord &e, std::size_t script) const;
+  void explain_not_received(std::vector<std::string> &out, const ExpectRecord &e, std::size_t script) const;
   void explain_unmatched(std::vector<std::string> &out) const;
   void explain_open_scripts(std::vector<std::string> &out) const;
   [[nodiscard]] const ExpectRecord *first_failed_expectation(std::size_t *script = nullptr) const;
@@ -1485,6 +1487,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
   logged.order_id = script ? scripts_[*script].order_id : std::string{};
   logged.refers_to = std::string{to_string(routing.refers_to)};
   logged.route = std::string{to_string(routing.route)};
+  logged.cl_ord_id_used = routing.cl_ord_id_used;
   logged.answer = "none";
   logged.event_id = note("request_received", {{"index", index},
                                               {"msg_type", std::string(1, in.msg_type)},
@@ -1726,8 +1729,11 @@ void ScenarioRun::on_expect_deadline(fixtures::BrokerEngine &engine, std::size_t
     return;
   }
   script.active.reset();
+  const bool some = std::ranges::any_of(
+      requests_, [&](const RequestRecord &r) { return r.script == i && r.received_ms >= e.activated_ms; });
   fail_expectation(i, e, ExpectResult::not_received,
-                   std::format("no {} for this order within {} ms", message_name(e.request), e.within_ms));
+                   std::format("no {}{} for this order within {} ms", some ? "new, acceptable " : "",
+                               message_name(e.request), e.within_ms));
 }
 
 void ScenarioRun::decide_expectation(fixtures::BrokerEngine &engine, std::size_t i, const HeldRequest &request,
@@ -2359,6 +2365,77 @@ void ScenarioRun::explain_open_scripts(std::vector<std::string> &out) const {
   }
 }
 
+/// A request that did not come: what came instead. A repeat and a refused
+/// request are what the client may have taken for it, also when they came
+/// before the window opened, after the request the script took last.
+void ScenarioRun::explain_not_received(std::vector<std::string> &out, const ExpectRecord &e,
+                                       std::size_t script) const {
+  constexpr std::size_t kMost = 5;
+  std::size_t from = 0;
+  for (const auto &earlier : scripts_[script].expects) {
+    if (earlier.step < e.step && earlier.result == ExpectResult::met && earlier.request_index) {
+      from = std::max(from, *earlier.request_index + 1);
+    }
+  }
+  std::vector<std::string> about;
+  bool in_window = false;
+  std::size_t unnamed = 0;
+  std::size_t unnamed_reused = 0;
+  std::size_t ambiguous = 0;
+  for (std::size_t k = from; k < requests_.size(); ++k) {
+    const auto &r = requests_[k];
+    if (r.received_ms > e.deadline_ms) {
+      break;
+    }
+    if (!r.script) {
+      if (r.received_ms >= e.activated_ms && r.decision != "duplicate_delivery") {
+        const bool several = r.refers_to == to_string(RefersTo::ambiguous);
+        ambiguous += several ? 1U : 0U;
+        unnamed += several ? 0U : 1U;
+        unnamed_reused += !several && r.cl_ord_id_used ? 1U : 0U;
+      }
+      continue;
+    }
+    if (*r.script != script) {
+      continue;
+    }
+    in_window = in_window || r.received_ms >= e.activated_ms;
+    const auto what = r.msg_type == 'F' ? message_name(model::RequestKind::cancel) : message_name(model::RequestKind::replace);
+    if (r.decision == "duplicate_delivery") {
+      about.push_back(std::format("  at {} ms, {} ClOrdID {}: repeats a request already received (same ClOrdID, same "
+                                  "content), so it was ignored; a new request needs a new ClOrdID",
+                                  r.received_ms, what, r.cl_ord_id));
+    } else {
+      about.push_back(std::format("  at {} ms, {} ClOrdID {}: refused, CxlRejReason {} ({})", r.received_ms, what,
+                                  r.cl_ord_id, r.cxl_rej_reason, r.text));
+    }
+  }
+  out.push_back(std::format("Observed: no {}request about this order in the window ({} ms to {} ms)",
+                            in_window ? "usable " : "", e.activated_ms, e.deadline_ms));
+  if (!about.empty()) {
+    out.emplace_back("Requests about this order that did not count:");
+    for (std::size_t k = 0; k < about.size() && k < kMost; ++k) {
+      out.push_back(about[k]);
+    }
+    if (about.size() > kMost) {
+      out.push_back(std::format("  ... and {} more (summary.json: requests)", about.size() - kMost));
+    }
+  }
+  if (unnamed > 0) {
+    out.push_back(std::format("Also observed: {} request(s) naming no order of this run (summary.json: requests)",
+                              unnamed));
+  }
+  if (unnamed_reused > 0) {
+    out.push_back(std::format("  {} of them with a ClOrdID already used; a new request needs a new ClOrdID",
+                              unnamed_reused));
+  }
+  if (ambiguous > 0) {
+    out.push_back(std::format("Also observed: {} request(s) whose OrigClOrdID more than one order uses; no order was "
+                              "touched (summary.json: requests)",
+                              ambiguous));
+  }
+}
+
 void ScenarioRun::explain_expectation(std::vector<std::string> &out, const ExpectRecord &failed,
                                       std::size_t script) const {
   const auto *e = &failed;
@@ -2372,14 +2449,7 @@ void ScenarioRun::explain_expectation(std::vector<std::string> &out, const Expec
                             e->within_ms));
   switch (e->result) {
   case ExpectResult::not_received:
-    out.push_back(std::format("Observed: no request about this order in the window ({} ms to {} ms)", e->activated_ms,
-                              e->deadline_ms));
-    if (const auto others = std::ranges::count_if(
-            requests_, [&](const RequestRecord &r) { return !r.script && r.received_ms >= e->activated_ms; });
-        others > 0) {
-      out.push_back(std::format("Also observed: {} request(s) naming no order of this run (summary.json: requests)",
-                                others));
-    }
+    explain_not_received(out, *e, script);
     break;
   case ExpectResult::premature:
     out.push_back(std::format("Observed: a {} request at {} ms, before the scenario's expected point",
@@ -2390,6 +2460,11 @@ void ScenarioRun::explain_expectation(std::vector<std::string> &out, const Expec
                               e->observed_qty.empty() ? std::string{} : std::format(", qty {}", e->observed_qty),
                               e->observed_px.empty() ? std::string{} : std::format(", limit_px {}", e->observed_px)));
     break;
+  }
+  if (e->route == to_string(Route::duplicate_cl_ord_id) && e->request_index && *e->request_index < requests_.size()) {
+    out.push_back(std::format("ClOrdID {} was already used in this session, with other content; a new request needs a "
+                              "new ClOrdID",
+                              requests_[*e->request_index].cl_ord_id));
   }
   out.push_back(std::format("Why: {}", e->detail));
   if (!e->ord_status.empty()) {
