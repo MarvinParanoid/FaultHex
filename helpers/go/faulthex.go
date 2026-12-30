@@ -133,8 +133,8 @@ type Trade struct {
 // went on as it was.
 type CancelReject struct {
 	ClOrdID     string // the refused request's: never the order's
-	OrigClOrdID string
-	Reason      int64 // CxlRejReason
+	OrigClOrdID string // as the request named it; the broker's answer may carry another
+	Reason      int64  // CxlRejReason
 }
 
 // String is short: a failed test prints it.

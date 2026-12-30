@@ -84,7 +84,7 @@ class Trade:
 class CancelReject:
     """A cancel or replace the broker refused (35=9). The order went on as it was."""
     cl_ord_id: str  # the refused request's: never the order's
-    orig_cl_ord_id: str
+    orig_cl_ord_id: str  # as the request named it; the broker's answer may carry another
     reason: int  # CxlRejReason
 
 

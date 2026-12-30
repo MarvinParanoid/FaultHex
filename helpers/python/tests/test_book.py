@@ -26,7 +26,8 @@ def an_order(script="o1", cl_ord_id="B", **change):
                      {"cl_ord_id": cl_ord_id, "order_qty": 100, "price": "101.00", "exec_id": "E3"}],
         "trades": [{"exec_id": "E2", "cl_ord_id": first, "qty": 40, "px": "100.00", "event_id": 7},
                    {"exec_id": "E4", "cl_ord_id": cl_ord_id, "qty": 60, "px": "101.00", "event_id": 9}],
-        "cancel_rejects": [{"cl_ord_id": "R", "orig_cl_ord_id": first, "cxl_rej_reason": 2, "text": "not shown"}],
+        "cancel_rejects": [{"cl_ord_id": "R", "orig_cl_ord_id": first, "sent_orig_cl_ord_id": "not shown",
+                            "cxl_rej_reason": 2, "text": "not shown"}],
         "exec_ids": ["E1", "E2", "E3", "E4"], "request": None, "reports": [], **change}
 
 

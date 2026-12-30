@@ -28,7 +28,7 @@ func anOrder(script, first, last string) object {
 			{"cl_ord_id": last, "order_qty": 100, "price": "101.00", "exec_id": "E3"}},
 		"trades": []object{{"exec_id": "E2", "cl_ord_id": first, "qty": 40, "px": "100.00", "event_id": 7},
 			{"exec_id": "E4", "cl_ord_id": last, "qty": 60, "px": "101.00", "event_id": 9}},
-		"cancel_rejects": []object{{"cl_ord_id": "R", "orig_cl_ord_id": first, "cxl_rej_reason": 2, "text": "not shown"}},
+		"cancel_rejects": []object{{"cl_ord_id": "R", "orig_cl_ord_id": first, "sent_orig_cl_ord_id": "not shown", "cxl_rej_reason": 2, "text": "not shown"}},
 		"exec_ids":       []string{"E1", "E2", "E3", "E4"}, "request": nil, "reports": []any{},
 	}
 }
