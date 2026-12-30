@@ -178,6 +178,9 @@ struct RequestRecord {
   int cxl_rej_reason{-1};
   std::string text;
   std::string hand_off;
+  /// The OrigClOrdID (41) of the OrderCancelReject the FIX engine took from
+  /// the broker, through the allow-list; none when none was sent.
+  std::optional<std::string> sent_orig_cl_ord_id;
 };
 
 struct StepRecord {
@@ -251,6 +254,10 @@ struct ScriptRun {
   };
   std::optional<HandOffMark> handoff;
   std::vector<std::string> refused_cl_ord_ids; ///< requests about this order the broker refused
+  /// Those of them refused only because another request was open (102=3). A
+  /// request that names one is a late link of an overtaken chain: refused as
+  /// stale, but no answer to the next expect.
+  std::vector<std::string> overtaken_cl_ord_ids;
   std::vector<json> cancel_rejects;           ///< every OrderCancelReject about this order
   /// M1.3: by step, whether a repeat_report names it: only those steps keep
   /// a copy of what they sent.
@@ -339,7 +346,7 @@ private:
   HandOff send_cancel_reject(fixtures::BrokerEngine &engine, std::optional<std::size_t> script,
                                  const RequestFacts &facts, int reason, const std::string &text,
                                  RequestRecord &logged, std::optional<std::size_t> step = std::nullopt,
-                                 bool retain = false);
+                                 bool retain = false, const std::string *orig_cl_ord_id = nullptr);
   // M1.3: Application Replay.
   void repeat_step(fixtures::BrokerEngine &engine, std::size_t script, const Step &step, StepRecord &record);
   /// Records which event a MsgSeqNum of a session stands for.
@@ -1141,6 +1148,21 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   maybe_finish();
 }
 
+char fix_status(model::OrdStatus status) noexcept {
+  switch (status) {
+  case model::OrdStatus::PendingNew:      return 'A';
+  case model::OrdStatus::New:             return '0';
+  case model::OrdStatus::PartiallyFilled: return '1';
+  case model::OrdStatus::Filled:          return '2';
+  case model::OrdStatus::Rejected:        return '8';
+  case model::OrdStatus::Canceled:        return '4';
+  case model::OrdStatus::Expired:         return 'C';
+  case model::OrdStatus::PendingCancel:   return '6';
+  case model::OrdStatus::PendingReplace:  return 'E';
+  }
+  return '8';
+}
+
 /// M1.1, unchanged: the answer to a request in a scenario without any
 /// expect -- OrderCancelReject 102=1 for an unknown order, 0 for a done one,
 /// 99 otherwise -- and the on_unexpected policy.
@@ -1221,21 +1243,6 @@ void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::
   }
 }
 
-char fix_status(model::OrdStatus status) noexcept {
-  switch (status) {
-  case model::OrdStatus::PendingNew:      return 'A';
-  case model::OrdStatus::New:             return '0';
-  case model::OrdStatus::PartiallyFilled: return '1';
-  case model::OrdStatus::Filled:          return '2';
-  case model::OrdStatus::Rejected:        return '8';
-  case model::OrdStatus::Canceled:        return '4';
-  case model::OrdStatus::Expired:         return 'C';
-  case model::OrdStatus::PendingCancel:   return '6';
-  case model::OrdStatus::PendingReplace:  return 'E';
-  }
-  return '8';
-}
-
 std::string_view message_name(model::RequestKind kind) noexcept {
   return kind == model::RequestKind::cancel ? "OrderCancelRequest" : "OrderCancelReplaceRequest";
 }
@@ -1262,6 +1269,10 @@ std::vector<OrderView> ScenarioRun::order_views() const {
     }
     v.refused_cl_ord_ids = s.refused_cl_ord_ids;
     v.request_open = found->request.has_value() || s.held.has_value();
+    v.open_cl_ord_id = found->request ? found->request->cl_ord_id
+                       : s.held       ? s.held->facts.cl_ord_id.value_or("")
+                                      : std::string{};
+    v.status = found->status;
     v.done = model::is_terminal(found->status);
     v.side = found->side;
     v.symbol = found->symbol;
@@ -1343,11 +1354,12 @@ void ScenarioRun::fail_expectation(std::size_t i, ExpectRecord &record, ExpectRe
 
 HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::optional<std::size_t> script,
                                             const RequestFacts &facts, int reason, const std::string &text,
-                                            RequestRecord &logged, std::optional<std::size_t> step, bool retain) {
+                                            RequestRecord &logged, std::optional<std::size_t> step, bool retain,
+                                            const std::string *orig_cl_ord_id) {
   last_cancel_reject_receipt_.reset();
   fixtures::CancelReject reject;
   reject.cl_ord_id = facts.cl_ord_id.value_or("");
-  reject.orig_cl_ord_id = facts.orig_cl_ord_id.value_or("");
+  reject.orig_cl_ord_id = orig_cl_ord_id != nullptr ? *orig_cl_ord_id : facts.orig_cl_ord_id.value_or("");
   reject.response_to = facts.kind == model::RequestKind::cancel ? '1' : '2';
   reject.reason = reason;
   reject.text = text;
@@ -1375,6 +1387,7 @@ HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::opt
   json event{{"msg_type", std::string(1, facts.kind == model::RequestKind::cancel ? 'F' : 'G')},
              {"cl_ord_id", logged.cl_ord_id},
              {"orig_cl_ord_id", logged.orig_cl_ord_id},
+             {"sent_orig_cl_ord_id", nullptr}, // nothing sent yet
              {"order_id", reject.order_id},
              {"cxl_rej_reason", reason},
              {"ord_status", std::string(1, reject.ord_status)},
@@ -1397,6 +1410,8 @@ HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::opt
   last_cancel_reject_ = reject;
   if (sent) {
     last_cancel_reject_receipt_ = *sent;
+    logged.sent_orig_cl_ord_id = text_.put("requests.sent_orig_cl_ord_id", reject.orig_cl_ord_id);
+    event["sent_orig_cl_ord_id"] = *logged.sent_orig_cl_ord_id;
   }
   logged.hand_off = std::string{to_string(hand_off)};
   event["hand_off"] = logged.hand_off;
@@ -1406,6 +1421,7 @@ HandOff ScenarioRun::send_cancel_reject(fixtures::BrokerEngine &engine, std::opt
   if (script) {
     scripts_[*script].cancel_rejects.push_back(json{{"cl_ord_id", logged.cl_ord_id},
                                                     {"orig_cl_ord_id", logged.orig_cl_ord_id},
+                                                    {"sent_orig_cl_ord_id", event["sent_orig_cl_ord_id"]},
                                                     {"cxl_rej_reason", reason},
                                                     {"ord_status", std::string(1, reject.ord_status)},
                                                     {"text", text},
@@ -1472,16 +1488,22 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
                                               {"script", script ? json(scenario_.orders[*script].id) : json(nullptr)},
                                               {"refers_to", logged.refers_to},
                                               {"route", logged.route}});
-  // Its ClOrdID is spent once the request names an order (FIX 4.4 Vol 4,
-  // B.1.f: a request about an unknown order does not spend it).
-  if (routing.is_new() && routing.route != Route::unknown_order && routing.route != Route::duplicate_cl_ord_id) {
-    earlier_requests_.push_back(EarlierRequest{.cl_ord_id = in.cl_ord_id.value_or(""), .body = in.body});
+  // Its ClOrdID is spent, unless the request named no order at all (FaultHex
+  // policy: a client that corrects a mistyped OrigClOrdID may keep ClOrdID).
+  if (routing.is_new() && routing.route != Route::unknown_order) {
+    earlier_requests_.push_back(EarlierRequest{.cl_ord_id = in.cl_ord_id.value_or(""),
+                                               .body = in.body,
+                                               .order = script,
+                                               .refers_to = routing.refers_to});
   }
   requests_.push_back(std::move(logged));
   auto &record = requests_.back();
   request.record = requests_.size() - 1;
+  // An order's own ClOrdID stays that order's, however a request uses it.
   const auto refused = [&](std::size_t s) {
-    scripts_[s].refused_cl_ord_ids.push_back(in.cl_ord_id.value_or(""));
+    if (!order_cl_ord_ids_.contains(in.cl_ord_id.value_or(""))) {
+      scripts_[s].refused_cl_ord_ids.push_back(in.cl_ord_id.value_or(""));
+    }
   };
 
   // Identity first: a repeat changes nothing and decides nothing.
@@ -1539,19 +1561,28 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
 
   if (routing.route != Route::valid) {
     // Refused by routing: OrderCancelReject with the routing's reason.
-    const auto hand_off = send_cancel_reject(engine, script, request.facts, routing.cxl_rej_reason, routing.text, record);
-    const bool about_order = owner != nullptr && routing.route != Route::unknown_order;
-    if (about_order && routing.route != Route::already_pending && routing.route != Route::too_late) {
-      refused(*script);
+    const bool overtaken = owner != nullptr && routing.route == Route::stale_version
+                           && routing.refers_to == RefersTo::refused
+                           && std::ranges::find(owner->overtaken_cl_ord_ids, in.orig_cl_ord_id.value_or(""))
+                                  != owner->overtaken_cl_ord_ids.end();
+    const auto hand_off = send_cancel_reject(engine, script, request.facts, routing.cxl_rej_reason, routing.text, record,
+                                             std::nullopt, false, &routing.reject_orig_cl_ord_id);
+    const bool about_order = owner != nullptr;
+    if (about_order) {
+      refused(*script); // a reused ClOrdID too: refused for two orders, it names neither
     }
-    const bool conformant = routing.route == Route::already_pending || routing.route == Route::too_late;
+    if (about_order && (routing.route == Route::already_pending || overtaken)) {
+      owner->overtaken_cl_ord_ids.push_back(in.cl_ord_id.value_or(""));
+    }
+    const bool conformant = routing.route == Route::already_pending || routing.route == Route::too_late || overtaken;
     classify_input(conformant ? "conformant" : routing.route == Route::unknown_order ? "unsupported_by_scenario" : "fix_violation",
                    record.event_id, routing.text);
     // A new, unambiguously wrong request about an order whose client
     // expectation is open (or next) decides it (O5). A competing request
-    // while one is open (102=3) and a request after the end (102=0) do not.
-    const bool decides = awaiting && routing.route != Route::already_pending && routing.route != Route::too_late
-                      && routing.route != Route::unknown_order;
+    // while one is open (whatever the reason of its refusal), a late link of
+    // its chain and a request after the end (102=0) do not.
+    const bool request_open = about_order && views[*script].request_open;
+    const bool decides = awaiting && !conformant && !request_open;
     if (decides) {
       auto &target = active != nullptr ? *active : owner->expects[*upcoming];
       observe(target, request, record);
@@ -1562,7 +1593,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
                        std::format("the {} was refused: {}", message_name(request.facts.kind), routing.text));
     } else {
       record.decision = "refused";
-      if (!about_order || !awaiting) {
+      if (!about_order || !awaiting || !conformant) {
         ++unexpected_count_;
         refused_while_pending_ += routing.route == Route::already_pending ? 1U : 0U;
         if (unexpected_.size() < kMaxListed) {
@@ -2211,6 +2242,7 @@ json ScenarioRun::requests_json() const {
                           {"received_ms", r.received_ms},
                           {"cl_ord_id", r.cl_ord_id},
                           {"orig_cl_ord_id", r.orig_cl_ord_id},
+                          {"sent_orig_cl_ord_id", r.sent_orig_cl_ord_id ? json(*r.sent_orig_cl_ord_id) : json(nullptr)},
                           {"poss_dup", r.poss_dup},
                           {"poss_resend", r.poss_resend},
                           {"script", r.script ? json(scenario_.orders[*r.script].id) : json(nullptr)},

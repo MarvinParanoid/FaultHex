@@ -8,7 +8,7 @@
 namespace faulthex::serve {
 namespace {
 
-bool contains(const std::vector<std::string> &list, const std::string &value) {
+bool contains(const std::vector<std::string> &list, std::string_view value) {
   return std::ranges::find(list, value) != list.end();
 }
 
@@ -51,6 +51,7 @@ std::string_view to_string(Route route) noexcept {
   case Route::duplicate_delivery:  return "duplicate_delivery";
   case Route::duplicate_cl_ord_id: return "duplicate_cl_ord_id";
   case Route::unknown_order:       return "unknown_order";
+  case Route::ambiguous_order:     return "ambiguous_order";
   case Route::already_pending:     return "already_pending";
   case Route::too_late:            return "too_late";
   case Route::stale_version:       return "stale_version";
@@ -68,13 +69,54 @@ std::string_view to_string(Route route) noexcept {
 
 std::string_view to_string(RefersTo refers_to) noexcept {
   switch (refers_to) {
-  case RefersTo::none:    return "none";
-  case RefersTo::current: return "current";
-  case RefersTo::earlier: return "earlier";
-  case RefersTo::refused: return "refused";
-  case RefersTo::unknown: return "unknown";
+  case RefersTo::none:      return "none";
+  case RefersTo::current:   return "current";
+  case RefersTo::pending:   return "pending";
+  case RefersTo::earlier:   return "earlier";
+  case RefersTo::refused:   return "refused";
+  case RefersTo::unknown:   return "unknown";
+  case RefersTo::ambiguous: return "ambiguous";
   }
   return "unknown";
+}
+
+OrderReference locate(std::string_view orig_cl_ord_id, const std::vector<OrderView> &orders) {
+  if (orig_cl_ord_id.empty()) {
+    return OrderReference{}; // an order without a book entry has empty ClOrdIDs
+  }
+  const auto in_use = [&](const OrderView &o) {
+    return o.cl_ord_id == orig_cl_ord_id ? RefersTo::current
+           : o.open_cl_ord_id == orig_cl_ord_id ? RefersTo::pending
+                                                : RefersTo::none;
+  };
+  const auto before = [&](const OrderView &o) {
+    return contains(o.earlier_cl_ord_ids, orig_cl_ord_id) ? RefersTo::earlier : RefersTo::none;
+  };
+  const auto refused = [&](const OrderView &o) {
+    return contains(o.refused_cl_ord_ids, orig_cl_ord_id) ? RefersTo::refused : RefersTo::none;
+  };
+  const auto among = [&](const auto &relation) {
+    OrderReference found;
+    for (std::size_t i = 0; i < orders.size(); ++i) {
+      const auto how = relation(orders[i]);
+      if (how == RefersTo::none) {
+        continue;
+      }
+      if (found.order) {
+        return OrderReference{.order = std::nullopt, .refers_to = RefersTo::ambiguous};
+      }
+      found = OrderReference{.order = i, .refers_to = how};
+    }
+    return found;
+  };
+  auto found = among(in_use);
+  if (found.refers_to == RefersTo::unknown) {
+    found = among(before);
+  }
+  if (found.refers_to == RefersTo::unknown) {
+    found = among(refused);
+  }
+  return found;
 }
 
 Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
@@ -90,26 +132,13 @@ Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
   const auto &cl = *request.cl_ord_id;
   const auto &orig = *request.orig_cl_ord_id;
 
-  // Which order the OrigClOrdID names, and how; worked out before the
-  // identity rule so a duplicate can still be told apart by order.
-  for (std::size_t i = 0; i < orders.size(); ++i) {
-    const auto &o = orders[i];
-    if (o.cl_ord_id == orig) {
-      r.order = i;
-      r.refers_to = RefersTo::current;
-    } else if (contains(o.earlier_cl_ord_ids, orig)) {
-      r.order = i;
-      r.refers_to = RefersTo::earlier;
-    } else if (contains(o.refused_cl_ord_ids, orig)) {
-      r.order = i;
-      r.refers_to = RefersTo::refused;
-    } else {
-      continue;
-    }
-    break;
-  }
+  const auto named = locate(orig, orders);
+  r.order = named.order;
+  r.refers_to = named.refers_to;
+  r.reject_orig_cl_ord_id = orig;
 
-  // 2. Identity before state: a ClOrdID already spent in this run.
+  // 2. Identity before state: a request already received, again.
+  bool used = order_cl_ord_ids.contains(cl);
   for (const auto &e : earlier) {
     if (e.cl_ord_id != cl) {
       continue;
@@ -117,34 +146,45 @@ Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
     const auto comparison = compare(e.body, request.body);
     if (comparison.kind == Correspondence::identical || comparison.kind == Correspondence::same_intent) {
       r.route = Route::duplicate_delivery;
+      if (r.order != e.order) { // the ClOrdIDs changed hands since: a repeat stays with its original
+        r.order = e.order;
+        r.refers_to = e.refers_to;
+      }
       return r;
     }
-    return refuse(r, Route::duplicate_cl_ord_id, 6, "duplicate_cl_ord_id");
+    used = true; // but another message under this ClOrdID may still be the one repeated
   }
-  if (order_cl_ord_ids.contains(cl)) {
-    return refuse(r, Route::duplicate_cl_ord_id, 6, "duplicate_cl_ord_id");
-  }
+  r.cl_ord_id_used = used;
 
-  // 3. An order this run does not hold.
+  // 3. No order, or no single one, to answer about.
   if (!r.order) {
-    r.refers_to = RefersTo::unknown;
-    return refuse(r, Route::unknown_order, 1, "unknown_order");
+    return r.refers_to == RefersTo::ambiguous ? refuse(r, Route::ambiguous_order, 1, "ambiguous_orig_cl_ord_id")
+                                              : refuse(r, Route::unknown_order, 1, "unknown_order");
   }
   const auto &o = orders[*r.order];
-  // 4. One unresolved request per order (FaultHex policy, FIX D.2.d).
+  // FIX 4.4 Vol 4, tag 41 in an OrderCancelReject: the last accepted ClOrdID,
+  // never that of a request still open.
+  if (o.request_open) {
+    r.reject_orig_cl_ord_id = o.cl_ord_id;
+  }
+  // 4. A ClOrdID already spent in this run, for something else.
+  if (used) {
+    return refuse(r, Route::duplicate_cl_ord_id, 6, "duplicate_cl_ord_id");
+  }
+  // 5. One unresolved request per order (FaultHex policy, FIX D.2.d).
   if (o.request_open) {
     return refuse(r, Route::already_pending, 3, "request_already_pending");
   }
-  // 5. Nothing left to cancel or replace.
+  // 6. Nothing left to cancel or replace.
   if (o.done) {
     return refuse(r, Route::too_late, 0, "order_already_done");
   }
-  // 6. OrigClOrdID must be the last accepted ClOrdID (FIX: "the previous
+  // 7. OrigClOrdID must be the last accepted ClOrdID (FIX: "the previous
   //    non rejected order").
   if (r.refers_to != RefersTo::current) {
     return refuse(r, Route::stale_version, 99, "stale_orig_cl_ord_id");
   }
-  // 7. The request must describe the order it names.
+  // 8. The request must describe the order it names.
   if (request.order_id && !request.order_id->empty() && *request.order_id != o.order_id) {
     return refuse(r, Route::order_id_mismatch, 99, "order_id_mismatch");
   }
@@ -161,7 +201,7 @@ Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
     r.route = Route::valid;
     return r;
   }
-  // 8. Replace: OrdType kept, the new total quantity and, for a limit
+  // 9. Replace: OrdType kept, the new total quantity and, for a limit
   //    order, the new limit price.
   const auto ord_type = request.ord_type == "1" ? std::optional{model::OrdType::Market}
                         : request.ord_type == "2" ? std::optional{model::OrdType::Limit}

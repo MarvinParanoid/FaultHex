@@ -6,7 +6,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -17,6 +21,7 @@ using faulthex::model::OrdType;
 using faulthex::model::Price;
 using faulthex::model::Side;
 using faulthex::serve::EarlierRequest;
+using faulthex::serve::locate;
 using faulthex::serve::OrderView;
 using faulthex::serve::RefersTo;
 using faulthex::serve::RequestFacts;
@@ -40,6 +45,31 @@ OrderView working(const std::string &cl = "A1", const std::string &order_id = "S
                    .side = Side::Buy,
                    .symbol = "SYNX",
                    .ord_type = OrdType::Limit};
+}
+
+/// An order with a request open under `open`.
+OrderView pending(const std::string &cl, const std::string &open, const std::string &order_id = "SIM-1") {
+  auto o = working(cl, order_id);
+  o.request_open = true;
+  o.open_cl_ord_id = open;
+  return o;
+}
+
+/// Checks that `orig` names the order `order_id` (none: no order), and how, in
+/// every sequence of `orders`.
+void check_named(std::vector<OrderView> orders, std::string_view orig, std::optional<std::string> order_id,
+                 RefersTo refers_to) {
+  INFO("OrigClOrdID " << orig);
+  const auto by_id = [](const OrderView &a, const OrderView &b) { return a.order_id < b.order_id; };
+  std::ranges::sort(orders, by_id);
+  do {
+    const auto named = locate(orig, orders);
+    CHECK(named.refers_to == refers_to);
+    CHECK(named.order.has_value() == order_id.has_value());
+    if (named.order && order_id) {
+      CHECK(orders[*named.order].order_id == *order_id);
+    }
+  } while (std::ranges::next_permutation(orders, by_id).found);
 }
 
 RequestFacts cancel(const std::string &cl, const std::string &orig) {
@@ -222,4 +252,92 @@ TEST_CASE("routing: the checks apply in order", "[serve][routing][m1.2]") {
   auto wrong = cancel("C1", "A1");
   wrong.side = "2";
   CHECK(route(wrong, {stale}, {}, {"A1"}).route == Route::stale_version);
+}
+
+TEST_CASE("routing: the open request's ClOrdID names its order", "[serve][routing][s-17]") {
+  const std::vector<OrderView> orders{pending("L1", "L3")};
+  const auto r = route(replace("L4", "L3", "100", "102"), orders, {}, {"L1"});
+  CHECK(r.route == Route::already_pending);
+  CHECK(r.refers_to == RefersTo::pending);
+  REQUIRE(r.order);
+  CHECK(r.cxl_rej_reason == 3);
+  CHECK(r.reject_orig_cl_ord_id == "L1");
+  // The same answer whichever way the order is named while the request is open.
+  auto chain = orders;
+  chain[0].earlier_cl_ord_ids = {"L0"};
+  chain[0].refused_cl_ord_ids = {"L4"};
+  for (const char *orig : {"L1", "L0", "L4"}) {
+    INFO(orig);
+    const auto other = route(cancel("K", orig), chain, {}, {"L0"});
+    CHECK(other.route == Route::already_pending);
+    CHECK(other.reject_orig_cl_ord_id == "L1");
+  }
+}
+
+TEST_CASE("routing: without an open request the reject carries OrigClOrdID as received", "[serve][routing][s-17]") {
+  auto order = working("L3");
+  order.earlier_cl_ord_ids = {"L1"};
+  order.refused_cl_ord_ids = {"L4"};
+  CHECK(route(cancel("K", "L1"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "L1");
+  CHECK(route(cancel("K", "L4"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "L4");
+  CHECK(route(cancel("K", "NOPE"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "NOPE");
+}
+
+TEST_CASE("routing: the order named does not depend on the sequence of orders", "[serve][routing][c09c]") {
+  auto a = working("A", "SIM-1");
+  a.earlier_cl_ord_ids = {"A0", "X2"};
+  a.refused_cl_ord_ids = {"B", "P", "C0", "X1", "Y1"};
+  auto b = pending("B", "P", "SIM-2");
+  b.refused_cl_ord_ids = {"A", "A0", "Y1"};
+  auto c = working("C", "SIM-3");
+  c.earlier_cl_ord_ids = {"C0", "B", "X2"};
+  c.refused_cl_ord_ids = {"P"};
+  const std::vector<OrderView> orders{a, b, c};
+  // In use beats earlier and refused; earlier beats refused.
+  check_named(orders, "A", "SIM-1", RefersTo::current);
+  check_named(orders, "B", "SIM-2", RefersTo::current);
+  check_named(orders, "P", "SIM-2", RefersTo::pending);
+  check_named(orders, "C", "SIM-3", RefersTo::current);
+  check_named(orders, "A0", "SIM-1", RefersTo::earlier);
+  check_named(orders, "C0", "SIM-3", RefersTo::earlier);
+  check_named(orders, "X1", "SIM-1", RefersTo::refused);
+  // Two orders with an equal claim: neither.
+  check_named(orders, "X2", std::nullopt, RefersTo::ambiguous);
+  check_named(orders, "Y1", std::nullopt, RefersTo::ambiguous);
+  check_named(orders, "NOPE", std::nullopt, RefersTo::unknown);
+  // An order not in the book yet has no ClOrdID: nothing finds it.
+  check_named({a, OrderView{}}, "", std::nullopt, RefersTo::unknown);
+}
+
+TEST_CASE("routing: an OrigClOrdID in use by two orders names neither", "[serve][routing][c09c]") {
+  // One order's open request and the other order's own ClOrdID.
+  const std::vector<OrderView> orders{pending("L1", "L3", "SIM-1"), working("L3", "SIM-2")};
+  check_named(orders, "L3", std::nullopt, RefersTo::ambiguous);
+  const auto r = route(cancel("K", "L3"), orders, {}, {"L1", "L3"});
+  CHECK(r.route == Route::ambiguous_order);
+  CHECK_FALSE(r.order);
+  CHECK(r.cxl_rej_reason == 1);
+  CHECK(r.text == "ambiguous_orig_cl_ord_id");
+  CHECK(r.reject_orig_cl_ord_id == "L3");
+}
+
+TEST_CASE("routing: a used ClOrdID is refused about its order, or about none", "[serve][routing][c08b]") {
+  const std::vector<EarlierRequest> earlier{EarlierRequest{.cl_ord_id = "L4", .body = body_of("L4", "90")}};
+  // The order can be named: CxlRejReason 6, before its open request is looked at.
+  const auto known = route(cancel("L4", "L3"), {pending("L1", "L3")}, earlier, {"L1"});
+  CHECK(known.route == Route::duplicate_cl_ord_id);
+  CHECK(known.cxl_rej_reason == 6);
+  CHECK(known.cl_ord_id_used);
+  REQUIRE(known.order);
+  CHECK(known.reject_orig_cl_ord_id == "L1");
+  // No order to name: OrderID NONE goes with CxlRejReason 1 only.
+  for (const char *cl : {"L4", "L1"}) {
+    INFO(cl);
+    const auto unknown = route(cancel(cl, "NOPE"), {working("L1")}, earlier, {"L1"});
+    CHECK(unknown.route == Route::unknown_order);
+    CHECK(unknown.cxl_rej_reason == 1);
+    CHECK(unknown.cl_ord_id_used);
+    CHECK_FALSE(unknown.order);
+  }
+  CHECK_FALSE(route(cancel("L9", "NOPE"), {working("L1")}, earlier, {"L1"}).cl_ord_id_used);
 }

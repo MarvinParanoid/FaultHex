@@ -148,3 +148,25 @@ TEST_CASE("pre-send: a Rejected report must have CumQty 0, AvgPx 0 and OrdRejRea
   leaves.leaves_qty = 100;
   CHECK(mentions(pre_send_violations(leaves), "LeavesQty 100 on a closed order"));
 }
+
+// OrderID NONE and CxlRejReason 1 (unknown order) go together, always.
+TEST_CASE("pre-send: an OrderCancelReject about no order gives reason 1, and no other does", "[serve][report-check]") {
+  using faulthex::serve::cancel_reject_violations;
+  using faulthex::serve::CancelRejectFacts;
+  const auto reject = [](const char *order_id, char ord_status, int reason) {
+    return CancelRejectFacts{.order_id = order_id,
+                             .cl_ord_id = "K",
+                             .orig_cl_ord_id = "L1",
+                             .ord_status = ord_status,
+                             .response_to = '1',
+                             .reason = reason,
+                             .text = "x"};
+  };
+  CHECK(cancel_reject_violations(reject("NONE", '8', 1)).empty());
+  CHECK(cancel_reject_violations(reject("SIM-1", 'E', 3)).empty());
+  for (const int reason : {0, 2, 3, 6, 99}) {
+    INFO(reason);
+    CHECK_FALSE(cancel_reject_violations(reject("NONE", '8', reason)).empty());
+  }
+  CHECK_FALSE(cancel_reject_violations(reject("SIM-1", '0', 1)).empty());
+}
