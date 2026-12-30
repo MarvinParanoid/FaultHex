@@ -10,11 +10,11 @@ cancellations, and whether it cancels or replaces its orders when it should.
 [![helpers](https://github.com/MarvinParanoid/FaultHex/actions/workflows/helpers.yml/badge.svg?branch=main)](https://github.com/MarvinParanoid/FaultHex/actions/workflows/helpers.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-> **Status: alpha**, for Linux and Windows, [ready to run or built from
-> source](#install). FIX 4.4 only, loopback only, synthetic data only. See
-> [Limitations](#limitations).
+> **Status: alpha.** [Version 0.2.0-alpha.1](https://github.com/MarvinParanoid/FaultHex/releases/tag/v0.2.0-alpha.1)
+> is ready to run on [Linux x86-64](#install); on Windows, build it from source.
+> FIX 4.4 only, loopback only, synthetic data only. See [Limitations](#limitations).
 
-**Start here:** [Install](#install) · [Quickstart](docs/quickstart.md) ·
+**Start here:** [Website](https://marvinparanoid.github.io/FaultHex/) · [Install](#install) · [Quickstart](docs/quickstart.md) ·
 [Go tests](helpers/go/README.md) · [pytest](helpers/python/README.md) ·
 [Example scenarios](docs/scenarios.md#examples) · [What PASS means](#what-pass-means)
 
@@ -140,19 +140,19 @@ What does your client do when it receives a fill twice? One more step sends the
 
 The broker still executes 100 at 100.6, and its run is a PASS. A client that
 books the repeat holds 140 at 100.428571, and only your test can see that. The Go
-example shows both. It needs `FAULTHEX_BIN` ([Install](#install)), Go 1.23 or later,
-and the sources of the
-[same version as the program](docs/quickstart.md#5-write-an-automated-test), but no
-C++ compiler:
+example shows both. It needs `FAULTHEX_BIN` ([Install](#install)), Git and Go 1.23 or
+later, but no C++ compiler:
 
 ```bash
-cd examples/integration/go
-go test -count=1 -run TestRepeatedFillIsBookedOnce -v .                 # books it once: ok
-DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .  # books it twice: FAIL
+git clone --branch v0.2.0-alpha.1 https://github.com/MarvinParanoid/FaultHex.git
+cd FaultHex/examples/integration/go
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
+DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 ```
 
-`DOUBLE_COUNT=1` switches on a deliberate defect in the example application. The
-second command fails, exit code 1, while the broker's verdict stays PASS:
+The first test books the repeat once and passes. `DOUBLE_COUNT=1` switches on a
+deliberate defect in the example application: it books the repeat too, and the second
+command fails, exit code 1, while the broker's verdict stays PASS:
 
 ```text
     repeat_test.go:36: FaultHex scenario: PASS
@@ -177,24 +177,25 @@ there FaultHex's built-in client books 80 instead of 40 ([Two modes](#two-modes)
 
 ### From an archive
 
-An archive holds the program, its FIX dictionary, the documentation and the example
-scenarios. It needs no compiler and no installation. The archives of a version are
-on its page under [Releases](https://github.com/MarvinParanoid/FaultHex/releases).
-**A version that has no archives there is not published yet:**
-[build from source](#from-source) then.
+[faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz](https://github.com/MarvinParanoid/FaultHex/releases/download/v0.2.0-alpha.1/faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz)
+holds the program, its FIX dictionary, the documentation and the example scenarios.
+There is nothing to compile or install. It needs Linux x86-64, glibc 2.28 or newer,
+with the distribution's libstdc++ and libgcc
+([tested distributions](docs/quickstart.md#path-a-from-an-archive)).
 
-On Linux x86_64 with glibc 2.28 or newer
-([tested distributions](docs/quickstart.md#path-a-from-an-archive)), download the
-`.tar.gz` and `SHA256SUMS` into one directory:
+Save it in a new, empty directory and open a terminal there. **If this reports an
+error, stop:** nothing is started, and an existing `faulthex-0.2.0-alpha.1` is not
+overwritten.
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS                    # ...: OK
-tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
-export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
+unset FAULTHEX_BIN
+printf '%s  %s\n' ababdc235a71ce783b98bfc27b384742ae3c9cd90c836abd643b5dbf4e27c555 faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz | sha256sum --check --strict &&
+  mkdir faulthex-0.2.0-alpha.1 &&
+  tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz &&
+  export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
 ```
 
-Keep the extracted directory together. For the Windows ZIP, see the
-[quickstart](docs/quickstart.md#windows-powershell).
+Keep the extracted directory together. This version has no archive for Windows.
 
 ### From source
 
@@ -210,27 +211,23 @@ export FAULTHEX_BIN="$PWD/build/user-release/src/faulthex"
 
 If your default compiler is older, as on Ubuntu 24.04, install `g++-14` and run
 `export CC=gcc-14 CXX=g++-14` before the first `cmake`. The first `cmake`
-downloads the pinned dependencies. For Windows, see the
-[quickstart](docs/quickstart.md#windows-powershell).
+downloads the pinned dependencies. On Windows, see the
+[quickstart](docs/quickstart.md#get-the-program-on-windows).
 
 ### Check that it works
 
 No FIX client is needed for this:
 
 ```bash
-"$FAULTHEX_BIN" --version                                       # faulthex 0.2.0-alpha.1
-"$FAULTHEX_BIN" demo baseline --out runs/baseline               # ends with PASS
-"$FAULTHEX_BIN" demo duplicate --client buggy --out runs/buggy  # ends with FAIL, as it should
+"$FAULTHEX_BIN" --version
+"$FAULTHEX_BIN" demo baseline --out runs/baseline
+"$FAULTHEX_BIN" demo duplicate --client buggy --out runs/buggy
 ```
 
-`--out` names a new directory for each run. The second demo has a client with a
-deliberate defect. With Go 1.23 or later and the
-[sources of the same version](docs/quickstart.md#5-write-an-automated-test) you can
-also run the tests of a small QuickFIX/Go application against the program:
-
-```bash
-(cd examples/integration/go && go test -count=1 -v ./...)
-```
+The first line prints `faulthex 0.2.0-alpha.1`. The first demo ends with PASS, the
+second with **FAIL, as it should**: its built-in client has a deliberate defect.
+`--out` names a new directory for each run. To see an application's own test fail in the same way, run
+the [example above](#the-same-execution-twice).
 
 ## Use it
 
@@ -268,8 +265,10 @@ What an unexpected order leads to depends on the
 
 ## Two modes
 
-`faulthex serve` is the broker for **your** client. `faulthex demo` runs fixed
-experiments between FaultHex's own client and broker. Fault injection is in the
+`faulthex serve` is the broker for **your** client: it needs a FIX 4.4 initiator, and
+the archive has none. No client at hand? Use one of the [example
+projects](examples/integration/README.md) in this repository. `faulthex demo` runs
+fixed experiments between FaultHex's own client and broker. Fault injection is in the
 demo, except for a report sent again (`repeat_report`):
 
 | | `serve` | `demo` |
@@ -296,8 +295,11 @@ books 80 instead of 40, and the run ends with FAIL, as it should.
 |---|---|---|
 | 0 | PASS | the broker did every step of the scenario, and your client sent every request the scenario expects |
 | 1 | FAIL | the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or the broker's own book broke a rule |
-| 2 | ERROR | the scenario did not finish: an unexpected order, no Logon, a timeout, a lost connection or a Logout while the broker waited for a request |
-| 64 | usage | the command line, a file or the output directory is unusable; nothing ran |
+| 2 | ERROR | the scenario did not finish: an unexpected order, no Logon, a timeout, a lost connection or a Logout while the broker waited for a request. Also a scenario file that cannot be read |
+| 64 | usage | the command line, the configuration, the scenario's content or the output directory is unusable; nothing ran |
+
+`demo` and `scenario validate` differ in details:
+[exit codes by command](docs/quickstart.md#exit-codes-by-command).
 
 An ERROR outranks a FAIL: when the broker could not watch a request's whole
 window, it gives no verdict about your client.
@@ -316,8 +318,8 @@ In Go and Python tests you can compare them with
 [the broker's book](helpers/README.md#comparing-with-the-brokers-book).
 
 Every run leaves its evidence in the `--out` directory: `summary.json` with the
-verdict and the reason, `events.jsonl` with every event, `broker_state.json` with
-the broker's book, and the FIX messages in `quickfix/`.
+verdict and the reason, `events.jsonl` with every event, and the FIX messages in
+`quickfix/`. A `serve` run with a scenario adds `broker_state.json`, the broker's book.
 
 ## Limitations
 
@@ -327,7 +329,7 @@ the broker's book, and the FIX messages in `quickfix/`.
   release can carry the same number. `faulthex --version` names the commit; in a
   release archive, `BUILD-INFO.txt` does too. Take the test helpers from the same
   commit.
-- **The archives are not signed.** Their checksums show that a download is intact.
+- **The archive is not signed.** Its checksum shows that a download is intact.
 - **FIX 4.4 only**, with the standard dictionary and validation always on. No
   FIXT, no FIX 5.0.
 - **Cancel and replace on request, within limits.** One open request per order;
@@ -338,16 +340,17 @@ the broker's book, and the FIX messages in `quickfix/`.
   demo-only or not available.
 - **One session per run**, always new: your client must log on with MsgSeqNum 1.
   Start several brokers for several sessions.
-- **Whole quantities, and prices of at most two decimals.** Zeros beyond them
-  are the same price (`100.0000` is `100.00`); `100.005` is refused. Prices in a
-  scenario file have at most two decimals.
+- **Whole quantities, and prices of at most two decimals.** No setting changes that.
+  Zeros beyond them are the same price (`100.0000` is `100.00`); `100.005` is
+  refused. Prices in a scenario file have at most two decimals.
 - **Loopback only, no TLS, no authentication.** Both listeners bind `127.0.0.1`.
   Run it in a trusted environment.
 - **Synthetic data only.** The run directory keeps everything exchanged,
   including the raw FIX messages.
-- **Linux x86_64 and Windows x64.** The Go and Python helpers are tested on Linux
-  only. On Windows, stop a waiting broker with Ctrl+C, not by closing the console, and
-  keep paths below about 260 characters. Windows 10 and 11 have not been tested yet.
+- **Linux x86-64 and Windows x64**, on Windows from source only. The Go and Python
+  helpers are tested on Linux only. On Windows, stop a waiting broker with Ctrl+C,
+  not by closing the console, and keep paths below about 260 characters. Windows 10
+  and 11 have not been tested yet.
 - **Known QuickFIX data races** inside the FIX engine are not fixed; a teardown
   crash they caused is patched.
 

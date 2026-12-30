@@ -1,7 +1,8 @@
 # FaultHex in Go tests
 
-1. [Build FaultHex](../../docs/quickstart.md#1-get-the-program) and set
-   `FAULTHEX_BIN` to the absolute path of the binary.
+1. [Download or build FaultHex](../../docs/quickstart.md#1-get-the-program) and set
+   `FAULTHEX_BIN` to the absolute path of the program. The published Linux archive is
+   enough; you need no C++ compiler.
 2. Copy [faulthex.go](faulthex.go) into your module, for example to
    `internal/faulthex/`, or [add it with `go get`](#as-a-module).
 3. Write a scenario, `testdata/partial-then-filled.json`:
@@ -58,18 +59,19 @@ your application books 60 of 100; see
 ### As a module
 
 The helper is a Go module of its own inside this repository, without version tags.
-Name a commit:
+Name a commit, here that of version 0.2.0-alpha.1:
 
 ```bash
-go get github.com/MarvinParanoid/FaultHex/helpers/go@24016193a332
+go get github.com/MarvinParanoid/FaultHex/helpers/go@daef1aee098c
 ```
 
 ```go
 import faulthex "github.com/MarvinParanoid/FaultHex/helpers/go"
 ```
 
-`go.mod` then records that commit, as `v0.0.0-…-24016193a332`. This gets the
-helper only, not the program: build FaultHex from the same commit or a later one.
+`go.mod` then records that commit, as `v0.0.0-…-daef1aee098c`. This gets the
+helper only, not the program: [get that](../../docs/quickstart.md#1-get-the-program)
+from the archive of the same version, or build it from the same commit or a later one.
 
 ## Your client's side
 
@@ -169,6 +171,9 @@ FaultHex scenario: ERROR
 only your own assertion failed. To choose the place and keep every run, set
 `FAULTHEX_RUNS` or `Options.Dir`; see
 [daily use and CI](../README.md#daily-use-and-ci).
+
+When only an assertion of your own failed, the output still says `FaultHex scenario:
+PASS`: that line is about the broker, and the test fails all the same.
 
 An ERROR here means that the scenario did not finish, not that FaultHex is broken.
 The lines between the summary and the reason are FaultHex's own diagnosis.

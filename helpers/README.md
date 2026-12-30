@@ -210,38 +210,34 @@ directory, `/tmp/faulthex-<test>-…` on Linux, and nothing removes it. Set
 runners change directories. Then the evidence of every run goes there, passed ones
 too, and you remove it when you like. It holds the exact FIX messages.
 
-**In CI**, build FaultHex once from a commit you name, keep the build, and upload
-the evidence when a test fails. For GitHub Actions:
+**In CI**, download the version you test with, check its sum, and upload the evidence
+when a test fails. For GitHub Actions, on Linux:
 
 ```yaml
 env:
-  FAULTHEX_COMMIT: 24016193a332dd2bf1eb802f7ba6881310e586c4   # the one you tested with
+  FAULTHEX_VERSION: 0.2.0-alpha.1
+  FAULTHEX_SHA256: ababdc235a71ce783b98bfc27b384742ae3c9cd90c836abd643b5dbf4e27c555
 steps:
   - uses: actions/checkout@v4
-  - uses: actions/cache@v4
-    id: faulthex
-    with:
-      path: faulthex-kit
-      key: faulthex-${{ runner.os }}-${{ env.FAULTHEX_COMMIT }}
-  - if: steps.faulthex.outputs.cache-hit != 'true'
-    env: { CC: gcc-14, CXX: g++-14 }
+  - name: Get FaultHex
     run: |
-      sudo apt-get update && sudo apt-get install -y ninja-build g++-14
-      git clone https://github.com/MarvinParanoid/FaultHex.git "$RUNNER_TEMP/faulthex-src"
-      cd "$RUNNER_TEMP/faulthex-src"
-      git checkout "$FAULTHEX_COMMIT"
-      cmake -S . -B build/user -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DFAULTHEX_BUILD_TESTING=OFF -DFAULTHEX_WERROR=OFF
-      cmake --build build/user --target faulthex
-      cmake --install build/user --component faulthex --prefix "$GITHUB_WORKSPACE/faulthex-kit"
+      cd "$RUNNER_TEMP"
+      archive="faulthex-$FAULTHEX_VERSION-linux-x86_64.tar.gz"
+      curl -fsSLO "https://github.com/MarvinParanoid/FaultHex/releases/download/v$FAULTHEX_VERSION/$archive"
+      echo "$FAULTHEX_SHA256  $archive" | sha256sum --check --strict
+      tar -xzf "$archive"
   - run: go test ./...        # or: python -m pytest
     env:
-      FAULTHEX_BIN: ${{ github.workspace }}/faulthex-kit/bin/faulthex
+      FAULTHEX_BIN: ${{ runner.temp }}/faulthex-${{ env.FAULTHEX_VERSION }}/bin/faulthex
       FAULTHEX_RUNS: ${{ runner.temp }}/faulthex-runs
   - if: failure()
     uses: actions/upload-artifact@v4
     with: { name: faulthex-runs, path: '${{ runner.temp }}/faulthex-runs' }
 ```
+
+The helpers set short time limits of their own. If you start `faulthex serve` yourself,
+lower `timeouts_seconds` in your configuration: the 600 seconds of the example files
+suit a person, not a CI job.
 
 ## Limits
 
@@ -263,12 +259,10 @@ steps:
 
 ## Compatibility
 
-The helpers need the `scenario` profile. It is not part of version 0.2.0-alpha.1,
-which has not been released either, so there is no kit to download:
-[build FaultHex](../docs/quickstart.md#1-get-the-program) from this repository. A
-build from `main` also reports `0.2.0-alpha.1`, so the version number does not tell
-you whether the profile is there. The helpers check the fields they read instead,
-and say so if a binary does not fit.
+The helpers work with [version 0.2.0-alpha.1](https://github.com/MarvinParanoid/FaultHex/releases/tag/v0.2.0-alpha.1),
+from the [published archive or a build](../docs/quickstart.md#1-get-the-program). An
+older build can report the same version number and still lack something they need, so
+they check the fields they read, and say so if a binary does not fit.
 
 | | FaultHex with `listen_port` 0 and `ready.json` | FaultHex before that |
 |---|---|---|
@@ -283,5 +277,5 @@ and fail the test; everything else works as before. An order without trades has
 nothing unknown in it, so its book opens with a FaultHex that lists `versions`, even
 if it does not name the ClOrdID of trades.
 
-Tested on Linux x86_64 with FaultHex built from commit
-`24016193a332dd2bf1eb802f7ba6881310e586c4`.
+Tested on Linux x86-64 with the program of the 0.2.0-alpha.1 archive, commit
+`daef1aee098c1e14b15891c4e8a024b1dad4ba4c`.

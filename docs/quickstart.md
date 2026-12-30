@@ -34,30 +34,42 @@ two shell variables, and everything after them is the same.
 
 ### Path A: from an archive
 
-The archives of a version are on its page under
-[Releases](https://github.com/MarvinParanoid/FaultHex/releases). **A version that has
-no archives there is not published yet; take path B.**
+Download
+[faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz](https://github.com/MarvinParanoid/FaultHex/releases/download/v0.2.0-alpha.1/faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz)
+from the page of
+[version 0.2.0-alpha.1](https://github.com/MarvinParanoid/FaultHex/releases/tag/v0.2.0-alpha.1).
+It needs Linux x86-64, glibc 2.28 or newer, with the distribution's libstdc++ and
+libgcc. It is tested on AlmaLinux 8, Ubuntu 22.04 and 24.04, Debian 12 and 13, and
+Arch Linux; other distributions are not tested. Those with another C library, such as
+Alpine, cannot run it. There is no archive for Windows, ARM or macOS. There is nothing
+to compile, and no container is needed.
 
-`faulthex-<version>-linux-x86_64.tar.gz` needs Linux on x86_64 with glibc 2.28 or
-newer and the distribution's own `libstdc++`. It is tested on AlmaLinux 8, Ubuntu
-22.04 and 24.04, Debian 12 and 13, and Arch Linux; other distributions are not
-tested. Those with another C library, such as Alpine, cannot run it. There is no
-archive for ARM or macOS. There is nothing to compile, and no container is needed. In
-the directory with the archive and
-`SHA256SUMS`:
+Save the archive in a new, empty directory and open a terminal there. The first block
+checks the download and extracts it. **If it reports an error, stop:** nothing is
+started, and an existing `faulthex-0.2.0-alpha.1` is not overwritten.
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz
-export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
+unset FAULTHEX_BIN
+printf '%s  %s\n' ababdc235a71ce783b98bfc27b384742ae3c9cd90c836abd643b5dbf4e27c555 faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz | sha256sum --check --strict &&
+  mkdir faulthex-0.2.0-alpha.1 &&
+  tar -xzf faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz &&
+  export FAULTHEX_BIN="$PWD/faulthex-0.2.0-alpha.1/bin/faulthex"
+```
+
+If no error was reported:
+
+```bash
 export FAULTHEX_EXAMPLES="$PWD/faulthex-0.2.0-alpha.1/share/doc/faulthex/examples"
 ```
 
-`OK` after the archive's name means that it is intact; it is not a signature.
-`BUILD-INFO.txt` in the extracted directory names the commit it was built from. Keep
-that directory together: the program finds its FIX dictionary,
-`share/faulthex/FIX44.xml`, relative to itself. The Go and Python helpers and their
-examples are not in the archive; [step 5](#5-write-an-automated-test) gets them.
+`OK` after the archive's name means that it is intact; it is not a signature. For
+automation, the same sum is in the release's
+[SHA256SUMS](https://github.com/MarvinParanoid/FaultHex/releases/download/v0.2.0-alpha.1/SHA256SUMS):
+`sha256sum --check --strict SHA256SUMS`. `BUILD-INFO.txt` in the extracted directory
+names the commit it was built from. Keep that directory together: the program finds
+its FIX dictionary, `share/faulthex/FIX44.xml`, relative to itself. The Go and Python
+helpers and their examples are not in the archive; [step
+5](#5-write-an-automated-test) gets them.
 
 ### Path B: build from source
 
@@ -103,7 +115,7 @@ export FAULTHEX_EXAMPLES="$PWD/examples"
 
 ```text
 faulthex 0.2.0-alpha.1
-  revision       4edacfc5575c5cc0b4bab1f0114fe8056a91f332
+  revision       daef1aee098c1e14b15891c4e8a024b1dad4ba4c
   platform       linux-x86_64
   build          Release (GNU 14.2.1)
   ...
@@ -111,7 +123,8 @@ faulthex 0.2.0-alpha.1
 ```
 
 `revision` is the commit the program was built from, with `-modified` after it if the
-sources had local changes. It says more than the version, which many commits share.
+sources had local changes. The one above is that of the archive; your own build names
+your commit. It says more than the version, which many commits share.
 The last line is the dictionary it found.
 
 ## 2. First run
@@ -154,8 +167,13 @@ exit=1
 two new messages with the same `ExecID`. The client does not check `ExecID`, so
 it booked 80 where 40 were executed.
 
-These fault experiments work with the built-in client only. For your own client
-FaultHex is a scripted broker, and the rest of this page is about that.
+The verdict and every check are in `buggy/summary.json`, the FIX messages in
+`buggy/wire.b2c.fix` (from the broker) and `buggy/wire.c2b.fix`. To repeat a run, give
+`--out` a new name.
+
+These fault experiments work with the built-in client only, and only there can
+FaultHex check the client's books. For your own client FaultHex is a scripted broker,
+and the rest of this page is about that.
 
 ## 3. Check a scenario
 
@@ -179,8 +197,9 @@ misspelt key, a suggestion. The format and more examples are in
 
 ## 4. Connect your FIX client
 
-**No client at hand?** The repository has two small ones with their tests, on
-QuickFIX/Go and asyncfix: see
+`serve` is the broker only: it needs a FIX 4.4 initiator, and waits until one
+connects. **No client at hand?** The archive has none, but the repository has two small
+ones with their tests, on QuickFIX/Go and asyncfix: see
 [examples/integration](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md).
 
 Start the broker in one terminal:
@@ -201,7 +220,15 @@ Waiting for FIX Logon
 ```
 
 It waits up to 10 minutes for a Logon (`timeouts_seconds.logon` in the
-configuration). Ctrl+C ends it earlier, as an ERROR.
+configuration). Ctrl+C ends it earlier, as an ERROR. By default it also waits up to 10
+minutes for the right order after a wrong one. While you try things out, and in CI, use
+a copy with shorter limits as `--config`:
+
+```bash
+sed 's/: 600/: 30/' "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json" > serve-short.json
+```
+
+`scenario` there counts from the Logon and must be longer than your scenario takes.
 
 Now start your client with these settings:
 
@@ -263,12 +290,11 @@ until it listens, check its result, and stop it.
 | Go | [helpers/go](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/go/README.md) | [with QuickFIX/Go](https://github.com/MarvinParanoid/FaultHex/tree/main/examples/integration/go) |
 | pytest | [helpers/python](https://github.com/MarvinParanoid/FaultHex/blob/main/helpers/python/README.md) | [with asyncfix](https://github.com/MarvinParanoid/FaultHex/tree/main/examples/integration/python) |
 
-If you have the program from an archive, get the helpers and examples of the same
+If you have the program from the archive, get the helpers and examples of the same
 version, not the newest ones. They need no C++ compiler:
 
 ```bash
-git clone https://github.com/MarvinParanoid/FaultHex.git
-git -C FaultHex checkout "$("$FAULTHEX_BIN" --version | awk '$1 == "revision" { print $2 }')"
+git clone --branch v0.2.0-alpha.1 https://github.com/MarvinParanoid/FaultHex.git
 ```
 
 You write a scenario, the few lines that point your client at the broker, and the
@@ -284,14 +310,15 @@ about twenty lines.
 
 The Go example has a test in which the broker sends the fill of 40 @ 100.00 a second
 time, under the same `ExecID`. With `FAULTHEX_BIN` set and the sources of the same
-version from above:
+version from above, in the directory that holds `FaultHex`:
 
 ```bash
 cd FaultHex/examples/integration/go
-go test -count=1 -run TestRepeatedFillIsBookedOnce -v .                 # ok, exit code 0
-DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .  # FAIL, exit code 1
+go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
+DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 ```
 
+The first test passes, exit code 0. The second fails, exit code 1, as it should:
 `DOUBLE_COUNT=1` switches on a defect in the example application: it books the repeat as
 another trade. Both times the broker's run is a PASS with 100 executed at 100.6. The
 second time the application has 140 at 100.428571, and the test shows the two books side
@@ -299,6 +326,11 @@ by side, with the directory of the evidence.
 [Application replay](https://github.com/MarvinParanoid/FaultHex/blob/main/docs/application-replay.md)
 explains it step by step. The `demo duplicate` of [step 2](#2-first-run) is another
 experiment, inside FaultHex, with 80 instead of 40.
+
+The test uses `examples/integration/scenarios/duplicate-partial-fill.json`, which takes
+any buy order for 100 and waits for the client's Logout. The archive has another file of
+that name, `$FAULTHEX_EXAMPLES/scenarios/duplicate-partial-fill.json`: it wants a limit
+order at 101.00, and the broker logs out.
 
 ### Test your client's cancel behaviour
 
@@ -366,12 +398,12 @@ quantity: see [scenarios.md](scenarios.md#examples). The reference is
 
 ## 6. Read the result
 
-| Exit | Verdict | Meaning for `serve` |
+| Exit | Verdict | Meaning for `serve` with a scenario |
 |---|---|---|
 | 0 | PASS | the broker did its whole part, and your client sent every request the scenario expects |
 | 1 | FAIL | a rule was broken, with proof. In a scenario: the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or a rule of the broker's own book broke |
-| 2 | ERROR | no verdict: the scenario did not finish, or evidence is missing. A lost connection or a Logout while the broker waits for a request is an ERROR too |
-| 64 | usage | the command line, a file or the output directory is unusable; nothing ran |
+| 2 | ERROR | no verdict: the scenario did not finish, or evidence is missing. A lost connection or a Logout while the broker waits for a request is an ERROR too. So is a scenario file that cannot be read |
+| 64 | usage | the command line, the configuration, the scenario's content or the output directory is unusable; nothing ran |
 
 **ERROR does not mean that FaultHex is broken.** When a client sends an order the
 scenario does not expect, the scenario cannot finish, and that is an ERROR too.
@@ -385,15 +417,17 @@ What happened:
     script o1: OrderQty (38) expected 100, observed 7
 ```
 
-More detail is in `summary.json`: `unmatched_orders` for such an order, `session` →
-`session_rejects` for a message the FIX engine refused, `session` → `sequence` for a
-refused Logon.
+The number in parentheses is the FIX tag. More detail is in `summary.json`:
+`unmatched_orders` for such an order, `session` → `session_rejects` for a message the
+FIX engine refused, `session` → `sequence` for a refused Logon.
 
 **PASS is about the broker, and about the requests the scenario expects.** It
 does not prove that your client received, processed or booked every report
 correctly. `summary.json` has
 `external_business.status: not_evaluated`: what your application did with the
-reports happened in your process. Only your test can check that.
+reports happened in your process. Only your test can check that. A client that books a
+[repeated fill](#reproduce-a-repeated-fill) twice still gets a PASS from `serve`:
+compare its position with `broker_state.json`.
 
 The run directory, `serve-001` above, holds:
 
@@ -403,24 +437,46 @@ The run directory, `serve-001` above, holds:
 | `events.jsonl` | every event, in order |
 | `broker_state.json` | the broker's book at the end: quantities, AvgPx, trades, versions of a replaced order, OrderCancelRejects ([fields](scenarios.md#the-brokers-book-broker_statejson)) |
 | `ready.json` | the address, port and CompIDs, written when the broker listened |
-| `manifest.json` | what was run, with version and dependency pins |
+| `manifest.json` | what was run, with version and dependency pins. It does not name the commit: to keep that, save the output of `--version` too |
 | `quickfix/log/` | the FIX messages and the FIX engine's own log |
 
 `quickfix/` holds **the exact FIX messages exchanged, every field as sent**. Use
 synthetic data only.
 
+### Exit codes by command
+
+0 is success and 1 is a FAIL. 2 and 64 depend on the command:
+
+| Situation | `demo` | `serve` | `scenario validate` |
+|---|---|---|---|
+| the command line is wrong | 64 | 64 | 64 |
+| the configuration (`--config`) cannot be read, or is not valid | – | 64 | 64 |
+| the scenario file cannot be read | – | **2** | **2** |
+| the scenario is not valid | – | 64 | 64 |
+| `--out` exists and is not empty | 64 | 64 | – |
+| the `--out` directory cannot be created | **2** | **64** | – |
+| `share/faulthex/FIX44.xml` is missing | 2 | 2 | 0, not needed |
+| the port is in use | – | 2 | – |
+| no Logon in time | – | 2 | – |
+| stopped with Ctrl+C | 130, without a result | 2 | – |
+
+`scenario validate` gives 0 for a valid file, also when it prints warnings, and never 1.
+
 ## 7. Troubleshooting
 
 | Symptom | Possible cause | What to do |
 |---|---|---|
+| The shell says `not found`, `no such file or directory` or `required file not found`, and exit code 127, but the file `bin/faulthex` is there | the system has no glibc: Alpine and other systems with musl | the archive cannot run there. `ldd --version` names the C library of a system. Use a distribution with glibc 2.28 or newer ([tested ones](#path-a-from-an-archive)) |
+| `GLIBC_2.… not found` | glibc is older than 2.28 | use a newer distribution |
+| `error while loading shared libraries: libstdc++.so.6` or `libgcc_s.so.1` | a minimal system or container without them | install the distribution's packages for libstdc++ and libgcc |
 | Your client: connection refused | the broker is not running yet, has already ended, or listens on another port | connect after the line `Listening:`; compare the port. One run takes one session and then ends |
 | `cannot listen on 127.0.0.1:PORT` | the port is in use, perhaps by an earlier broker that still waits | stop that one, choose another `listen_port`, or use 0 for any free port, as the helpers do |
-| exit 64, `already exists and is not empty` | `--out` names an earlier run; results are never overwritten | choose a new directory |
+| exit 64, `already exists and is not empty` | `--out` names an earlier run; results are never overwritten. `demo` prints its whole usage after that line | choose a new directory |
 | `logon_timeout` | **no session was established in time.** The connection may be missing, but the FIX engine may also have refused a Logon by itself, before FaultHex could see it: for unknown CompIDs, another BeginString, or a SendingTime that is malformed or far from this machine's clock | the lines under `What happened:` say what was expected and which identifiers differ, if a message arrived. Compare host, port, BeginString and CompIDs (your Sender is the broker's target), then read `quickfix/log/GLOBAL.event.current.log` and your client's log |
-| `Session not found` in that log | the CompIDs or BeginString do not match; often Sender and Target are swapped | see the table in [step 4](#4-connect-your-fix-client) |
+| `Session not found` in that log | the CompIDs or BeginString do not match; often Sender and Target are swapped. The broker does not answer such a Logon | the line in the log names the session it received; compare with the table in [step 4](#4-connect-your-fix-client) |
 | `logon_rejected`, `MsgSeqNum N does not match the expected 1` | your client continues an earlier session from its message store | clear the store, or reset on Logon with `ResetSeqNumFlag=Y` and MsgSeqNum 1 |
 | The order is rejected with `no_matching_script` | quantity, side, type, symbol, price or TimeInForce differs from the scenario's `match`, or the script has already taken an order | the lines under `What happened:` name the field: see [step 6](#6-read-the-result). Correct the client or the scenario |
-| The run waits long after a wrong order | by default the broker rejects the order and goes on waiting for the right one | set `"unmatched_orders": "end_run"` in the scenario |
+| The run waits long after a wrong order | by default the broker rejects the order and goes on waiting for the right one | set `"unmatched_orders": "end_run"` in the scenario, and [shorter limits](#4-connect-your-fix-client) |
 | The order is rejected with `unsupported_price` | the price has more than two decimals that are not zero: `100.005` is refused; `100.0000` is the same as `100.00` | send prices with at most two significant decimals. FIX engines often have a setting or a parameter for the scale |
 | FAIL, `client_expectation` | the broker did not receive the cancel or replace the scenario expects in time, received another one, or received it before the report it should react to | the lines under `Client expectations:` name the step, what was expected and what came; see [Test your client's cancel behaviour](#test-your-clients-cancel-behaviour) |
 | Your client gets a session Reject (`35=3`) | the message fails the FIX 4.4 dictionary: a missing required field such as `TransactTime`, or an undefined value | the reason is in `Text` and in `quickfix/log/` |
@@ -434,38 +490,18 @@ All refusals of a Logon are listed in
 
 ## Windows (PowerShell)
 
-The same steps. Keep one PowerShell window open: the variables live in it.
+The same steps, with a program you build yourself. Keep one PowerShell window open: the
+variables live in it.
 
 ### Get the program on Windows
 
-**From an archive.** The ZIP is for x64 Windows. Windows PowerShell 5.1 or PowerShell 7
-is enough; Visual Studio, a Visual C++ Redistributable, .NET, Go and Python are not
-needed to run the program. It is not signed, so Windows SmartScreen may warn before it
-runs. Check its sum first, as below, and leave your protection software on. It is tested
-on Windows Server 2025; Windows 10 and 11 have not been tested yet. Paths can have any
-letters from Windows 10 version 1903 on; keep them below about 260 characters.
+Version 0.2.0-alpha.1 has no archive for Windows. Build it from source, on x64. CI
+builds and tests it on Windows Server 2025; Windows 10 and 11 have not been tested yet.
+Keep paths below about 260 characters.
 
-In the directory with the ZIP from the version's page under
-[Releases](https://github.com/MarvinParanoid/FaultHex/releases) and its `SHA256SUMS`:
-
-```powershell
-$Zip = 'faulthex-0.2.0-alpha.1-windows-x86_64.zip'
-$Expected = (Select-String -LiteralPath SHA256SUMS -SimpleMatch "  $Zip").Line.Split(' ')[0]
-(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -eq $Expected
-```
-
-`True` means the archive is intact. On `False`, do not use the file.
-
-```powershell
-Expand-Archive -LiteralPath $Zip -DestinationPath .
-$Kit = (Resolve-Path 'faulthex-0.2.0-alpha.1').Path
-$env:FAULTHEX_BIN = Join-Path $Kit 'bin\faulthex.exe'
-$Examples = Join-Path $Kit 'share\doc\faulthex\examples'
-```
-
-**Build from source.** You need Visual Studio 2022 17.14 or newer with the C++ x64
-tools, and Git. Open the *x64 Native Tools Command Prompt*, start `powershell` in
-it, and run, in the directory where the sources should go:
+You need Visual Studio 2022 17.14 or newer with the C++ x64 tools, and Git. Open the
+*x64 Native Tools Command Prompt*, start `powershell` in it, and run, in the directory
+where the sources should go:
 
 ```powershell
 git clone https://github.com/MarvinParanoid/FaultHex.git
@@ -526,14 +562,11 @@ $Broker.WaitForExit()
 "exit=$($Broker.ExitCode)"
 ```
 
-[The repeated fill](#reproduce-a-repeated-fill) needs Git and Go on Windows too, and is
-tested on Linux only:
+[The repeated fill](#reproduce-a-repeated-fill) needs Go on Windows too, and is tested
+on Linux only. In the `FaultHex` directory you built:
 
 ```powershell
-$Revision = (& $env:FAULTHEX_BIN --version | Select-String '^  revision +(\S+)').Matches[0].Groups[1].Value
-git clone https://github.com/MarvinParanoid/FaultHex.git
-git -C FaultHex checkout $Revision
-Set-Location FaultHex\examples\integration\go
+Set-Location examples\integration\go
 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 $env:DOUBLE_COUNT = '1'
 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .

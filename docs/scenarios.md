@@ -17,12 +17,15 @@ A scenario run takes two files: a configuration whose profile is
 `scenario`, and the scenario itself.
 
 ```sh
-faulthex scenario validate new-partial-filled.json --config serve-scenario.json
-faulthex serve --config serve-scenario.json --scenario new-partial-filled.json --out run1
+"$FAULTHEX_BIN" scenario validate "$FAULTHEX_EXAMPLES/scenarios/new-partial-filled.json" \
+  --config "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json"
+"$FAULTHEX_BIN" serve --config "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json" \
+  --scenario "$FAULTHEX_EXAMPLES/scenarios/new-partial-filled.json" --out run1
 ```
 
-`faulthex` stands for the program you [built](quickstart.md#1-get-the-program);
-from another directory, use its path and the files' paths. In an automated test
+`FAULTHEX_BIN` and `FAULTHEX_EXAMPLES` name the program and its example files, from the
+archive or from your build: see [quickstart.md](quickstart.md#1-get-the-program).
+`serve` then waits for your FIX client. In an automated test
 a helper starts it for you: see
 [quickstart.md](quickstart.md#5-write-an-automated-test).
 
@@ -44,9 +47,10 @@ three timeouts:
 anything. With `--config` it also checks the timeouts. Every problem is
 reported with its JSON path, for example
 `$.orders[0].steps[2].trade.qty: error: trades add up to 120, above the
-matched order qty 100`. Exit codes: 0 valid (warnings may be printed), 2 a
-file cannot be read, 64 invalid. `faulthex serve --scenario` runs the same
-validation before it listens.
+matched order qty 100`. Exit codes: 0 valid (warnings may be printed), 2 the
+scenario file cannot be read, 64 the scenario is invalid, or the configuration is
+invalid or cannot be read. `faulthex serve --scenario` runs the same validation before
+it listens, with the same exit codes.
 
 ## Examples
 
@@ -96,6 +100,12 @@ Two more send a report again ([Repeating a report](#repeating-a-report)):
 | `stale-cancel-reject-then-client-cancel.json` | refuses a cancel, sends the refusal again while your replace is pending, confirms the replace, waits for a cancel | a limit buy, a cancel, a replace to 101.00, a cancel | your last cancel names the replace in OrigClOrdID (41) |
 
 The files' own `description` gives the quantities and prices.
+
+The repository has a second `duplicate-partial-fill.json`, in
+`examples/integration/scenarios/`. The Go and Python example tests use that one. It
+takes any buy order for 100 and waits for your Logout; the one above, in
+`examples/scenarios/`, takes only a limit order at 101.00, pauses 200 ms before each of
+the last two reports, and the broker logs out.
 
 There is no example file for an expiry; the step is
 [`{ "expire": {} }`](#steps), in the place of `cancel`.
@@ -828,6 +838,8 @@ fill, MsgSeqNum 3) sent as MsgSeqNum 4 under the same ExecID:
 - A run that ends before a repeat it should have sent (an `on_unexpected:
   end_run` policy, a timeout, a disconnect) is never a PASS.
 - A BusinessMessageReject of a repeat is a warning, as for any other report.
+- **A PASS does not say how your application booked the repeat.** A client that books
+  it twice gets the same PASS. Compare its position with `broker_state.json`.
 
 ### Examples
 
@@ -916,7 +928,8 @@ A scenario run reports, as every serve run does:
 
 FAIL means a violation was proven: by the broker, or by your application.
 ERROR means the run could not establish a verdict. Exit codes: 0 PASS,
-1 FAIL, 2 ERROR, 64 usage.
+1 FAIL, 2 ERROR, 64 usage; details in
+[exit codes by command](quickstart.md#exit-codes-by-command).
 - **External business verdict**: always NOT EVALUATED. serve sees what it
   sent, not what your application did with it.
 

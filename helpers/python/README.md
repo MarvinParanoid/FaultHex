@@ -1,7 +1,8 @@
 # FaultHex in Python tests
 
-1. [Build FaultHex](../../docs/quickstart.md#1-get-the-program) and set
-   `FAULTHEX_BIN` to the absolute path of the binary.
+1. [Download or build FaultHex](../../docs/quickstart.md#1-get-the-program) and set
+   `FAULTHEX_BIN` to the absolute path of the program. The published Linux archive is
+   enough; you need no C++ compiler.
 2. Copy [faulthex.py](faulthex.py) and [pytest_faulthex.py](pytest_faulthex.py)
    next to your top `conftest.py`, and add to it:
 

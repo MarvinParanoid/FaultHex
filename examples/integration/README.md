@@ -4,15 +4,25 @@ Two small applications and their tests: [go](go) uses QuickFIX/Go, [python](pyth
 uses asyncfix. Both use the scenarios in [scenarios](scenarios) and the
 [helpers](../../helpers).
 
-[Build FaultHex](../../docs/quickstart.md#1-get-the-program) first, and set
-`FAULTHEX_BIN` to the absolute path of the binary. Then, from the top directory of
-the repository:
+[Download or build FaultHex](../../docs/quickstart.md#1-get-the-program) first, and set
+`FAULTHEX_BIN` to the absolute path of the program. The published Linux archive is
+enough; you need no C++ compiler. These projects are not in the archive. Get those of
+the same version:
 
 ```bash
-# Go 1.23+
-(cd examples/integration/go && go test -count=1 ./...)
+git clone --branch v0.2.0-alpha.1 https://github.com/MarvinParanoid/FaultHex.git
+cd FaultHex
+```
 
-# Python 3.11+
+Then, from that directory, with Go 1.23 or later:
+
+```bash
+(cd examples/integration/go && go test -count=1 ./...)
+```
+
+and with Python 3.11 or later:
+
+```bash
 python3 -m venv ~/faulthex-venv
 ~/faulthex-venv/bin/python -m pip install -r examples/integration/python/requirements.txt
 (cd examples/integration/python && ~/faulthex-venv/bin/python -m pytest)
@@ -43,7 +53,8 @@ The `acceptance` files check what a failing test prints, also when the applicati
 loses an execution, invents one, or keeps a replaced ClOrdID while the broker's
 verdict is PASS.
 
-`repeat_test.go` receives the same fill twice (`scenarios/duplicate-partial-fill.json`):
+`repeat_test.go` receives the same fill twice (`scenarios/duplicate-partial-fill.json`
+here, not the file of that name in `examples/scenarios`):
 the application books it once, by its ExecID. Run it with `DOUBLE_COUNT=1` to see an
 application that books it twice fail the test while the broker's run passes; see
 [Application replay](../../docs/application-replay.md).

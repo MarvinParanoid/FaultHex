@@ -4,9 +4,19 @@ All notable changes to FaultHex. Versions follow `MAJOR.MINOR.PATCH` with an
 optional prerelease suffix; while the major version is 0, any release may
 change interfaces.
 
-## [0.2.0-alpha.1] - Unreleased
+## [Unreleased]
 
-Prerelease. Not yet published; the date is set when it is.
+### Changed
+
+- **The documentation begins with the published Linux archive.** README, quickstart
+  and the guides of the test helpers use it instead of a build from source, and the
+  quickstart lists the exit codes of each command. The program is unchanged.
+
+## [0.2.0-alpha.1] - 2026-12-30
+
+Prerelease, [published on GitHub](https://github.com/MarvinParanoid/FaultHex/releases/tag/v0.2.0-alpha.1)
+with a ready-to-run archive for Linux x86-64. There is no archive for Windows; the
+sources build there.
 
 ### Added
 
@@ -172,8 +182,8 @@ Prerelease. Not yet published; the date is set when it is.
   built by `cmake/FaultHexPackage.cmake` from a Release build, with a README
   of their own, the licence texts of every component in the binary
   (`THIRD_PARTY_NOTICES.md`), and a `BUILD-INFO.txt` that names the source
-  revision and the toolchain. One `SHA256SUMS` covers the archives of both
-  platforms. `docs/building.md` says what is reproducible about them.
+  revision and the toolchain. This release publishes the Linux one, and its
+  `SHA256SUMS` has that one line. `docs/building.md` says what is reproducible about them.
 - `docs/quickstart.md`, `docs/architecture.md`, `docs/building.md`,
   `docs/order-model.md`.
 
@@ -321,5 +331,6 @@ a one-shot fault, independent broker and client ledgers, three experiments
 control), and PASS / FAIL / ERROR verdicts backed by a journal. Linux x86_64
 only. See `docs/release-notes-v0.1.0-alpha.1.md`.
 
-[0.2.0-alpha.1]: https://github.com/MarvinParanoid/FaultHex/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/MarvinParanoid/FaultHex/compare/v0.2.0-alpha.1...HEAD
+[0.2.0-alpha.1]: https://github.com/MarvinParanoid/FaultHex/compare/v0.1.0-alpha.1...v0.2.0-alpha.1
 [0.1.0-alpha.1]: https://github.com/MarvinParanoid/FaultHex/tree/v0.1.0-alpha.1

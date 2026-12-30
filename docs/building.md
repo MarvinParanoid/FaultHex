@@ -333,8 +333,8 @@ endings on every platform:
 
 - **Of one kit.** The packaging script writes `<archive>.sha256`, and a
   `SHA256SUMS` with the same line, for the archive it has just made.
-- **Of a release.** One `SHA256SUMS` lists the Linux and the Windows archive.
-  The `checksums` job of `.github/workflows/kits.yml` makes it from the two
+- **Of a release.** One `SHA256SUMS` lists every archive that is published. That of
+  0.2.0-alpha.1 has one line, for Linux. The `checksums` job of `.github/workflows/kits.yml` makes one for both
   kits of the same run. By hand, with both archives and their `.sha256` files
   in one directory and nothing else there:
 
@@ -354,7 +354,7 @@ endings on every platform:
   ```
 
   Do not add `--ignore-missing` here: it would hide a missing archive. It is
-  for a user who downloaded only one.
+  for a user who downloaded only one of several.
 
 A matching sum shows that a file is the one the sum was made from. It is not a
 signature; the kits are not signed.

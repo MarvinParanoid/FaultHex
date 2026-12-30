@@ -32,24 +32,22 @@ and replace for automated tests, start with [quickstart.md](quickstart.md) and
 
 ## Quick start
 
-From a build:
+`FAULTHEX_BIN` and `FAULTHEX_EXAMPLES` name the program and its example files, from
+the archive or from your build: [quickstart.md](quickstart.md#1-get-the-program) sets
+them.
 
 ```bash
-./build/user-release/src/faulthex serve \
-  --config examples/serve/new-then-fill.json \
+"$FAULTHEX_BIN" serve \
+  --config "$FAULTHEX_EXAMPLES/serve/new-then-fill.json" \
   --out runs/serve-001
 ```
 
-From an installed kit (`cmake --install … --component faulthex --prefix <dir>`):
+`serve` is the broker only, so this needs a FIX 4.4 initiator of yours. The archive has
+none; the [example projects](https://github.com/MarvinParanoid/FaultHex/blob/main/examples/integration/README.md)
+have two small ones.
 
-```bash
-<dir>/bin/faulthex serve \
-  --config <dir>/share/doc/faulthex/examples/serve/new-then-fill.json \
-  --out runs/serve-001
-```
-
-On Windows the binary is `faulthex.exe`, and both commands work the same way
-from `cmd.exe` or PowerShell.
+On Windows the binary is `faulthex.exe`; the commands for PowerShell are in
+[quickstart.md](quickstart.md#run-it-on-windows).
 
 The terminal then reads:
 
@@ -687,8 +685,12 @@ EVALUATED.
 |------|------------------|---------|
 | 0 | PASS | the simulator completed its profile |
 | 1 | FAIL | the initiator violated the profile or the protocol: an incompatible order, a second order, an application message in `session-only`, a reject |
-| 2 | ERROR | no verdict: cannot listen, a timeout, a refused Logon, a first order of unconfirmed origin, a connection lost before both reports were sent, an internal or artifact failure |
-| 64 | — | the command line, the configuration or the output directory is unusable; nothing listened |
+| 2 | ERROR | no verdict: cannot listen, a timeout, a refused Logon, a first order of unconfirmed origin, a connection lost before both reports were sent, an internal or artifact failure. In the `scenario` profile also a scenario file that cannot be read; then nothing listened |
+| 64 | — | the command line, the configuration, the scenario's content or the output directory is unusable; nothing listened |
+
+The other commands use the same numbers with small differences, for an `--out` directory
+that cannot be created for example:
+[exit codes by command](quickstart.md#exit-codes-by-command).
 
 ERROR outranks FAIL: when evidence is missing, the run gives no verdict at
 all.

@@ -32,8 +32,11 @@ for 4000.00 + 4000.00 + 6060.00 = 14060.00, an average of **100.428571**. The
 quantity is wrong. So is the price, because the repeated trade was cheaper than
 the last one.
 
-The scenario is a two-part fill with one more step
-([duplicate-partial-fill.json](../examples/integration/scenarios/duplicate-partial-fill.json)):
+The scenario is a two-part fill with one more step,
+[examples/integration/scenarios/duplicate-partial-fill.json](../examples/integration/scenarios/duplicate-partial-fill.json).
+The archive has another file of that name,
+[examples/scenarios/duplicate-partial-fill.json](../examples/scenarios/duplicate-partial-fill.json),
+for a limit order at 101.00; this page does not use it.
 
 ```json
 "steps": [
@@ -47,12 +50,13 @@ The scenario is a two-part fill with one more step
 ## Run the example
 
 The [Go example](../examples/integration/go) is a small QuickFIX/Go
-application. Its tests use the [Go helper](../helpers/go/README.md). You need Go
-1.23 or later, and `FAULTHEX_BIN` set to the FaultHex binary
-([Install](../README.md#install)). From the top directory of the repository:
+application. Its tests use the [Go helper](../helpers/go/README.md). You need Git, Go
+1.23 or later, and `FAULTHEX_BIN` set to the FaultHex binary; the
+[published archive](../README.md#install) will do:
 
 ```bash
-cd examples/integration/go
+git clone --branch v0.2.0-alpha.1 https://github.com/MarvinParanoid/FaultHex.git
+cd FaultHex/examples/integration/go
 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .
 ```
 
@@ -124,7 +128,9 @@ fails because the application's books do not match what the broker executed; the
 rows marked `*` differ, and the repeated `A1 40@100.00` shows where the extra 40
 came from. FaultHex did not detect the double count. The test did, by comparing the
 two. The defect is in this example application, switched on by `DOUBLE_COUNT=1`;
-it is not a defect of QuickFIX/Go. `go test ./...`
+it is not a defect of QuickFIX/Go. (`faulthex demo duplicate --client buggy` is another
+experiment: there the client is FaultHex's own, it books 80 instead of 40, and FaultHex
+itself says FAIL.) `go test ./...`
 without `DOUBLE_COUNT` runs this test with the others, and it passes.
 
 The test ([repeat_test.go](../examples/integration/go/repeat_test.go)) does
