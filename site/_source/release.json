@@ -1,0 +1,23 @@
+{
+  "published": true,
+  "version": "0.2.0-alpha.1",
+  "tag": "v0.2.0-alpha.1",
+  "revision": "daef1aee098c1e14b15891c4e8a024b1dad4ba4c",
+  "repository": "https://github.com/MarvinParanoid/FaultHex",
+  "directory": "faulthex-0.2.0-alpha.1",
+  "checksums": "SHA256SUMS",
+  "go": "1.23",
+  "linux": {
+    "archive": "faulthex-0.2.0-alpha.1-linux-x86_64.tar.gz",
+    "bytes": 1960115,
+    "sha256": "ababdc235a71ce783b98bfc27b384742ae3c9cd90c836abd643b5dbf4e27c555",
+    "tested": "Tested on AlmaLinux 8, Ubuntu 22.04 and 24.04, Debian 12 and 13, and Arch Linux."
+  },
+  "windows": {
+    "available": false,
+    "archive": "faulthex-0.2.0-alpha.1-windows-x86_64.zip",
+    "bytes": 1325221,
+    "sha256": "0b7e85d01eecd7a1c4b28cde091dd4f6e04956642ca6ceea56baeea27db55c3a",
+    "tested": "Tested on Windows Server 2025; not yet on Windows 10 or 11."
+  }
+}

@@ -1,0 +1,57 @@
+# The landing page, https://marvinparanoid.github.io/FaultHex/
+#
+# Builds the static page from site/ and deploys it. It does not build
+# FaultHex and does not touch releases. Only main is deployed: a run started
+# by hand on another branch or tag skips both jobs.
+#
+# Settings > Pages > Build and deployment > Source must be "GitHub Actions".
+
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: site
+      - name: Build the page
+        run: |
+          python3 site/_source/build.py --check
+          grep -q '"published": true' site/_source/release.json
+          python3 site/_source/build.py --out _site
+          find _site -type f | sort
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

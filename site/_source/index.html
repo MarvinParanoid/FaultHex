@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaultHex: a scriptable FIX 4.4 broker for testing trading applications</title>
+<meta name="description" content="FaultHex plays the broker in your integration tests. Script partial fills, repeated reports and refused cancels in JSON over a real FIX 4.4 session. FaultHex checks what your client sends; your test checks what it booked. Open source, alpha.">
+<link rel="canonical" href="https://marvinparanoid.github.io/FaultHex/">
+<meta name="theme-color" content="#101012">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="FaultHex">
+<meta property="og:title" content="Your broker filled 100 shares. Your system booked 140.">
+<meta property="og:description" content="FaultHex is a scriptable FIX 4.4 broker for testing trading applications. FaultHex checks what your client sends; your test checks what it booked.">
+<meta property="og:url" content="https://marvinparanoid.github.io/FaultHex/">
+<meta property="og:image" content="https://marvinparanoid.github.io/FaultHex/assets/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Two stacks of plates: the broker holds 100 shares, the application holds 140.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Your broker filled 100 shares. Your system booked 140.">
+<meta name="twitter:description" content="A scriptable FIX 4.4 broker for testing trading applications. Open source, alpha.">
+<meta name="twitter:image" content="https://marvinparanoid.github.io/FaultHex/assets/og-image.png">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<!--#if preview--><aside class="preview" aria-label="Preview"><b>Preview.</b> {{version}} is not released yet, so the download links do not work.</aside>
+<!--#endif--><a class="skip" href="#main">Skip to content</a>
+<svg class="defs" aria-hidden="true" focusable="false"><defs>
+<symbol id="mark" viewBox="0 0 36 40"><path fill="#ff6939" d="M18 0 36 10v7L18 7 6 14v13l9 5v8L0 31V10zM10 16l8-5 14 8-7 4-7-4-8 5zM20 30l16-9v10L20 40z"/></symbol>
+</defs></svg>
+
+<header class="top wrap">
+  <a class="logo" href="#main" aria-label="FaultHex, top of the page"><svg aria-hidden="true"><use href="#mark"/></svg>FaultHex</a>
+  <nav aria-label="Main">
+    <a href="#demo">Demo</a>
+    <a href="#findings">Findings</a>
+    <a href="#how">How it works</a>
+    <a href="{{docs}}/README.md#documentation">Docs</a>
+  </nav>
+  <a class="btn small" href="{{repo}}">GitHub</a>
+</header>
+
+<main id="main">
+
+<section class="hero wrap">
+  <div class="pitch">
+    <p class="kind">Scriptable FIX 4.4 broker for testing trading applications</p>
+    <h1>Your broker filled 100 shares. Your system booked&nbsp;<em>140.</em></h1>
+    <p class="lead">FaultHex plays the broker in your integration tests: partial fills, repeated reports, refused cancels, scripted in JSON over a real FIX 4.4 session. It checks what your client sends. Your test checks what it booked.</p>
+    <div class="actions">
+      <a class="btn primary" href="#download">Download FaultHex</a>
+      <a class="btn" href="#demo">Try the demo</a>
+    </div>
+    <p class="meta">Alpha release {{version}} for Linux<!--#if windows--> and Windows<!--#endif-->, x86-64. The first run needs no compiler, no code and no FIX client. Open source, Apache 2.0.</p>
+  </div>
+  <figure class="stacks">
+    <svg viewBox="0 0 560 420" role="img" aria-labelledby="stacks-title">
+      <title id="stacks-title">The broker holds 100 shares. The application holds 140, because one fill of 40 was booked twice.</title>
+      <defs>
+        <pattern id="grid" patternUnits="userSpaceOnUse" width="72" height="36"><path d="M0 18 36 0 72 18 36 36Z" fill="none" stroke="#96959e" stroke-opacity=".25" stroke-width=".8"/></pattern>
+        <radialGradient id="fade"><stop stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+        <mask id="floor"><ellipse cx="280" cy="292" rx="300" ry="140" fill="url(#fade)"/></mask>
+        <linearGradient id="top" x2="1" y2="1"><stop stop-color="#fffef3"/><stop offset="1" stop-color="#b0afb3"/></linearGradient>
+        <linearGradient id="side"><stop stop-color="#838288"/><stop offset=".49" stop-color="#d0cfcf"/><stop offset=".5" stop-color="#77767e"/><stop offset="1" stop-color="#414147"/></linearGradient>
+        <linearGradient id="htop" x2="1" y2="1"><stop stop-color="#ffab70"/><stop offset=".6" stop-color="#ff6733"/><stop offset="1" stop-color="#ff481a"/></linearGradient>
+        <linearGradient id="hside"><stop stop-color="#f84b10"/><stop offset=".49" stop-color="#ff854d"/><stop offset=".5" stop-color="#e83e0d"/><stop offset="1" stop-color="#9d240b"/></linearGradient>
+        <g id="plate"><path d="M-91 0v15L0 61l91-46V0" fill="url(#side)" stroke="#141418" stroke-width="2"/><path d="M-90 0 0-45 90 0 0 45Z" fill="url(#top)" stroke="#f8f6f1" stroke-width="1.5"/><path d="M-76 0 0-38 76 0 0 38Z" stroke="#929095" fill="none"/></g>
+        <g id="hot"><path d="M-91 0v15L0 61l91-46V0" fill="url(#hside)" stroke="#411c10" stroke-width="2"/><path d="M-90 0 0-45 90 0 0 45Z" fill="url(#htop)" stroke="#ffb687" stroke-width="1.6"/><path d="M-76 0 0-38 76 0 0 38Z" stroke="#ffbc91" fill="none"/></g>
+        <g id="stack"><path d="M-107 17 0-37 107 17 0 71Z" fill="#121215" stroke="#696871" stroke-dasharray="4 4"/><use href="#plate"/><use href="#plate" y="-22"/><use href="#plate" y="-44"/><use href="#plate" y="-66"/><use href="#plate" y="-88"/></g>
+      </defs>
+      <rect width="560" height="420" fill="url(#grid)" mask="url(#floor)"/>
+      <use href="#stack" x="140" y="258"/><use href="#stack" x="390" y="258"/>
+      <g class="extra"><use href="#hot" x="390" y="133"/><use href="#hot" x="390" y="111"/></g>
+      <g class="callout"><path d="M344 88 316 60H176" stroke="#ff6939" fill="none"/><circle cx="344" cy="88" r="3" fill="#fff"/>
+        <text class="t-plus" x="176" y="48">+40</text><text class="t-note" x="228" y="47">same ExecID</text></g>
+      <g class="t-name" text-anchor="middle"><text x="140" y="354">Broker</text><text x="390" y="354">Your application</text></g>
+      <g class="t-num" text-anchor="middle"><text x="140" y="402">100</text><text class="wrong" x="390" y="402">140</text></g>
+    </svg>
+  </figure>
+</section>
+
+<section class="wrap block" id="demo" aria-labelledby="demo-h">
+  <span id="demo-fill"></span><span id="demo-cancel"></span>
+  <h2 id="demo-h">Break it, then fix it</h2>
+  <p class="sub">Two switches: what the broker does, and how the application handles it.</p>
+
+  <div class="demo" id="demo-app">
+    <p class="sim"><b>Browser simulation.</b> A small model in this page; FaultHex itself is not running.</p>
+    <div class="demo-top">
+      <div role="tablist" aria-label="Example">
+        <button role="tab" id="tab-fill" data-case="fill" aria-selected="true" aria-controls="demo-panel">Duplicate fill<small>Your test catches it</small></button>
+        <button role="tab" id="tab-cancel" data-case="cancel" aria-selected="false" aria-controls="demo-panel" tabindex="-1">Cancel reject<small>FaultHex catches it</small></button>
+      </div>
+    </div>
+    <div class="nojs">
+      <p>The switches need JavaScript. Below is <b>Duplicate fill</b> with the repeat on and no ExecID check.</p>
+      <p><b>Cancel reject</b>, in words: the broker reports Pending Cancel and then refuses the cancel. A client that took Pending Cancel for accepted never sends a second cancel, and FaultHex, told by the scenario to expect one, fails the run after waiting 5000 ms. With a client that keeps order A until Canceled, the second cancel names A and the run passes.</p>
+    </div>
+
+    <div class="demo-body" role="tabpanel" id="demo-panel" data-el="panel" aria-labelledby="tab-fill">
+      <div class="controls">
+        <p class="expected" data-el="expected">The broker executes 40, then 60.</p>
+        <p class="grp">Broker</p>
+        <button class="switch" role="switch" aria-checked="true" data-el="fault"><span class="knob" aria-hidden="true"></span><span><b data-el="fault-label">Send the first fill twice</b><small data-el="fault-hint">The same report, with the same ExecID</small></span></button>
+        <p class="grp">Application</p>
+        <button class="switch" role="switch" aria-checked="false" data-el="careful"><span class="knob" aria-hidden="true"></span><span><b data-el="careful-label">Check ExecID before booking</b><small data-el="careful-hint">Skip an execution it already has</small></span></button>
+        <p class="note" data-el="note" hidden></p>
+        <div class="play">
+          <button class="btn small" data-el="run">Run again</button>
+          <button class="btn small" data-el="next">Next step</button>
+          <button class="btn small quiet" data-el="reset">Restore defaults</button>
+        </div>
+      </div>
+
+      <div class="stage">
+        <dl class="strip">
+          <div><dt><small>FaultHex</small><span data-el="l-broker">Broker scenario</span></dt><dd class="verdict pass" data-el="v-broker">PASS</dd></div>
+          <div><dt><small>Your test</small><span data-el="l-test">Application assertion</span></dt><dd class="verdict fail" data-el="v-test">FAIL</dd></div>
+        </dl>
+        <div class="heads" aria-hidden="true"><span>Broker</span><span>FIX messages</span><span data-el="head-app">Application</span></div>
+        <ol class="ladder" data-el="ladder" aria-label="Messages in order"><!--ladder--><li class="rung"><div class="side broker"><span class="who">Broker</span><strong>0</strong><span class="blocks" aria-hidden="true"><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><small>Order accepted</small></div><div class="msg in"><span class="arrow" role="img" aria-label="Broker to application">→</span><div><b>New</b><span class="fields"><span>MsgSeqNum <b>2</b></span> <span>ExecID <b>E-1</b></span></span></div></div><div class="side app"><span class="who">Application</span><strong>0</strong><span class="blocks" aria-hidden="true"><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><small>Order accepted</small></div></li><li class="rung"><div class="side broker"><span class="who">Broker</span><strong>40</strong><span class="blocks" aria-hidden="true"><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><small>Executed</small></div><div class="msg in"><span class="arrow" role="img" aria-label="Broker to application">→</span><div><b>Fill 40 @ 100.00</b><span class="fields"><span>MsgSeqNum <b>3</b></span> <span>ExecID <b>E-2</b></span></span></div></div><div class="side app"><span class="who">Application</span><strong>40</strong><span class="blocks" aria-hidden="true"><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><small>Booked</small></div></li><li class="rung hot"><div class="side broker"><span class="who">Broker</span><strong>40</strong><span class="blocks" aria-hidden="true"><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><small>No new execution</small></div><div class="msg in"><span class="arrow" role="img" aria-label="Broker to application">→</span><div><b>Fill 40 @ 100.00</b><em>Same ExecID</em><span class="fields"><span>MsgSeqNum <b>4</b></span> <span>ExecID <b>E-2</b></span></span></div></div><div class="side app bad"><span class="who">Application</span><strong>80</strong><span class="blocks" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="over"></i><i class="over"></i><i class=""></i><i class=""></i><i class=""></i></span><small>Booked again</small></div></li><li class="rung"><div class="side broker"><span class="who">Broker</span><strong>100</strong><span class="blocks" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i></span><small>Executed</small></div><div class="msg in"><span class="arrow" role="img" aria-label="Broker to application">→</span><div><b>Fill 60 @ 101.00</b><span class="fields"><span>MsgSeqNum <b>5</b></span> <span>ExecID <b>E-3</b></span></span></div></div><div class="side app bad"><span class="who">Application</span><strong>140</strong><span class="blocks" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="over"></i><i class="over"></i></span><small>Booked</small></div></li><!--/ladder--></ol>
+      </div>
+
+      <div class="code">
+      <details data-el="code" open>
+        <summary><span class="code-title">Scenario steps <span>(fragment)</span></span></summary>
+        <div class="code-top"><button class="link" data-el="copy">Copy full scenario file</button><span class="copy-msg" data-el="copy-msg" role="status"></span></div>
+        <pre tabindex="0" role="region" aria-label="Scenario steps, JSON"><code data-el="json"><!--json--><span class="ln">[</span><span class="ln">  { <i>"ack"</i>: {} },</span><span class="ln">  { <i>"trade"</i>: { <i>"qty"</i>: <b>"40"</b>, <i>"px"</i>: <b>"100.00"</b> },
+    <i>"label"</i>: <b>"fill1"</b> },</span><span class="ln hot">  { <i>"repeat_report"</i>: { <i>"step"</i>: <b>"fill1"</b> } },</span><span class="ln">  { <i>"trade"</i>: { <i>"qty"</i>: <b>"rest"</b>, <i>"px"</i>: <b>"101.00"</b> } }</span><span class="ln">]</span><!--/json--></code></pre>
+        <div class="manual" data-el="manual" hidden><label for="manual-json">The clipboard is not available here. Select and copy the file by hand:</label><textarea id="manual-json" readonly rows="8" data-el="manual-text"></textarea></div>
+      </details>
+      <details data-el="fix">
+        <summary>FIX message details</summary>
+        <p class="fixnote" data-el="fix-note">The repeat is the first report again: same ExecID (17), TransactTime (60) and body, under a new MsgSeqNum (34). PossResend (97) is absent unless the scenario adds <code>"poss_resend": true</code>. It is not a session resend: nobody asked for it with a ResendRequest, and PossDupFlag (43) is never set.</p>
+      </details>
+      </div>
+
+      <div class="outcome">
+        <section aria-labelledby="oc-b">
+          <h3 id="oc-b">What FaultHex checks</h3>
+          <p class="line"><span data-el="l-broker2">Broker scenario</span><span class="verdict pass" data-el="v-broker2">PASS</span></p>
+          <p data-el="why-broker">The broker sent every report in the scenario. FaultHex cannot see the application's position, so it stays PASS while the application is wrong. The FaultHex process exits 0.</p>
+          <pre class="diag" data-el="diag" hidden></pre>
+        </section>
+        <section aria-labelledby="oc-t">
+          <h3 id="oc-t">What your test checks</h3>
+          <p class="line"><span data-el="l-test2">Application assertion</span><span class="verdict fail" data-el="v-test2">FAIL</span></p>
+          <p data-el="why-test">Your test compared the application's position with the broker's book and found the bug. The test run (here <code>go test</code>) exits 1.</p>
+          <table>
+            <thead><tr><td></td><th scope="col">Broker's book</th><th scope="col" data-el="col-app">Application</th></tr></thead>
+            <tbody data-el="table"><!--table--><tr><th scope="row">Quantity</th><td>100</td><td class="bad">140</td></tr><tr><th scope="row">Average price</th><td>100.600000</td><td class="bad">100.428571</td></tr><tr><th scope="row">Executions</th><td>2</td><td class="bad">3</td></tr><tr><th scope="row">Notional</th><td>10060.00</td><td class="bad">14060.00</td></tr><!--/table--></tbody>
+          </table>
+          <p class="fine" data-el="table-note"></p>
+        </section>
+      </div>
+      <p class="onward">
+        <a class="btn small" data-el="to-other" href="#demo-cancel" data-goto="cancel">See FaultHex catch a missing cancel request&nbsp;→</a>
+        <a data-el="to-local" href="#repeat">Run the 100/140 test yourself</a>
+        <a href="#download">Download FaultHex</a>
+      </p>
+      <p class="sr" aria-live="polite" data-el="live"></p>
+    </div>
+  </div>
+</section>
+
+<section class="wrap block" id="download" aria-labelledby="download-h">
+  <span id="start"></span>
+  <h2 id="download-h">Download, extract, run your first scenario</h2>
+  <p class="sub">FaultHex itself needs no compiler, no Go and no Python. What else you need depends on what you want to do.</p>
+  <dl class="ways">
+    <div><dt><a href="#try">Try FaultHex</a></dt><dd>Only the archive</dd></div>
+    <div><dt><a href="#repeat">Reproduce the 100/140 bug</a></dt><dd>The archive, Git and Go {{go}}+</dd></div>
+    <div><dt><a href="#own">Test your own client</a></dt><dd>The archive and your FIX client</dd></div>
+  </dl>
+
+  <div class="start">
+    <div class="get">
+      <div>
+        <a class="btn primary" data-get="linux" href="{{release}}/{{linux.archive}}">Download for Linux</a>
+        <p class="file"><code>{{linux.archive}}</code> <span>{{linux.size}}</span></p>
+        <p class="fine">x86-64 with glibc 2.28 or newer, and the distribution's libstdc++ and libgcc. {{linux.tested}} Not for Alpine or ARM.</p>
+      </div>
+<!--#if windows-->
+      <div>
+        <a class="btn" data-get="windows" href="{{release}}/{{windows.archive}}">Download for Windows</a>
+        <p class="file"><code>{{windows.archive}}</code> <span>{{windows.size}}</span></p>
+        <p class="fine">x64; nothing else to install. {{windows.tested}} The program is not signed, so SmartScreen may warn.</p>
+      </div>
+<!--#endif-->
+      <details class="cmd">
+        <summary>Check the download</summary>
+        <p class="fine">The first commands compare the archive with this sum before they extract anything. A matching sum shows that the file is intact; it is not a signature.</p>
+        <p class="fine sum" data-os="linux">Linux, SHA-256 <code>{{linux.sha256}}</code></p>
+<!--#if windows-->
+        <p class="fine sum" data-os="windows">Windows, SHA-256 <code>{{windows.sha256}}</code></p>
+<!--#endif-->
+        <p class="fine"><a href="{{release}}/{{checksums}}">{{checksums}}</a> is there for separate checks and automation.</p>
+      </details>
+      <p class="fine"><b>This is an alpha:</b> formats may change. It is for local tests with synthetic data; it is not an exchange simulator and has no market data. <a href="{{docs}}/README.md#limitations">All limitations</a></p>
+      <p class="fine"><!--#if windows-->To compile it yourself, <a href="{{docs}}/docs/quickstart.md#path-b-build-from-source">build from source</a>.<!--#else-->The ready-to-run archive of this version is for Linux x86-64; on Windows, you can <a href="{{docs}}/docs/quickstart.md#get-the-program-on-windows">build from source</a>. On Linux you can <a href="{{docs}}/docs/quickstart.md#path-b-build-from-source">compile it yourself</a> too.<!--#endif--></p>
+    </div>
+
+    <div class="term" id="try">
+      <div class="term-top">
+        <h3>Try FaultHex</h3>
+<!--#if windows-->
+        <div class="os-switch" role="group" aria-label="Show commands for"><button data-pick="linux" aria-pressed="true">Linux</button><button data-pick="windows" aria-pressed="false">Windows</button></div>
+<!--#endif-->
+      </div>
+      <p class="term-h">Save the archive in a new, empty directory and open a terminal there.</p>
+      <h4 class="term-h">1. Check and extract</h4>
+      <div class="cmds" data-os="linux"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="Linux commands to check and extract the archive"><code><span class="cl">unset FAULTHEX_BIN</span><span class="cl">printf '%s  %s\n' {{linux.sha256}} {{linux.archive}} | sha256sum --check --strict &amp;&amp;</span><span class="cl">  mkdir {{dir}} &amp;&amp;</span><span class="cl">  tar -xzf {{linux.archive}} &amp;&amp;</span><span class="cl">  export FAULTHEX_BIN="$PWD/{{dir}}/bin/faulthex"</span></code></pre></div>
+<!--#if windows-->
+      <div class="cmds" data-os="windows"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="PowerShell commands to check and extract the archive"><code><span class="cl">$env:FAULTHEX_BIN = $Ok = $null</span><span class="cl">$Dir = '{{dir}}'</span><span class="cl">$Zip = "$Dir-windows-x86_64.zip"</span><span class="cl">$Ok = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -eq '{{windows.sha256}}'</span><span class="cl">if ($Ok -and -not (Test-Path -LiteralPath $Dir)) { Expand-Archive -LiteralPath $Zip -DestinationPath . -ErrorAction Stop; $env:FAULTHEX_BIN = Join-Path $PWD.ProviderPath "$Dir\bin\faulthex.exe" }</span><span class="cl">if ($env:FAULTHEX_BIN) { 'OK' } else { "STOP: the checksum is wrong, or $Dir already exists" }</span></code></pre></div>
+<!--#endif-->
+      <p class="term-h"><b>If this reports an error, stop.</b> Nothing has been started, and an existing <code>{{dir}}</code> is not overwritten.</p>
+      <h4 class="term-h">2. Run it: a PASS</h4>
+      <div class="cmds" data-os="linux"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="Linux command to run the first demo"><code><span class="cl">"$FAULTHEX_BIN" demo baseline --out runs/baseline</span></code></pre></div>
+<!--#if windows-->
+      <div class="cmds" data-os="windows"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="PowerShell command to run the first demo"><code><span class="cl">&amp; $env:FAULTHEX_BIN demo baseline --out runs\baseline</span></code></pre></div>
+<!--#endif-->
+      <p class="term-h">A built-in client trades with the broker, and their books agree: <b class="pass">PASS</b>.</p>
+      <h4 class="term-h">3. Give that client a bug: a FAIL</h4>
+      <div class="cmds" data-os="linux"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="Linux command to run the demo with a buggy client"><code><span class="cl">"$FAULTHEX_BIN" demo duplicate --client buggy --out runs/buggy</span></code></pre></div>
+<!--#if windows-->
+      <div class="cmds" data-os="windows"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="PowerShell command to run the demo with a buggy client"><code><span class="cl">&amp; $env:FAULTHEX_BIN demo duplicate --client buggy --out runs\buggy</span></code></pre></div>
+<!--#endif-->
+      <p class="term-h"><b class="fail">FAIL</b> with exit code 1 is the expected result, not a broken installation. The broker reported one fill of 40 twice, and the built-in client booked 80. It is a smaller test than the 100/140 one. FaultHex can check these books only because the client is built in.</p>
+      <p class="term-h">Look into <code>runs/buggy</code>: <code>summary.json</code> has the verdict and every check, <code>events.jsonl</code> the events in order, and the <code>wire.*.fix</code> files the FIX messages. Each run needs a new <code>--out</code> directory.</p>
+    </div>
+  </div>
+
+  <div class="routes">
+    <details class="route" id="repeat" open>
+      <summary><h3>Reproduce the 100/140 bug</h3><span>Needs the archive, Git and Go {{go}}+. No C++ compiler.</span></summary>
+      <p>The test is in the source repository, with a small QuickFIX/Go application as the client. Use the terminal of the first run: the test finds FaultHex through <code>FAULTHEX_BIN</code>.</p>
+      <div class="cmds" data-os="linux"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="Linux commands to run the test with the correct client"><code><span class="cl">git clone --branch {{tag}} {{repo}}.git</span><span class="cl">cd FaultHex/examples/integration/go</span><span class="cl">go test -count=1 -run TestRepeatedFillIsBookedOnce -v .</span></code></pre></div>
+<!--#if windows-->
+      <div class="cmds" data-os="windows"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="PowerShell commands to run the test with the correct client"><code><span class="cl">git clone --branch {{tag}} {{repo}}.git</span><span class="cl">Set-Location FaultHex\examples\integration\go</span><span class="cl">go test -count=1 -run TestRepeatedFillIsBookedOnce -v .</span></code></pre></div>
+<!--#endif-->
+      <p>The client books the repeat once: <b class="pass">PASS</b>. Now switch on its bug:</p>
+      <div class="cmds" data-os="linux"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="Linux command to run the test with the deliberately wrong client"><code><span class="cl">DOUBLE_COUNT=1 go test -count=1 -run TestRepeatedFillIsBookedOnce -v .</span></code></pre></div>
+<!--#if windows-->
+      <div class="cmds" data-os="windows"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="PowerShell commands to run the test with the deliberately wrong client"><code><span class="cl">$env:DOUBLE_COUNT = '1'</span><span class="cl">go test -count=1 -run TestRepeatedFillIsBookedOnce -v .</span><span class="cl">Remove-Item Env:DOUBLE_COUNT</span></code></pre></div>
+      <p class="fine" data-os="windows">This Go example has been tested on Linux only.</p>
+<!--#endif-->
+      <p>The test goes red: <b class="fail">FAIL</b>, and <code>go test</code> exits 1, as it should. FaultHex still says PASS. The bug is a deliberate one in the example application, not in QuickFIX/Go.</p>
+      <details class="cmd"><summary>What the red test prints</summary>
+        <pre class="out" tabindex="0" role="region" aria-label="Output of the failing test, shortened"><code>FaultHex scenario: PASS
+Application assertion: FAIL,
+its books differ from the broker's (*):
+             broker     application
+* CumQty     100        140
+* AvgPx      100.600000 100.428571
+* executions 2          3
+* notional   10060.00   14060.00
+evidence: …/run</code></pre>
+        <p class="fine">Shortened and re-spaced. The <code>evidence:</code> directory is kept after a failure: the broker's book, every event and the FIX messages.</p>
+      </details>
+      <p class="more"><a href="{{docs}}/docs/application-replay.md">Walk-through</a><a href="{{docs}}/examples/integration/go/repeat_test.go">The test</a><a href="{{docs}}/examples/integration/go/trader.go">The client</a><a href="{{docs}}/examples/integration/scenarios/duplicate-partial-fill.json">The scenario</a></p>
+    </details>
+    <details class="route" id="own" open>
+      <summary><h3>Test your own client</h3><span>Needs the archive and your FIX client. No SDK.</span></summary>
+      <p><code>serve</code> needs a FIX initiator. The archive does not include one; the <a href="#compatibility">example projects</a> do. Pick a scenario and start the broker, in the terminal and directory of the first run:</p>
+      <div class="cmds" data-os="linux"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="Linux commands to start FaultHex as a broker for your own client"><code><span class="cl">export FAULTHEX_EXAMPLES="$PWD/{{dir}}/share/doc/faulthex/examples"</span><span class="cl">"$FAULTHEX_BIN" serve \</span><span class="cl">  --config "$FAULTHEX_EXAMPLES/scenarios/serve-scenario.json" \</span><span class="cl">  --scenario "$FAULTHEX_EXAMPLES/scenarios/new-partial-filled.json" \</span><span class="cl">  --out runs/serve-001</span></code></pre></div>
+<!--#if windows-->
+      <div class="cmds" data-os="windows"><button class="link" data-copy>Copy</button><span class="copy-msg" role="status"></span><pre tabindex="0" role="region" aria-label="PowerShell commands to start FaultHex as a broker for your own client"><code><span class="cl">$Kit = Split-Path (Split-Path $env:FAULTHEX_BIN)</span><span class="cl">$Examples = Join-Path $Kit 'share\doc\faulthex\examples'</span><span class="cl">$Config = Join-Path $Examples 'scenarios\serve-scenario.json'</span><span class="cl">$Scenario = Join-Path $Examples 'scenarios\new-partial-filled.json'</span><span class="cl">&amp; $env:FAULTHEX_BIN serve --config $Config --scenario $Scenario --out runs\serve-001</span></code></pre></div>
+<!--#endif-->
+      <p>It waits on <code>127.0.0.1:19877</code>. Connect your client as <code>SIM_INITIATOR</code>, with <code>SIM_BROKER</code> as the target, and send one order for 100. The broker fills 40, then 60.</p>
+      <p>The exit code is the broker's verdict: 0 PASS, 1 FAIL, 2 ERROR. <b>A PASS does not cover your application's state:</b> compare that with the broker's book in <code>broker_state.json</code>.</p>
+      <p class="more"><a href="#how">What your client needs</a><a href="{{docs}}/docs/quickstart.md#4-connect-your-fix-client">Step by step</a><a href="{{docs}}/docs/scenarios.md#examples">More scenarios</a></p>
+      <p class="fine">Optional: <a href="{{docs}}/helpers/README.md">helpers for Go tests and pytest</a> start and stop the broker for you.</p>
+    </details>
+  </div>
+</section>
+
+<section class="wrap block" id="findings" aria-labelledby="find-h">
+  <h2 id="find-h">What we found testing open-source trading software</h2>
+  <p class="sub">Four failure cases reproduced across two open-source projects, in local experiments with synthetic orders.</p>
+  <ol class="findings">
+    <li class="lead-case">
+      <div><h3>A live order the application lost track of</h3><p>After Pending Replace and a refused replace, the application tried to cancel, but no cancel left it. It then listed no active orders while the broker still held one with 100 open. Pending Cancel led to the same loss of control.</p>
+        <details><summary>How it was checked</summary><p>The scenario expected a cancel within its window; FaultHex ended the run with FAIL because none arrived. FaultHex only sees that the request is missing. The application's order list was read by an observer of the application in the test.</p></details></div>
+      <dl><div><dt>Open at the broker</dt><dd>1</dd></div><div><dt>Listed by the app</dt><dd class="bad">0</dd></div></dl>
+      <p class="by">Missing cancel: FaultHex. Order list: the test</p>
+    </li>
+    <li><details class="case">
+      <summary><h3>One fill booked twice</h3><span class="nums">Position <b>100</b> expected, <b class="bad">140</b> observed</span></summary>
+      <p>A repeated partial fill of 40, same ExecID, was booked as a new trade. In a separate application from the demo's simulated one, the position reached 140 while the displayed average still looked correct.</p>
+      <p>Checked with fills 40 @ 100.00, the same report again, then 60 @ 101.00. The test compared the application's position, trades and notional with the broker's book: 140, 3 and 14060 against 100, 2 and 10060. Control runs without the repeat passed. Found by a test assertion.</p>
+    </details></li>
+    <li><details class="case">
+      <summary><h3>A wrong average price, with no fault injected</h3><span class="nums">Average <b>100.40</b> expected, <b class="bad">≈100.67</b> observed</span></summary>
+      <p>Two ordinary fills at one price, then one at another; nothing was repeated. The second fill overwrote the first in the application's average, and the third made it visible.</p>
+      <p>The test compared the application's average price with the broker's: 100.40 expected, about 100.67 observed (100.6667). Found by a test assertion.</p>
+    </details></li>
+    <li><details class="case">
+      <summary><h3>Filled, with 60 still unfilled</h3><span class="nums">CumQty <b>100</b> expected, <b class="bad">40</b> observed</span></summary>
+      <p>The order filled completely at the broker; nothing stayed open there. A late repeat of an early partial fill then left the client's order model at Filled with CumQty 40 and LeavesQty 60.</p>
+      <p>The test compared the client's CumQty and LeavesQty with the broker's book: 100 and 0. Found by a test assertion.</p>
+    </details></li>
+  </ol>
+  <p class="fine">All orders were synthetic and the experiments were local; nothing here was seen in production. The projects' maintainers have not confirmed these results, so the projects are not named. Where an application's FIX connector could not send orders as published, we made small local fixes to the connector; the business logic was not changed.</p>
+</section>
+
+<section class="wrap block" id="how" aria-labelledby="how-h">
+  <h2 id="how-h">Connect the FIX client you already have</h2>
+  <p class="sub">FaultHex runs on your machine as the FIX acceptor, in the broker's place. Your client connects to it as the initiator. You need no SDK, no broker account and no external FIX environment.</p>
+
+  <div class="map" role="img" aria-label="Your application and FaultHex are connected by a FIX 4.4 session over TCP. Your test reads the application's state and the broker's book, and compares them.">
+    <div class="node app"><b>Your application</b><span>OMS, EMS, gateway or algo</span></div>
+    <div class="wire"><span>FIX 4.4 over TCP</span></div>
+    <div class="node fh"><b><svg aria-hidden="true"><use href="#mark"/></svg>FaultHex</b><span>The broker, scripted in JSON</span></div>
+    <div class="drop l"><span>Application state</span></div>
+    <div class="drop r"><span>Broker's book, exit code</span></div>
+    <div class="node test"><b>Your integration test</b><span>Compares the two</span></div>
+  </div>
+
+  <div class="how-grid">
+    <div class="contract">
+      <h3>What your client needs</h3>
+      <ul>
+        <li>FaultHex uses the standard FIX 4.4 dictionary. Venue-specific dialects and custom tags may require changes.</li>
+        <li>A configurable host, port and CompIDs. FaultHex listens on <code>127.0.0.1</code> only, without TLS.</li>
+        <li>A new FIX session for each run, starting at MsgSeqNum 1.</li>
+        <li>Whole quantities, and prices with at most two decimals.</li>
+      </ul>
+      <p class="more"><a href="{{docs}}/docs/quickstart.md#4-connect-your-fix-client">All client settings</a> · <a href="{{docs}}/docs/serve.md#persistent-initiators">Clients that keep their store</a></p>
+    </div>
+    <figure class="artifact">
+      <figcaption>The 100/140 test, shortened from <a href="{{docs}}/examples/integration/go/repeat_test.go"><code>repeat_test.go</code></a>. <code>booksAgree</code> is the example's own comparison.</figcaption>
+      <pre tabindex="0" role="region" aria-label="Go test that compares the application's order with the broker's book"><code>broker := faulthex.Start(t, "../scenarios/duplicate-partial-fill.json")
+trader := connect(t, broker)
+trader.Buy("A1", "SYNX", dec("100"))
+order := trader.WaitDone("A1", 5*time.Second)
+trader.Close()
+
+result := broker.Wait(t)
+book := result.Order(t, "o1") // the broker's own book
+booksAgree(t, order, book, broker.Dir)</code></pre>
+    </figure>
+    <div class="contract" id="compatibility">
+      <h3>Which FIX engines?</h3>
+      <p>FaultHex works at the FIX protocol level. You can connect a FIX 4.4 initiator written in any language, provided it supports the required session settings and message profile. There are complete example projects for <a href="{{tree}}/examples/integration/go">QuickFIX/Go</a> and <a href="{{tree}}/examples/integration/python">asyncfix (Python)</a>, with optional helpers for Go tests and pytest. We also ran QuickFIX/J and QuickFIX/n clients against it locally. This is not a certification.</p>
+    </div>
+    <div class="contract">
+      <h3>Why not write my own FIX acceptor?</h3>
+      <p>For a one-off check, a small stub may be enough. As it grows, you also maintain order states, execution arithmetic and message validation. FaultHex brings those, and adds a FAIL when your client does not send a request the scenario expects, a broker's book to compare with, every message kept as evidence, and exit codes that tell a client failure from a broken run.</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="wrap">
+  <a class="logo" href="#main" aria-label="FaultHex, top of the page"><svg aria-hidden="true"><use href="#mark"/></svg>FaultHex</a>
+  <nav aria-label="Footer">
+    <a href="{{repo}}">GitHub</a>
+    <a href="{{docs}}/docs/quickstart.md">Quickstart</a>
+    <a href="{{docs}}/README.md#documentation">Documentation</a>
+    <a href="{{docs}}/LICENSE">Apache 2.0</a>
+  </nav>
+  <p>An independent project, not affiliated with FIX Protocol Ltd or the FIX engines named here. FIX Protocol is a trademark of FIX Protocol Ltd. Fonts: Archivo and JetBrains Mono, under the SIL Open Font License.</p>
+</footer>
+<script src="assets/demo.js"></script>
+</body>
+</html>
