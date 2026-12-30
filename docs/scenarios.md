@@ -457,11 +457,15 @@ replace (`replace-rejected-order-continues.json`).
   order arrives while the window is open.
 - **Mismatch** (FAIL at once): the first new request about this order is
   the other kind, other terms, or one the broker must refuse (stale
-  OrigClOrdID, wrong Side or Symbol, unusable quantity or price). It is
+  OrigClOrdID, a ClOrdID already used, wrong Side or Symbol, unusable quantity or
+  price). It is
   answered with an OrderCancelReject and the script stops. A later, correct
-  request does not undo it.
+  request does not undo it. A request that comes while an earlier one of the
+  order is open does not decide anything.
 - **Not received** (FAIL): the window passed whole, with the session logged
-  on, and no request about this order came.
+  on, and no request came that could decide it. A repeat of an earlier request,
+  or one refused because another was open, does not count; the terminal lists
+  them.
 - **Not evaluated** (ERROR): the window could not be observed to its end:
   the session was lost or logged out, the run was stopped or ended by
   policy. Nothing is said about your application.
@@ -506,17 +510,69 @@ test can match it:
 | Situation | Answer | Text | Status of the rule |
 |-----------|--------|------|--------------------|
 | no ClOrdID or OrigClOrdID | recorded, not answered | | FIX requirement (the FIX engine normally refuses it first) |
-| repeated delivery: same ClOrdID, same content | ignored, recorded as `duplicate_delivery` | | FaultHex policy, as for orders |
-| a ClOrdID already used, different content | 35=9, CxlRejReason 6 | `duplicate_cl_ord_id` | FIX: ClOrdID is unique per session |
+| repeated delivery: same ClOrdID, same content (TransactTime aside) | ignored, recorded as `duplicate_delivery` | | FaultHex policy, as for orders |
 | OrigClOrdID names no order of the run | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `unknown_order` | FIX requirement |
-| the order already has a request open | 35=9, CxlRejReason 3, OrdStatus = the pending status | `request_already_pending` | **FaultHex policy**: one unresolved request per order. FIX allows a broker to accept more |
-| the order is filled, canceled or expired | 35=9, CxlRejReason 0 | `order_already_done` | FIX requirement |
-| OrigClOrdID is an earlier or a refused ClOrdID | 35=9, CxlRejReason 99 | `stale_orig_cl_ord_id` | FIX: OrigClOrdID is the last accepted ClOrdID |
+| more than one order goes by the OrigClOrdID | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `ambiguous_orig_cl_ord_id` | FaultHex policy: no order is touched on a guess, and OrderID (37) in the request is not used to choose. It takes a ClOrdID used twice, which FIX forbids |
+| a ClOrdID already used, different content | 35=9, CxlRejReason 6 | `duplicate_cl_ord_id` | FIX: ClOrdID is unique within a trading day; FaultHex checks the run |
+| the order already has a request open | 35=9, CxlRejReason 3, OrdStatus = the pending status, or the order's status if no Pending report was sent | `request_already_pending` | **FaultHex policy**: one unresolved request per order. FIX allows a broker to accept more |
+| the order is filled, canceled, rejected or expired | 35=9, CxlRejReason 0 | `order_already_done` | FIX: too late to cancel |
+| OrigClOrdID is an earlier or a refused ClOrdID | 35=9, CxlRejReason 99 | `stale_orig_cl_ord_id` | FIX: a request names the last ClOrdID that was not rejected |
 | OrderID, Side or Symbol differ from the order | 35=9, CxlRejReason 99 | `order_id_mismatch`, `side_mismatch`, `symbol_mismatch` | FIX: they must not change |
 | replace changes OrdType | 35=9, CxlRejReason 99 | `ord_type_change_not_supported` | **MVP limitation**: FIX allows it; this version does not |
 | replace quantity not a positive whole number, or unusable price | 35=9, CxlRejReason 99 | `invalid_order_qty`, `unsupported_price` | MVP limitation (whole quantities, two decimals) |
 | limit replace without Price | BusinessMessageReject, reason 5 | | FIX: Price is conditionally required |
 | otherwise | the scenario decides, below | | |
+
+**Which order a request is about.** OrigClOrdID is looked up among all orders
+of the run; their sequence, in the scenario or in the session, makes no
+difference. `refers_to` in the artifacts says how it was found:
+
+1. a ClOrdID in use: the last one the order took (`current`), or the one of its
+   request still open (`pending`);
+2. one the order had before (`earlier`);
+3. one of a request the broker refused (`refused`).
+
+A ClOrdID in use therefore never loses its order to an old or refused one of
+another order. Two orders in the same group are `ambiguous`; a ClOrdID nobody
+used is `unknown`.
+
+**A second request while the first is open.** Your application may send L4
+with OrigClOrdID L3 while the replace L3 of order L1 is still pending. FaultHex
+keeps one open request per order, so L4 is refused, about the order it is on:
+
+```text
+35=9  37=<OrderID of the order>  11=L4  41=L1  39=E  102=3  434=2  58=request_already_pending
+```
+
+- OrigClOrdID is **L1**, the last ClOrdID the broker accepted, not the L3 your
+  request named. So it is in every refusal about an order that has a request
+  open. Match the answer to your request by ClOrdID (11).
+- OrdStatus is `E` (Pending Replace) or `6` (Pending Cancel) after a `pending_*`
+  step, and the order's own status before it, or without one.
+- L3 goes on as the scenario says, whatever is wrong with the requests that
+  come meanwhile. The chain of open requests that FIX 4.4 also
+  allows is not supported.
+- L4 is spent. When L3 is accepted or refused, send a new request with a **new
+  ClOrdID** and, as OrigClOrdID, the ClOrdID then in force.
+
+**A refused request sent again.** A request that was refused has used up its
+ClOrdID. The same message again, with PossResend, PossDupFlag or neither, is a
+repeated delivery: recorded, not answered, and not carried out, even if it could
+be by then. A new TransactTime does not make it a new request. The same ClOrdID
+with other content is refused with CxlRejReason 6. Only a request about an unknown
+order leaves its ClOrdID free. A scenario without `expect` checks no ClOrdID for
+reuse and answers a repeated request again.
+
+**OrigClOrdID in the other refusals** is the one your request named, of a stale
+request too. That is FaultHex policy: FIX 4.4 (message 35=9 and its order state
+matrix D.2.c) recommends the last accepted ClOrdID there as well. In a scenario
+without `expect` it is the last accepted one.
+
+**A request sent before your application saw the refusal of the one it names**
+is stale by the time it arrives: L4 naming L3, when a `reject_replace` has just
+refused L3. FaultHex cannot tell it from an application that ignored the refusal,
+and an `expect` that waits for the next request fails on it. Send the next request
+after the answer.
 
 What the scenario decides for a valid request about one of its orders:
 
@@ -525,7 +581,7 @@ What the scenario decides for a valid request about one of its orders:
 | an `expect` takes it | the steps after the `expect`: `pending_*`, `accept_*`, or `reject_*` | `reject_*`: `too_late` (CxlRejReason 0), `broker_option` (2), `other` (99), or the step's own `text` |
 | the `expect` waits for something else (the other kind, other terms) | 35=9, CxlRejReason 2; the expectation fails (mismatch) | `scenario_expectation_mismatch` |
 | it comes before the report the `expect` reacts to | 35=9, CxlRejReason 2; the expectation fails (premature) | `scenario_request_before_expected_point` |
-| no `expect` of that order is left, or the scenario has none | 35=9: CxlRejReason 1 for an unknown order, 0 for a finished one, 99 otherwise | `cancel_requests_not_supported` or `replace_requests_not_supported` |
+| no `expect` of that order is left, or the scenario has none | 35=9: CxlRejReason 1 for an unknown or ambiguous order, 0 for a finished one, 99 otherwise | `cancel_requests_not_supported` or `replace_requests_not_supported` |
 
 **An OrderCancelReject is not a FAIL by itself.** A refused second request
 while one is pending (CxlRejReason 3), a request on a finished order
@@ -535,8 +591,10 @@ warning and are listed in `summary.json` under `unexpected`, unless an `expect`
 of that order is still open or to come. For a second request the warning says
 that an earlier one was still unresolved. A refusal fails the run only when it
 answers the request an open or next `expect` was waiting for: a wrong,
-premature or unusable request (stale OrigClOrdID, wrong Side or Symbol,
-unusable quantity or price) about that order.
+premature or unusable request (stale OrigClOrdID, used ClOrdID, wrong Side or Symbol,
+unusable quantity or price) about that order. Two do not: any request that comes while
+another of that order is open, and the late link of a chain sent ahead, a request
+naming one that was refused because another was open.
 
 **Broker refusal and session refusal are different things.** An
 OrderCancelReject (35=9) is the broker's answer to a valid FIX message. A
@@ -545,15 +603,17 @@ session Reject (35=3) is the FIX engine refusing a message that breaks the FIX
 it; such a request is not routed at all, and is listed in `summary.json` under
 `session` → `session_rejects`.
 
-Every refusal is in `broker_state.json` (`cancel_rejects` of the order) and in
-`summary.json` (`requests`, when the scenario has an `expect`).
+Every refusal about an order is in `broker_state.json` (`cancel_rejects` of the
+order), and every refusal is in `summary.json` (`requests`, when the scenario has
+an `expect`) and in `events.jsonl`. One that names no order, or more than one, is
+in no order's `cancel_rejects`.
 
 Counterparty options, not FIX requirements: whether to report Pending
 Cancel or Pending Replace at all (`pending_*` is optional), whether to
 accept or refuse, and the CxlRejReason of a refusal. Unsupported in this
 version: replacing Side, Symbol or OrdType; requests on an order before
-its `ack`; mass cancel (35=q); order status requests (35=H); replace of a
-replace that is still pending.
+its `ack`; mass cancel (35=q); order status requests (35=H); accepting a
+request while another of the same order is open.
 
 ### What FaultHex checks, and what you check
 
@@ -579,7 +639,10 @@ A scenario with `expect` adds to `summary.json`:
   `result`, what was expected, what was observed, why it failed, the
   order's quantities and status at that point, and the broker's answer;
 - `requests`: every cancel and replace request, with its route, how it was
-  decided and how it was answered;
+  decided and how it was answered. `orig_cl_ord_id` is the OrigClOrdID your
+  application sent, `sent_orig_cl_ord_id` the one in the broker's
+  OrderCancelReject, `null` when the FIX engine took none in answer to the
+  request. A `reject_*` step's own is in `broker_state.json`;
 - `failure`: on FAIL, `kind` = `client_expectation` (your application did
   not do what the scenario expects) or `broker_invariant` (the broker broke
   its own rules);
@@ -589,8 +652,8 @@ A scenario with `expect` adds to `summary.json`:
 
 `broker_state.json` adds, per order, its `versions` (each accepted
 ClOrdID with its quantity and price), the `request` still open at the end,
-if any, and its `cancel_rejects`. A scenario without `expect` gives the
-same results, files and exit codes as before.
+if any, and its `cancel_rejects`. A scenario without `expect` has these too;
+the requests it refused are not in `summary.json` under `requests`.
 
 ### The broker's book: `broker_state.json`
 
@@ -627,8 +690,8 @@ terms, confirmed B and filled the rest:
     { "cl_ord_id": "B", "event_id": 20, "exec_id": "SIM-EXEC-20261227082629180-6", "px": "101.00", "qty": 90 }
   ],
   "cancel_rejects": [
-    { "cl_ord_id": "C", "orig_cl_ord_id": "A", "cxl_rej_reason": 3, "ord_status": "E",
-      "text": "request_already_pending", "event_id": 17, "hand_off": "handed_to_session" }
+    { "cl_ord_id": "C", "orig_cl_ord_id": "A", "sent_orig_cl_ord_id": "A", "cxl_rej_reason": 3,
+      "ord_status": "E", "text": "request_already_pending", "event_id": 17, "hand_off": "handed_to_session" }
   ],
   "request": null
 }
@@ -655,7 +718,11 @@ What each field says:
 - `exec_ids` are the ExecIDs of all the order's reports, in the order they were
   sent; `reports` (not shown) gives each one's ExecType and hand-off.
 - `cancel_rejects` are the OrderCancelRejects sent about the order, with the
-  ClOrdID and OrigClOrdID they answered.
+  ClOrdID and OrigClOrdID (`orig_cl_ord_id`) of the request they answered, and
+  the OrigClOrdID they carried (`sent_orig_cl_ord_id`; `null` if the FIX engine
+  did not take the message). The two can differ when a request of the order was
+  open, and in a scenario without `expect`: the broker then sends the last
+  accepted ClOrdID.
 - `request` is a cancel or replace still pending at the end, `null` when none.
 
 What it cannot tell you:
@@ -942,7 +1009,7 @@ the helpers report it:
 | Situation | Result | Reason | What it says about your client |
 |---|---|---|---|
 | the expected request came in time | PASS | how the run ended, e.g. `initiator_logout` | it sent the request; not how it booked the answer |
-| no request in a window watched to its end | FAIL | `client_expectation` (`not_received`) | the broker received none; whether your client sent one is not known |
+| no request in a window watched to its end | FAIL | `client_expectation` (`not_received`) | the broker received none that counted; whether your client sent one is not known |
 | the other kind, other terms, or a request the broker must refuse | FAIL | `client_expectation` (`mismatch`) | it sent the wrong request |
 | the request came before the report it should react to | FAIL | `client_expectation` (`premature`) | it did not wait for the report |
 | connection lost while an `expect` waits | ERROR | `connection_lost` | nothing: the window was not watched to its end |
@@ -960,7 +1027,8 @@ the broker watched its whole window, and no higher-ranking error happened.
 **Not received is not the same as not sent.** FaultHex sees what reaches its
 broker, not what your client did:
 
-- **The broker received none** (`not_received`). Your client may not have sent
+- **The broker received none that counted** (`not_received`). If the terminal
+  lists "Requests about this order that did not count", start there. Your client may not have sent
   the request, may have sent it after the window, or the FIX engine may have
   refused it before the broker saw it (`session` → `session_rejects`). Your
   client's own log says which.

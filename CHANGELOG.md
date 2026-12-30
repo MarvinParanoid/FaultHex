@@ -6,8 +6,64 @@ change interfaces.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A cancel or replace that names a request still open is refused about its
+  order.** While a replace L3 of order L1 was unresolved, a request with
+  OrigClOrdID L3 was answered as about an unknown order (OrderID `NONE`,
+  OrdStatus 8, CxlRejReason 1). It is now refused with the order's OrderID and
+  status, CxlRejReason 3 and OrigClOrdID L1, the last accepted ClOrdID.
+- **So is one that names a refused request.** One refused because another was open,
+  or because the order was done, was forgotten, and a request naming it was about
+  an unknown order. It is now answered as stale (CxlRejReason 99), or 0 when the
+  order is done. In a scenario without `expect` this held for every refused
+  request; the answer there is now the order's OrderID and status, the last
+  accepted ClOrdID, and CxlRejReason 99 or 0.
+- **A ClOrdID used for two orders no longer sends a request to the wrong one.** A
+  request could be answered about another order, depending on the sequence of the
+  orders in the scenario. A ClOrdID in use now goes before an old or refused one,
+  and one that two orders use is refused (CxlRejReason 1,
+  `ambiguous_orig_cl_ord_id`) without touching either. A test that gives two orders
+  the same ClOrdID can change its result, either way.
+- **A used ClOrdID with other content is always answered.** With an OrigClOrdID
+  that named no order, the client got no answer and the run ended as an ERROR. The
+  answer is now CxlRejReason 1 when no order can be named, 6 when one can. The run
+  goes on, to PASS or FAIL.
+- **A reused ClOrdID no longer stops the script while a request is open.** The
+  refusal failed the next `expect`, and the open request was never answered. It is
+  now refused as before and listed in `unexpected`; the script goes on.
+- **`broker_state.json` → `cancel_rejects`** lists the refusals of a scenario
+  without `expect` too, as `docs/scenarios.md` says.
+
+### Added
+
+- **`sent_orig_cl_ord_id`** in `requests`, `cancel_rejects` and the events of a
+  refusal: the OrigClOrdID (41) the broker sent. `orig_cl_ord_id` stays the one
+  the request carried. `refers_to` has the new values `pending` and `ambiguous`,
+  `route` the new value `ambiguous_order`. The events `cancel_request_refused` and
+  `replace_request_refused` also name the request (`cl_ord_id`, `orig_cl_ord_id`,
+  `refers_to`).
+- **The terminal says why an expected request did not count:** a repeat of one
+  already received, or one refused earlier, with its ClOrdID, time and reason.
+
 ### Changed
 
+- **A refused request uses up its ClOrdID in more cases.** This follows from the
+  first fix: a request that names an open one used to be about no order and could
+  be sent again, unchanged, once the open one was accepted. It is now a repeat of
+  a refused request, is not answered, and the scenario goes on waiting. Send a new
+  ClOrdID. A test that relied on the old behaviour can turn from PASS to FAIL. A
+  repeat of a request refused for a reused ClOrdID is not answered either.
+- **OrigClOrdID in a refusal about an order with a request open** is the last
+  accepted ClOrdID, also when the request named an older one.
+- **Fewer warnings about a second request.** One that names an open request adds no
+  warning and no `unexpected` entry while an `expect` of the order is open or to
+  come, as one naming the last accepted ClOrdID did before, so
+  `RequireNoWarnings` / `require_no_warnings` no longer fail on it. Without such an
+  `expect` the warning now says that an earlier request was still unresolved.
+- **Long ClOrdIDs in a scenario without `expect`.** One over 128 bytes in a refused
+  request is now recorded, cut, and named in `text_encoding`; the test helpers then
+  refuse to read the book, as they do in a scenario with `expect`.
 - **The documentation begins with the published Linux archive.** README, quickstart
   and the guides of the test helpers use it instead of a build from source, and the
   quickstart lists the exit codes of each command. The program is unchanged.
