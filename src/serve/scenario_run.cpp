@@ -1531,9 +1531,15 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
 
   ScriptRun *owner = script ? &scripts_[*script] : nullptr;
   ExpectRecord *active = owner && owner->active ? &owner->expects[*owner->active] : nullptr;
-  const auto upcoming = script ? next_expect(*script) : std::nullopt;
+  // The expect this request would decide: the open one, else the next one.
+  ExpectRecord *expected = active;
+  if (owner != nullptr && expected == nullptr) {
+    if (const auto upcoming = next_expect(*script)) {
+      expected = &owner->expects[*upcoming];
+    }
+  }
   // The order's script can still be waiting for the client only while it runs.
-  const bool awaiting = owner && owner->state == ScriptState::running && (active != nullptr || upcoming.has_value());
+  const bool awaiting = owner != nullptr && owner->state == ScriptState::running && expected != nullptr;
 
   if (routing.route == Route::missing_price) {
     // A limit replace without a price lacks a conditionally required field:
@@ -1558,7 +1564,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
       refused(*script);
     }
     if (awaiting) {
-      auto &target = active != nullptr ? *active : owner->expects[*upcoming];
+      auto &target = *expected;
       observe(target, request, record);
       target.mismatch = {"limit_px"};
       target.answer = "BusinessMessageReject, reason 5";
@@ -1595,7 +1601,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
     const bool request_open = about_order && views[*script].request_open;
     const bool decides = awaiting && !conformant && !request_open;
     if (decides) {
-      auto &target = active != nullptr ? *active : owner->expects[*upcoming];
+      auto &target = *expected;
       observe(target, request, record);
       target.mismatch = {std::string{to_string(routing.route)}};
       target.answer = std::format("OrderCancelReject, CxlRejReason {} ({})", routing.cxl_rej_reason, routing.text);
@@ -1622,8 +1628,8 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
     decide_expectation(engine, *script, request, false);
     return;
   }
-  if (awaiting && upcoming) {
-    auto &target = owner->expects[*upcoming];
+  if (awaiting) {
+    auto &target = *expected;
     // F-M48: held only when the script stands right before this expect --
     // every earlier step done -- and the request was registered after the
     // hand-off of the report before it began. Otherwise the client cannot
