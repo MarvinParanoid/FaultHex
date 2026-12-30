@@ -18,6 +18,7 @@ add_executable(faulthex_integration_tests
   test_serve_journal.cpp
   test_serve_scenario.cpp
   test_serve_interactive.cpp
+  test_serve_request_identity.cpp
   test_serve_replay.cpp
   test_replay_engine.cpp
   test_serve_endpoint.cpp
