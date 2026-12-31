@@ -364,13 +364,14 @@ std::expected<SendReceipt, std::string> BrokerEngine::refuse(const OrderRefusal 
     if (refusal.cl_ord_id.empty() || refusal.symbol.empty() || refusal.side.size() != 1) {
       return std::unexpected("an ExecutionReport Rejected needs ClOrdID, Symbol and a Side");
     }
-    FIX44::ExecutionReport report(FIX::OrderID("NONE"), FIX::ExecID(refusal.exec_id),
+    const auto &about = refusal.about;
+    FIX44::ExecutionReport report(FIX::OrderID(about ? about->order_id : "NONE"), FIX::ExecID(refusal.exec_id),
                                   FIX::ExecType(FIX::ExecType_REJECTED),
-                                  FIX::OrdStatus(FIX::OrdStatus_REJECTED), FIX::Side(refusal.side.front()),
-                                  FIX::LeavesQty(0), FIX::CumQty(0), FIX::AvgPx(0));
-    report.setField(FIX::FIELD::LeavesQty, "0");
-    report.setField(FIX::FIELD::CumQty, "0");
-    report.setField(FIX::FIELD::AvgPx, "0");
+                                  FIX::OrdStatus(about ? about->ord_status : FIX::OrdStatus_REJECTED),
+                                  FIX::Side(refusal.side.front()), FIX::LeavesQty(0), FIX::CumQty(0), FIX::AvgPx(0));
+    report.setField(FIX::FIELD::LeavesQty, about ? about->leaves_qty : "0");
+    report.setField(FIX::FIELD::CumQty, about ? about->cum_qty : "0");
+    report.setField(FIX::FIELD::AvgPx, about ? about->avg_px : "0");
     report.setField(FIX::FIELD::ClOrdID, refusal.cl_ord_id);
     report.setField(FIX::FIELD::Symbol, refusal.symbol);
     if (!refusal.order_qty.empty()) {

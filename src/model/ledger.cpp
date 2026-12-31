@@ -61,6 +61,11 @@ std::string_view to_string(RequestKind kind) noexcept {
   return kind == RequestKind::cancel ? "cancel" : "replace";
 }
 
+bool goes_by(const BookOrder &order, std::string_view cl_ord_id) noexcept {
+  return order.cl_ord_id == cl_ord_id || (order.request && order.request->cl_ord_id == cl_ord_id)
+         || std::ranges::any_of(order.versions, [&](const OrderVersion &v) { return v.cl_ord_id == cl_ord_id; });
+}
+
 OrdStatus wire_status(const BookOrder &order) noexcept {
   if (order.request && order.request->acknowledged) {
     return order.request->kind == RequestKind::cancel ? OrdStatus::PendingCancel : OrdStatus::PendingReplace;
@@ -401,7 +406,7 @@ std::expected<void, LedgerError> BrokerLedger::open(const NewOrder &order, std::
                 std::format("order quantity {} is outside 1..{}", order.order_qty, kMaxAverageQty));
   }
   for (const auto &held : book_) {
-    if (held.cl_ord_id == order.cl_ord_id) {
+    if (goes_by(held, order.cl_ord_id)) {
       return fail(LedgerErrorKind::duplicate_order, std::format("already holding {}", order.cl_ord_id));
     }
     if (held.order_id == order_id) {
@@ -579,6 +584,9 @@ std::expected<void, LedgerError> BrokerLedger::open_request(const std::string &o
   }
   if (request.cl_ord_id.empty()) {
     return fail(LedgerErrorKind::unsupported_order, "a request needs its own ClOrdID");
+  }
+  if (std::ranges::any_of(book_, [&](const BookOrder &o) { return goes_by(o, request.cl_ord_id); })) {
+    return fail(LedgerErrorKind::duplicate_order, std::format("an order already goes by {}", request.cl_ord_id));
   }
   if (request.kind == RequestKind::replace && (request.order_qty <= 0 || request.order_qty > kMaxAverageQty)) {
     return fail(LedgerErrorKind::quantity_out_of_bounds,

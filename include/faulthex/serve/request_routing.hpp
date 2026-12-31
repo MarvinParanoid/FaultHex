@@ -13,7 +13,7 @@
 //
 //   1. no ClOrdID or OrigClOrdID         unanswerable (nothing can name it)
 //   2. an earlier request again, same    duplicate_delivery (the P1.1.1 rule
-//      ClOrdID and content               for orders)
+//      kind, ClOrdID and content         for orders)
 //   3. OrigClOrdID names no order        unknown_order (102=1, 37=NONE)
 //      ... or more than one              ambiguous_order (102=1, 37=NONE)
 //   4. ClOrdID already used in the run   duplicate_cl_ord_id (102=6)
@@ -44,7 +44,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -112,6 +111,7 @@ enum class RefersTo : std::uint8_t { none, current, pending, earlier, refused, u
 /// A request the run has already answered or taken under a ClOrdID. One that was
 /// refused for reusing a ClOrdID is one too: its repeat is no new request.
 struct EarlierRequest {
+  RequestKind kind{RequestKind::cancel};
   std::string cl_ord_id;
   fixtures::OrderBody body;
   std::optional<std::size_t> order{};  ///< the order it was about, for a repeat of it
@@ -157,8 +157,9 @@ struct Routing {
   }
 };
 
-/// `order_cl_ord_ids`: the ClOrdID of every NewOrderSingle the run received.
+/// `cl_ord_id_used`: whether a message of the run, an order or a request, has
+/// used the request's ClOrdID. Decides only when it repeats none of `earlier`.
 [[nodiscard]] Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
-                            const std::vector<EarlierRequest> &earlier, const std::set<std::string> &order_cl_ord_ids);
+                            const std::vector<EarlierRequest> &earlier, bool cl_ord_id_used);
 
 } // namespace faulthex::serve

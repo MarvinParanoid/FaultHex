@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,7 +28,7 @@ using faulthex::serve::RefersTo;
 using faulthex::serve::RequestFacts;
 using faulthex::serve::RequestKind;
 using faulthex::serve::Route;
-using faulthex::serve::route;
+using faulthex::serve::Routing;
 
 OrderBody body_of(const std::string &cl, const std::string &qty = "100") {
   return OrderBody{.captured = true,
@@ -95,10 +96,19 @@ RequestFacts replace(const std::string &cl, const std::string &orig, std::option
   return r;
 }
 
+/// route(), with every ClOrdID of an order or an earlier request spent.
+Routing routed(const RequestFacts &request, const std::vector<OrderView> &orders,
+               const std::vector<EarlierRequest> &earlier, const std::set<std::string> &order_cl_ord_ids) {
+  const auto cl = request.cl_ord_id.value_or("");
+  const bool used = order_cl_ord_ids.contains(cl)
+                    || std::ranges::any_of(earlier, [&](const EarlierRequest &e) { return e.cl_ord_id == cl; });
+  return faulthex::serve::route(request, orders, earlier, used);
+}
+
 } // namespace
 
 TEST_CASE("routing: a valid cancel names the order by its current ClOrdID", "[serve][routing][m1.2]") {
-  const auto r = route(cancel("B1", "A1"), {working()}, {}, {"A1"});
+  const auto r = routed(cancel("B1", "A1"), {working()}, {}, {"A1"});
   CHECK(r.route == Route::valid);
   REQUIRE(r.order);
   CHECK(*r.order == 0);
@@ -107,23 +117,23 @@ TEST_CASE("routing: a valid cancel names the order by its current ClOrdID", "[se
 }
 
 TEST_CASE("routing: a valid replace carries its new terms", "[serve][routing][m1.2][f-m32]") {
-  const auto r = route(replace("B1", "A1", "80", "101.0000"), {working()}, {}, {"A1"});
+  const auto r = routed(replace("B1", "A1", "80", "101.0000"), {working()}, {}, {"A1"});
   CHECK(r.route == Route::valid);
   REQUIRE(r.qty);
   CHECK(*r.qty == 80);
   REQUIRE(r.price);
   CHECK(r.price->to_string() == "101.00");
   // Zeros beyond the point are the same quantity.
-  CHECK(route(replace("B2", "A1", "80.00", "101"), {working()}, {}, {"A1"}).route == Route::valid);
+  CHECK(routed(replace("B2", "A1", "80.00", "101"), {working()}, {}, {"A1"}).route == Route::valid);
 }
 
 TEST_CASE("routing: without both identifiers a request cannot be answered", "[serve][routing][m1.2]") {
   auto no_cl = cancel("B1", "A1");
   no_cl.cl_ord_id.reset();
-  CHECK(route(no_cl, {working()}, {}, {"A1"}).route == Route::unanswerable);
+  CHECK(routed(no_cl, {working()}, {}, {"A1"}).route == Route::unanswerable);
   auto empty_orig = cancel("B1", "");
-  CHECK(route(empty_orig, {working()}, {}, {"A1"}).route == Route::unanswerable);
-  CHECK_FALSE(route(empty_orig, {working()}, {}, {"A1"}).is_new());
+  CHECK(routed(empty_orig, {working()}, {}, {"A1"}).route == Route::unanswerable);
+  CHECK_FALSE(routed(empty_orig, {working()}, {}, {"A1"}).is_new());
 }
 
 TEST_CASE("routing: a repeat is a delivery, a reuse is a duplicate ClOrdID", "[serve][routing][m1.2][f-m50]") {
@@ -131,24 +141,33 @@ TEST_CASE("routing: a repeat is a delivery, a reuse is a duplicate ClOrdID", "[s
   // The order has the request open by now: identity is answered first.
   auto order = working();
   order.request_open = true;
-  const auto repeat = route(cancel("B1", "A1"), {order}, earlier, {"A1"});
+  const auto repeat = routed(cancel("B1", "A1"), {order}, earlier, {"A1"});
   CHECK(repeat.route == Route::duplicate_delivery);
   CHECK_FALSE(repeat.is_new());
 
   auto other = cancel("B1", "A1");
   other.body = body_of("B1", "90");
-  const auto reuse = route(other, {order}, earlier, {"A1"});
+  const auto reuse = routed(other, {order}, earlier, {"A1"});
   CHECK(reuse.route == Route::duplicate_cl_ord_id);
   CHECK(reuse.cxl_rej_reason == 6);
   CHECK(reuse.text == "duplicate_cl_ord_id");
 
   // The ClOrdID of an order is spent too.
-  const auto order_id_reuse = route(cancel("A1", "A1"), {working()}, {}, {"A1"});
+  const auto order_id_reuse = routed(cancel("A1", "A1"), {working()}, {}, {"A1"});
   CHECK(order_id_reuse.route == Route::duplicate_cl_ord_id);
 }
 
+// The same fields under the same ClOrdID, but the other kind of request: FIX
+// has no such pair, so it can only be a reuse.
+TEST_CASE("routing: a request of the other kind is never a repeat", "[serve][routing][fix17-06]") {
+  const std::vector<EarlierRequest> earlier{
+      EarlierRequest{.kind = RequestKind::replace, .cl_ord_id = "B1", .body = body_of("B1")}};
+  CHECK(routed(cancel("B1", "A1"), {working()}, earlier, {"A1"}).route == Route::duplicate_cl_ord_id);
+  CHECK(routed(replace("B1", "A1", "80", "100"), {working()}, earlier, {"A1"}).route == Route::duplicate_delivery);
+}
+
 TEST_CASE("routing: an OrigClOrdID that names no order is unknown_order", "[serve][routing][m1.2]") {
-  const auto r = route(cancel("B1", "NOPE"), {working()}, {}, {"A1"});
+  const auto r = routed(cancel("B1", "NOPE"), {working()}, {}, {"A1"});
   CHECK(r.route == Route::unknown_order);
   CHECK(r.cxl_rej_reason == 1);
   CHECK(r.refers_to == RefersTo::unknown);
@@ -158,7 +177,7 @@ TEST_CASE("routing: an OrigClOrdID that names no order is unknown_order", "[serv
 TEST_CASE("routing: one unresolved request per order", "[serve][routing][m1.2]") {
   auto order = working();
   order.request_open = true;
-  const auto r = route(replace("C1", "A1", "80", "100"), {order}, {}, {"A1"});
+  const auto r = routed(replace("C1", "A1", "80", "100"), {order}, {}, {"A1"});
   CHECK(r.route == Route::already_pending);
   CHECK(r.cxl_rej_reason == 3);
 }
@@ -166,7 +185,7 @@ TEST_CASE("routing: one unresolved request per order", "[serve][routing][m1.2]")
 TEST_CASE("routing: a done order is too late", "[serve][routing][m1.2]") {
   auto order = working();
   order.done = true;
-  const auto r = route(cancel("B1", "A1"), {order}, {}, {"A1"});
+  const auto r = routed(cancel("B1", "A1"), {order}, {}, {"A1"});
   CHECK(r.route == Route::too_late);
   CHECK(r.cxl_rej_reason == 0);
 }
@@ -175,12 +194,12 @@ TEST_CASE("routing: an earlier or refused ClOrdID is a stale version", "[serve][
   auto order = working("B1");
   order.earlier_cl_ord_ids = {"A1"};
   order.refused_cl_ord_ids = {"R1"};
-  const auto earlier = route(cancel("C1", "A1"), {order}, {}, {"A1"});
+  const auto earlier = routed(cancel("C1", "A1"), {order}, {}, {"A1"});
   CHECK(earlier.route == Route::stale_version);
   CHECK(earlier.refers_to == RefersTo::earlier);
   CHECK(earlier.cxl_rej_reason == 99);
   CHECK(earlier.text == "stale_orig_cl_ord_id");
-  const auto refused = route(cancel("C2", "R1"), {order}, {}, {"A1"});
+  const auto refused = routed(cancel("C2", "R1"), {order}, {}, {"A1"});
   CHECK(refused.route == Route::stale_version);
   CHECK(refused.refers_to == RefersTo::refused);
 }
@@ -188,51 +207,51 @@ TEST_CASE("routing: an earlier or refused ClOrdID is a stale version", "[serve][
 TEST_CASE("routing: the request must describe the order it names", "[serve][routing][m1.2]") {
   auto wrong_id = cancel("B1", "A1");
   wrong_id.order_id = "SIM-9";
-  CHECK(route(wrong_id, {working()}, {}, {"A1"}).route == Route::order_id_mismatch);
+  CHECK(routed(wrong_id, {working()}, {}, {"A1"}).route == Route::order_id_mismatch);
   auto right_id = cancel("B1", "A1");
   right_id.order_id = "SIM-1";
-  CHECK(route(right_id, {working()}, {}, {"A1"}).route == Route::valid);
+  CHECK(routed(right_id, {working()}, {}, {"A1"}).route == Route::valid);
   auto sell = cancel("B1", "A1");
   sell.side = "2";
-  CHECK(route(sell, {working()}, {}, {"A1"}).route == Route::side_mismatch);
+  CHECK(routed(sell, {working()}, {}, {"A1"}).route == Route::side_mismatch);
   auto symbol = cancel("B1", "A1");
   symbol.symbol = "OTHER";
-  CHECK(route(symbol, {working()}, {}, {"A1"}).route == Route::symbol_mismatch);
-  CHECK(route(replace("B1", "A1", "80", std::nullopt, "1"), {working()}, {}, {"A1"}).route == Route::ord_type_change);
+  CHECK(routed(symbol, {working()}, {}, {"A1"}).route == Route::symbol_mismatch);
+  CHECK(routed(replace("B1", "A1", "80", std::nullopt, "1"), {working()}, {}, {"A1"}).route == Route::ord_type_change);
 }
 
 TEST_CASE("routing: unusable replace terms", "[serve][routing][m1.2]") {
   for (const char *qty : {"0", "-5", "80.5", "abc", "", "99999999999999"}) {
     INFO(qty);
-    CHECK(route(replace("B1", "A1", std::string{qty}, "100"), {working()}, {}, {"A1"}).route == Route::invalid_qty);
+    CHECK(routed(replace("B1", "A1", std::string{qty}, "100"), {working()}, {}, {"A1"}).route == Route::invalid_qty);
   }
-  CHECK(route(replace("B1", "A1", std::nullopt, "100"), {working()}, {}, {"A1"}).route == Route::invalid_qty);
+  CHECK(routed(replace("B1", "A1", std::nullopt, "100"), {working()}, {}, {"A1"}).route == Route::invalid_qty);
   for (const char *px : {"0", "100.001", "abc", "-1"}) {
     INFO(px);
-    const auto r = route(replace("B1", "A1", "80", std::string{px}), {working()}, {}, {"A1"});
+    const auto r = routed(replace("B1", "A1", "80", std::string{px}), {working()}, {}, {"A1"});
     CHECK(r.route == Route::invalid_price);
     CHECK(r.text == "unsupported_price");
   }
-  const auto missing = route(replace("B1", "A1", "80", std::nullopt), {working()}, {}, {"A1"});
+  const auto missing = routed(replace("B1", "A1", "80", std::nullopt), {working()}, {}, {"A1"});
   CHECK(missing.route == Route::missing_price);
   CHECK(missing.text == "missing_limit_price");
   // A market order's replace needs no price.
   auto market = working();
   market.ord_type = OrdType::Market;
-  CHECK(route(replace("B1", "A1", "80", std::nullopt, "1"), {market}, {}, {"A1"}).route == Route::valid);
+  CHECK(routed(replace("B1", "A1", "80", std::nullopt, "1"), {market}, {}, {"A1"}).route == Route::valid);
 }
 
 TEST_CASE("routing: a request about order B is about B only", "[serve][routing][m1.2][f-m51]") {
   const std::vector<OrderView> orders{working("A1", "SIM-1"), working("B1", "SIM-2")};
-  const auto r = route(cancel("X1", "B1"), orders, {}, {"A1", "B1"});
+  const auto r = routed(cancel("X1", "B1"), orders, {}, {"A1", "B1"});
   CHECK(r.route == Route::valid);
   REQUIRE(r.order);
   CHECK(*r.order == 1);
   // Identical orders are told apart by ClOrdID alone.
   auto a_open = orders;
   a_open[0].request_open = true;
-  CHECK(route(cancel("X2", "B1"), a_open, {}, {"A1", "B1"}).route == Route::valid);
-  CHECK(route(cancel("X3", "A1"), a_open, {}, {"A1", "B1"}).route == Route::already_pending);
+  CHECK(routed(cancel("X2", "B1"), a_open, {}, {"A1", "B1"}).route == Route::valid);
+  CHECK(routed(cancel("X3", "A1"), a_open, {}, {"A1", "B1"}).route == Route::already_pending);
 }
 
 TEST_CASE("routing: the checks apply in order", "[serve][routing][m1.2]") {
@@ -240,23 +259,23 @@ TEST_CASE("routing: the checks apply in order", "[serve][routing][m1.2]") {
   auto order = working();
   order.done = true;
   order.request_open = true;
-  CHECK(route(cancel("B1", "A1"), {order}, {}, {"A1"}).route == Route::already_pending);
+  CHECK(routed(cancel("B1", "A1"), {order}, {}, {"A1"}).route == Route::already_pending);
   // A done order with a stale reference: too late first.
   auto done = working("B1");
   done.done = true;
   done.earlier_cl_ord_ids = {"A1"};
-  CHECK(route(cancel("C1", "A1"), {done}, {}, {"A1"}).route == Route::too_late);
+  CHECK(routed(cancel("C1", "A1"), {done}, {}, {"A1"}).route == Route::too_late);
   // Stale before mismatch.
   auto stale = working("B1");
   stale.earlier_cl_ord_ids = {"A1"};
   auto wrong = cancel("C1", "A1");
   wrong.side = "2";
-  CHECK(route(wrong, {stale}, {}, {"A1"}).route == Route::stale_version);
+  CHECK(routed(wrong, {stale}, {}, {"A1"}).route == Route::stale_version);
 }
 
 TEST_CASE("routing: the open request's ClOrdID names its order", "[serve][routing][s-17]") {
   const std::vector<OrderView> orders{pending("L1", "L3")};
-  const auto r = route(replace("L4", "L3", "100", "102"), orders, {}, {"L1"});
+  const auto r = routed(replace("L4", "L3", "100", "102"), orders, {}, {"L1"});
   CHECK(r.route == Route::already_pending);
   CHECK(r.refers_to == RefersTo::pending);
   REQUIRE(r.order);
@@ -268,7 +287,7 @@ TEST_CASE("routing: the open request's ClOrdID names its order", "[serve][routin
   chain[0].refused_cl_ord_ids = {"L4"};
   for (const char *orig : {"L1", "L0", "L4"}) {
     INFO(orig);
-    const auto other = route(cancel("K", orig), chain, {}, {"L0"});
+    const auto other = routed(cancel("K", orig), chain, {}, {"L0"});
     CHECK(other.route == Route::already_pending);
     CHECK(other.reject_orig_cl_ord_id == "L1");
   }
@@ -278,9 +297,9 @@ TEST_CASE("routing: without an open request the reject carries OrigClOrdID as re
   auto order = working("L3");
   order.earlier_cl_ord_ids = {"L1"};
   order.refused_cl_ord_ids = {"L4"};
-  CHECK(route(cancel("K", "L1"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "L1");
-  CHECK(route(cancel("K", "L4"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "L4");
-  CHECK(route(cancel("K", "NOPE"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "NOPE");
+  CHECK(routed(cancel("K", "L1"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "L1");
+  CHECK(routed(cancel("K", "L4"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "L4");
+  CHECK(routed(cancel("K", "NOPE"), {order}, {}, {"L1"}).reject_orig_cl_ord_id == "NOPE");
 }
 
 TEST_CASE("routing: the order named does not depend on the sequence of orders", "[serve][routing][c09c]") {
@@ -313,7 +332,7 @@ TEST_CASE("routing: an OrigClOrdID in use by two orders names neither", "[serve]
   // One order's open request and the other order's own ClOrdID.
   const std::vector<OrderView> orders{pending("L1", "L3", "SIM-1"), working("L3", "SIM-2")};
   check_named(orders, "L3", std::nullopt, RefersTo::ambiguous);
-  const auto r = route(cancel("K", "L3"), orders, {}, {"L1", "L3"});
+  const auto r = routed(cancel("K", "L3"), orders, {}, {"L1", "L3"});
   CHECK(r.route == Route::ambiguous_order);
   CHECK_FALSE(r.order);
   CHECK(r.cxl_rej_reason == 1);
@@ -324,7 +343,7 @@ TEST_CASE("routing: an OrigClOrdID in use by two orders names neither", "[serve]
 TEST_CASE("routing: a used ClOrdID is refused about its order, or about none", "[serve][routing][c08b]") {
   const std::vector<EarlierRequest> earlier{EarlierRequest{.cl_ord_id = "L4", .body = body_of("L4", "90")}};
   // The order can be named: CxlRejReason 6, before its open request is looked at.
-  const auto known = route(cancel("L4", "L3"), {pending("L1", "L3")}, earlier, {"L1"});
+  const auto known = routed(cancel("L4", "L3"), {pending("L1", "L3")}, earlier, {"L1"});
   CHECK(known.route == Route::duplicate_cl_ord_id);
   CHECK(known.cxl_rej_reason == 6);
   CHECK(known.cl_ord_id_used);
@@ -333,11 +352,11 @@ TEST_CASE("routing: a used ClOrdID is refused about its order, or about none", "
   // No order to name: OrderID NONE goes with CxlRejReason 1 only.
   for (const char *cl : {"L4", "L1"}) {
     INFO(cl);
-    const auto unknown = route(cancel(cl, "NOPE"), {working("L1")}, earlier, {"L1"});
+    const auto unknown = routed(cancel(cl, "NOPE"), {working("L1")}, earlier, {"L1"});
     CHECK(unknown.route == Route::unknown_order);
     CHECK(unknown.cxl_rej_reason == 1);
     CHECK(unknown.cl_ord_id_used);
     CHECK_FALSE(unknown.order);
   }
-  CHECK_FALSE(route(cancel("L9", "NOPE"), {working("L1")}, earlier, {"L1"}).cl_ord_id_used);
+  CHECK_FALSE(routed(cancel("L9", "NOPE"), {working("L1")}, earlier, {"L1"}).cl_ord_id_used);
 }

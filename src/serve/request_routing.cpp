@@ -120,7 +120,7 @@ OrderReference locate(std::string_view orig_cl_ord_id, const std::vector<OrderVi
 }
 
 Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
-              const std::vector<EarlierRequest> &earlier, const std::set<std::string> &order_cl_ord_ids) {
+              const std::vector<EarlierRequest> &earlier, bool cl_ord_id_used) {
   Routing r;
   // 1. Without both identifiers no OrderCancelReject can say which request
   //    it answers. The FIX engine normally refuses such a message first.
@@ -138,10 +138,9 @@ Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
   r.reject_orig_cl_ord_id = orig;
 
   // 2. Identity before state: a request already received, again.
-  bool used = order_cl_ord_ids.contains(cl);
   for (const auto &e : earlier) {
-    if (e.cl_ord_id != cl) {
-      continue;
+    if (e.cl_ord_id != cl || e.kind != request.kind) {
+      continue; // another message under this ClOrdID may still be the one repeated
     }
     const auto comparison = compare(e.body, request.body);
     if (comparison.kind == Correspondence::identical || comparison.kind == Correspondence::same_intent) {
@@ -152,9 +151,8 @@ Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
       }
       return r;
     }
-    used = true; // but another message under this ClOrdID may still be the one repeated
   }
-  r.cl_ord_id_used = used;
+  r.cl_ord_id_used = cl_ord_id_used;
 
   // 3. No order, or no single one, to answer about.
   if (!r.order) {
@@ -168,7 +166,7 @@ Routing route(const RequestFacts &request, const std::vector<OrderView> &orders,
     r.reject_orig_cl_ord_id = o.cl_ord_id;
   }
   // 4. A ClOrdID already spent in this run, for something else.
-  if (used) {
+  if (cl_ord_id_used) {
     return refuse(r, Route::duplicate_cl_ord_id, 6, "duplicate_cl_ord_id");
   }
   // 5. One unresolved request per order (FaultHex policy, FIX D.2.d).

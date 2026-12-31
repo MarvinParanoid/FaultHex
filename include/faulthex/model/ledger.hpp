@@ -127,6 +127,10 @@ struct BookOrder {
   friend bool operator==(const BookOrder &, const BookOrder &) = default;
 };
 
+/// Whether the order goes or went by this ClOrdID: its current one, one of an
+/// accepted version, or that of its open request.
+[[nodiscard]] bool goes_by(const BookOrder &order, std::string_view cl_ord_id) noexcept;
+
 /// The OrdStatus a report about `order` carries (M1.2): Pending Cancel or
 /// Pending Replace while an acknowledged request is open -- whatever the
 /// base status, even Filled (FIX 4.4 Vol 4, B.1.c) -- and the base status

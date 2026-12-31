@@ -221,3 +221,51 @@ TEST_CASE("book: answers without a request are refused", "[model][book][m1.2]") 
   REQUIRE(b.ledger.acknowledge_request("O1", b.exec()));
   CHECK_FALSE(b.ledger.acknowledge_request("O1", b.exec())); // pending once
 }
+
+// FIX17-06: a ClOrdID the book knows names one order. The run refuses a reuse
+// before it gets here; the book does not rely on that.
+TEST_CASE("book: no two orders go by one ClOrdID", "[model][book][fix17-06]") {
+  Book book;
+  const auto new_order = [](std::string cl) {
+    return NewOrder{.cl_ord_id = std::move(cl),
+                    .symbol = "SYNX",
+                    .side = Side::Buy,
+                    .order_qty = 50,
+                    .price = px("99.00"),
+                    .ord_type = OrdType::Limit,
+                    .time_in_force = std::nullopt,
+                    .exec_inst = std::nullopt};
+  };
+  const auto refused = [&](const std::string &cl) {
+    INFO("ClOrdID " << cl);
+    const auto before = book.ledger.book();
+    const auto opened = book.ledger.open(new_order(cl), "O9");
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error().kind == LedgerErrorKind::duplicate_order);
+    CHECK(book.ledger.book() == before);
+  };
+  refused("A1"); // current
+  book.open(RequestKind::replace, "B1", 80, px("101.00"));
+  refused("B1"); // of the open request
+  REQUIRE(book.ledger.accept_replace("O1", book.exec()).has_value());
+  refused("A1"); // replaced since
+  refused("B1"); // current by the replace
+  book.open(RequestKind::cancel, "C1");
+  REQUIRE(book.ledger.refuse_request("O1").has_value());
+
+  // The book forgets a refused request's ClOrdID; the run does not.
+  REQUIRE(book.ledger.open(new_order("D1"), "O2").has_value());
+  REQUIRE(book.ledger.acknowledge("O2", book.exec()).has_value());
+  for (const char *cl : {"A1", "B1", "D1"}) { // a request cannot take one either
+    INFO("ClOrdID " << cl);
+    const auto before = book.ledger.book();
+    const auto opened = book.ledger.open_request("O2", OpenRequest{.kind = RequestKind::cancel,
+                                                                   .cl_ord_id = cl,
+                                                                   .order_qty = 0,
+                                                                   .price = std::nullopt,
+                                                                   .acknowledged = false});
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error().kind == LedgerErrorKind::duplicate_order);
+    CHECK(book.ledger.book() == before);
+  }
+}

@@ -185,6 +185,7 @@ struct RequestRecord {
   /// the broker, through the allow-list; none when none was sent.
   std::optional<std::string> sent_orig_cl_ord_id;
   bool cl_ord_id_used{}; ///< its ClOrdID had been used before, with other content
+  json cl_ord_id_used_by; ///< the first message under its ClOrdID; null when it is itself the first
 };
 
 struct StepRecord {
@@ -375,7 +376,14 @@ private:
   void on_step(fixtures::BrokerEngine &engine, std::size_t script);
   void schedule_step(std::size_t script, Clock::time_point from);
   void refuse_unbound(fixtures::BrokerEngine &engine, const fixtures::InboundOrder &inbound, const std::string &code,
-                      int reason, std::string_view why);
+                      int reason, std::string_view why, const std::optional<model::BookOrder> &about = std::nullopt);
+  [[nodiscard]] std::optional<model::BookOrder> order_named(std::string_view cl_ord_id) const;
+  [[nodiscard]] json used_by_json(const std::string &cl_ord_id) const;
+  /// An order used it first: it stays that order's, however a request uses it.
+  [[nodiscard]] bool an_orders(const std::string &cl_ord_id) const {
+    const auto used = cl_ord_ids_.find(cl_ord_id);
+    return used != cl_ord_ids_.end() && used->second.msg_type == 'D';
+  }
   void maybe_finish();
   void end_by_policy(fixtures::BrokerEngine &engine, std::string_view why);
   void interrupt_open(std::string_view why);
@@ -461,7 +469,17 @@ private:
   bool has_expect_{};
   std::vector<RequestRecord> requests_;
   std::vector<EarlierRequest> earlier_requests_;
-  std::set<std::string> order_cl_ord_ids_;
+  /// Who used a ClOrdID first. One space for orders and requests (FIX 4.4, tag
+  /// 11): what is here is spent, whatever became of the message.
+  struct ClOrdIdUse {
+    char msg_type{'D'};
+    std::uint64_t event_id{};
+    std::size_t index{}; ///< an order's, among the engine's inbound orders
+    /// An order neither taken nor answered (unconfirmed origin, a later
+    /// session): its ClOrdID is spent for requests, not for the order itself.
+    bool undecided{};
+  };
+  std::map<std::string, ClOrdIdUse> cl_ord_ids_;
 
   // M1.3.
   bool has_repeats_{};
@@ -793,11 +811,67 @@ void ScenarioRun::run_scripts(fixtures::BrokerEngine &engine) {
 // Orders
 // ---------------------------------------------------------------------------
 
+char fix_status(model::OrdStatus status) noexcept {
+  switch (status) {
+  case model::OrdStatus::PendingNew:      return 'A';
+  case model::OrdStatus::New:             return '0';
+  case model::OrdStatus::PartiallyFilled: return '1';
+  case model::OrdStatus::Filled:          return '2';
+  case model::OrdStatus::Rejected:        return '8';
+  case model::OrdStatus::Canceled:        return '4';
+  case model::OrdStatus::Expired:         return 'C';
+  case model::OrdStatus::PendingCancel:   return '6';
+  case model::OrdStatus::PendingReplace:  return 'E';
+  }
+  return '8';
+}
+
+std::string_view message_name(model::RequestKind kind) noexcept {
+  return kind == model::RequestKind::cancel ? "OrderCancelRequest" : "OrderCancelReplaceRequest";
+}
+
+/// By MsgType (35): D, F or G.
+std::string_view message_name(char msg_type) noexcept {
+  return msg_type == 'D' ? "NewOrderSingle"
+                         : message_name(msg_type == 'F' ? model::RequestKind::cancel : model::RequestKind::replace);
+}
+
+/// The order that goes by this ClOrdID or did before: a refused reuse of it is
+/// answered with its status. None for a ClOrdID that only refused messages had.
+std::optional<model::BookOrder> ScenarioRun::order_named(std::string_view cl_ord_id) const {
+  const auto named = locate(cl_ord_id, order_views());
+  if (!named.order || named.refers_to == RefersTo::refused) {
+    return std::nullopt;
+  }
+  const auto book = ledger_.book();
+  const auto found = std::ranges::find_if(
+      book.orders, [&](const model::BookOrder &o) { return o.order_id == scripts_[*named.order].order_id; });
+  return found == book.orders.end() ? std::nullopt : std::optional{*found};
+}
+
+json ScenarioRun::used_by_json(const std::string &cl_ord_id) const {
+  const auto used = cl_ord_ids_.find(cl_ord_id);
+  return used == cl_ord_ids_.end() ? json(nullptr)
+                                   : json{{"msg_type", std::string(1, used->second.msg_type)},
+                                          {"event_id", used->second.event_id}};
+}
+
 void ScenarioRun::refuse_unbound(fixtures::BrokerEngine &engine, const fixtures::InboundOrder &inbound,
-                                 const std::string &code, int reason, std::string_view why) {
+                                 const std::string &code, int reason, std::string_view why,
+                                 const std::optional<model::BookOrder> &about) {
   auto answer = refusal_answer(inbound.body, inbound.seq_num, ProfileViolation{code, std::string{why}}, new_exec_id());
   if (answer.form == fixtures::OrderRefusal::Form::execution_report) {
     answer.ord_rej_reason = reason;
+    if (about) {
+      answer.about = fixtures::RefusalStatus{.order_id = about->order_id,
+                                             .ord_status = fix_status(model::wire_status(*about)),
+                                             .cum_qty = std::to_string(about->cum_qty),
+                                             .leaves_qty = std::to_string(about->leaves_qty),
+                                             .avg_px = about->avg_px6.to_string()};
+      answer.symbol = about->symbol;
+      answer.side = about->side == model::Side::Buy ? "1" : "2";
+      answer.order_qty = std::to_string(about->order_qty);
+    }
   }
   const bool before = engine.logged_on();
   const auto sent = engine.refuse(answer);
@@ -809,6 +883,7 @@ void ScenarioRun::refuse_unbound(fixtures::BrokerEngine &engine, const fixtures:
                          {"ord_rej_reason", answer.form == fixtures::OrderRefusal::Form::execution_report
                                                 ? json(answer.ord_rej_reason)
                                                 : json(nullptr)},
+                         {"about_order", answer.about ? json(answer.about->order_id) : json(nullptr)},
                          {"hand_off", to_string(hand_off)},
                          {"detail", sent ? std::string{} : sent.error()}});
 }
@@ -832,8 +907,9 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
     event["unreadable"] = to_json(inbound.order.error(), text_, "orders");
   }
   const auto received_id = note("order_received", event);
+  const auto cl_ord_id = inbound.order ? inbound.order->cl_ord_id : inbound.body.cl_ord_id.value_or("");
   if (inbound.order) {
-    order_cl_ord_ids_.insert(inbound.order->cl_ord_id); // spent for requests too (M1.2)
+    cl_ord_ids_.try_emplace(cl_ord_id, ClOrdIdUse{.event_id = received_id, .index = index, .undecided = true});
   }
 
   // SC-2: an order of a later session is not the run's.
@@ -846,27 +922,44 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
     return;
   }
 
-  // SC-1: a ClOrdID the run already holds. The same order again is a
-  // repeated delivery; anything else under that ClOrdID is refused without
-  // consuming a script.
-  if (inbound.order) {
-    const auto &cl = inbound.order->cl_ord_id;
-    const auto held = std::ranges::find_if(scripts_, [&](const ScriptRun &s) { return s.inbound && s.order.cl_ord_id == cl; });
-    if (held != scripts_.end()) {
-      const auto comparison = compare(inbound_orders[*held->inbound].body, inbound.body);
-      const auto decision = decide(comparison.kind, *inbound.order == held->order);
-      if (decision == LaterDecision::ignore_as_repeat) {
-        ++repeated_deliveries_;
-        note("order_repeated", {{"event_id", received_id}, {"correspondence", to_string(comparison.kind)}});
-        classify_input("conformant", received_id, "repeated delivery of an order already held");
-        return;
-      }
+  // SC-1: a ClOrdID already spent, by an order or by a request about one. The
+  // order that spent it again is a repeated delivery if the run took it, and
+  // refused again if it did not. Anything else under that ClOrdID is refused
+  // without consuming a script.
+  if (const auto used = cl_ord_ids_.find(cl_ord_id); used != cl_ord_ids_.end() && !used->second.undecided) {
+    const auto by = used->second;
+    const bool held = std::ranges::any_of(scripts_, [&](const ScriptRun &s) { return s.inbound == by.index; });
+    OrderComparison comparison{.kind = Correspondence::different_order, .differing_fields = {}, .transact_time_differs = {}};
+    bool repeat = false;
+    if (by.msg_type == 'D') {
+      const auto &first = inbound_orders[by.index];
+      comparison = compare(first.body, inbound.body);
+      const bool modelled_equal = first.order && inbound.order ? *first.order == *inbound.order
+                                                               : !first.order && !inbound.order;
+      repeat = decide(comparison.kind, modelled_equal) == LaterDecision::ignore_as_repeat;
+    }
+    if (repeat && held) {
+      ++repeated_deliveries_;
+      note("order_repeated", {{"event_id", received_id}, {"correspondence", to_string(comparison.kind)}});
+      classify_input("conformant", received_id, "repeated delivery of an order already held");
+      return;
+    }
+    // An unreadable order without the fields an ExecutionReport repeats cannot
+    // be told OrdRejReason 6: it goes on, and is refused for what it lacks.
+    const bool can_say = inbound.order
+                         || refusal_answer(inbound.body, inbound.seq_num, ProfileViolation{}, {}).form
+                                == fixtures::OrderRefusal::Form::execution_report;
+    if (!repeat && can_say) {
       ++conflicting_orders_;
+      const auto why = std::format("ClOrdID already used by the {} of event {}", message_name(by.msg_type), by.event_id);
       note("order_conflicts_with_held_clordid",
            {{"event_id", received_id}, {"correspondence", to_string(comparison.kind)},
-            {"differing_fields", comparison.differing_fields}});
-      classify_input("fix_violation", received_id, "a different order under a ClOrdID already held");
-      refuse_unbound(engine, inbound, "duplicate_cl_ord_id", 6, "a different order under a ClOrdID already held");
+            {"differing_fields", comparison.differing_fields},
+            {"cl_ord_id_used_by", used_by_json(cl_ord_id)}});
+      classify_input("fix_violation", received_id, why);
+      say(std::format("Order refused: ClOrdID {} was already used by an earlier {} of this run",
+                      text_.put("orders.cl_ord_id", cl_ord_id), message_name(by.msg_type)));
+      refuse_unbound(engine, inbound, "duplicate_cl_ord_id", 6, why, order_named(cl_ord_id));
       return;
     }
   }
@@ -882,6 +975,14 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
     note("order_origin_unconfirmed", {{"event_id", received_id}, {"origin", fixtures::to_string(origin)}});
     classify_input("unexpected_in_scenario", received_id, "unconfirmed_origin");
     return;
+  }
+
+  // From here on the broker takes the order or answers it: its ClOrdID is spent.
+  if (!cl_ord_id.empty()) {
+    auto &use = cl_ord_ids_[cl_ord_id];
+    if (use.event_id == 0 || use.undecided) {
+      use = ClOrdIdUse{.event_id = received_id, .index = index};
+    }
   }
 
   const auto unmatched = [&](const std::string &code, int reason, std::string_view why, json candidates,
@@ -1153,21 +1254,6 @@ void ScenarioRun::on_step(fixtures::BrokerEngine &engine, std::size_t i) {
   maybe_finish();
 }
 
-char fix_status(model::OrdStatus status) noexcept {
-  switch (status) {
-  case model::OrdStatus::PendingNew:      return 'A';
-  case model::OrdStatus::New:             return '0';
-  case model::OrdStatus::PartiallyFilled: return '1';
-  case model::OrdStatus::Filled:          return '2';
-  case model::OrdStatus::Rejected:        return '8';
-  case model::OrdStatus::Canceled:        return '4';
-  case model::OrdStatus::Expired:         return 'C';
-  case model::OrdStatus::PendingCancel:   return '6';
-  case model::OrdStatus::PendingReplace:  return 'E';
-  }
-  return '8';
-}
-
 /// The answer to a request in a scenario without any expect --
 /// OrderCancelReject 102=1 when it names no order (or no single one), 0 for a
 /// done one, 99 otherwise -- and the on_unexpected policy. Which order it names
@@ -1228,9 +1314,11 @@ void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::
   }
   event["detail"] = error;
   const auto id = note(cancel ? "cancel_request_refused" : "replace_request_refused", event);
+  if (named.refers_to != RefersTo::unknown && !reject.cl_ord_id.empty()) {
+    cl_ord_ids_.try_emplace(reject.cl_ord_id, ClOrdIdUse{.msg_type = request.msg_type, .event_id = id});
+  }
   if (held != nullptr && !reject.cl_ord_id.empty()) {
-    // An order's own ClOrdID stays that order's, however a request uses it.
-    if (!order_cl_ord_ids_.contains(reject.cl_ord_id)
+    if (!an_orders(reject.cl_ord_id)
         && std::ranges::find(held->refused_cl_ord_ids, reject.cl_ord_id) == held->refused_cl_ord_ids.end()) {
       held->refused_cl_ord_ids.push_back(reject.cl_ord_id);
     }
@@ -1254,10 +1342,6 @@ void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::
   if (scenario_.on_unexpected == UnexpectedPolicy::end_run) {
     end_by_policy(engine, cancel ? "an OrderCancelRequest arrived" : "an OrderCancelReplaceRequest arrived");
   }
-}
-
-std::string_view message_name(model::RequestKind kind) noexcept {
-  return kind == model::RequestKind::cancel ? "OrderCancelRequest" : "OrderCancelReplaceRequest";
 }
 
 std::vector<OrderView> ScenarioRun::order_views() const {
@@ -1472,7 +1556,8 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
                                .ord_type = in.ord_type,
                                .body = in.body};
   const auto views = order_views();
-  request.routing = route(request.facts, views, earlier_requests_, order_cl_ord_ids_);
+  const auto cl_ord_id = in.cl_ord_id.value_or("");
+  request.routing = route(request.facts, views, earlier_requests_, cl_ord_ids_.contains(cl_ord_id));
   const auto &routing = request.routing;
   const std::optional<std::size_t> script = routing.order;
   const bool cancel = request.facts.kind == model::RequestKind::cancel;
@@ -1491,6 +1576,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
   logged.refers_to = std::string{to_string(routing.refers_to)};
   logged.route = std::string{to_string(routing.route)};
   logged.cl_ord_id_used = routing.cl_ord_id_used;
+  logged.cl_ord_id_used_by = used_by_json(cl_ord_id);
   logged.answer = "none";
   logged.event_id = note("request_received", {{"index", index},
                                               {"msg_type", std::string(1, in.msg_type)},
@@ -1499,13 +1585,16 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
                                               {"poss_resend", in.poss_resend},
                                               {"cl_ord_id", logged.cl_ord_id},
                                               {"orig_cl_ord_id", logged.orig_cl_ord_id},
+                                              {"cl_ord_id_used_by", logged.cl_ord_id_used_by},
                                               {"script", script ? json(scenario_.orders[*script].id) : json(nullptr)},
                                               {"refers_to", logged.refers_to},
                                               {"route", logged.route}});
   // Its ClOrdID is spent, unless the request named no order at all (FaultHex
   // policy: a client that corrects a mistyped OrigClOrdID may keep ClOrdID).
   if (routing.is_new() && routing.route != Route::unknown_order) {
-    earlier_requests_.push_back(EarlierRequest{.cl_ord_id = in.cl_ord_id.value_or(""),
+    cl_ord_ids_.try_emplace(cl_ord_id, ClOrdIdUse{.msg_type = in.msg_type, .event_id = logged.event_id});
+    earlier_requests_.push_back(EarlierRequest{.kind = request.facts.kind,
+                                               .cl_ord_id = cl_ord_id,
                                                .body = in.body,
                                                .order = script,
                                                .refers_to = routing.refers_to});
@@ -1513,10 +1602,9 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
   requests_.push_back(std::move(logged));
   auto &record = requests_.back();
   request.record = requests_.size() - 1;
-  // An order's own ClOrdID stays that order's, however a request uses it.
   const auto refused = [&](std::size_t s) {
-    if (!order_cl_ord_ids_.contains(in.cl_ord_id.value_or(""))) {
-      scripts_[s].refused_cl_ord_ids.push_back(in.cl_ord_id.value_or(""));
+    if (!an_orders(cl_ord_id)) {
+      scripts_[s].refused_cl_ord_ids.push_back(cl_ord_id);
     }
   };
 
@@ -2279,6 +2367,7 @@ json ScenarioRun::requests_json() const {
                           {"order_id", r.order_id.empty() ? json(nullptr) : json(r.order_id)},
                           {"refers_to", r.refers_to},
                           {"route", r.route},
+                          {"cl_ord_id_used_by", r.cl_ord_id_used_by},
                           {"decision", r.decision},
                           {"answer", r.answer},
                           {"cxl_rej_reason", r.cxl_rej_reason < 0 ? json(nullptr) : json(r.cxl_rej_reason)},
@@ -2371,6 +2460,10 @@ void ScenarioRun::explain_open_scripts(std::vector<std::string> &out) const {
     const auto &id = scenario_.orders[i].id;
     if (scripts_[i].state == ScriptState::unbound && unmatched_count_ == 0) {
       out.push_back(std::format("Script '{}' never got its order; the run ended by {}", id, to_string(termination_)));
+      if (conflicting_orders_ > 0) {
+        out.push_back(std::format("  {} order(s) were refused for a ClOrdID already used; a new order needs a new ClOrdID",
+                                  conflicting_orders_));
+      }
     }
     for (const auto &e : scripts_[i].expects) {
       if (e.result == ExpectResult::not_evaluated) {
@@ -2860,8 +2953,8 @@ std::vector<std::string> ScenarioRun::warnings(Status status, const fixtures::En
                               repeated_deliveries_));
   }
   if (conflicting_orders_ > 0) {
-    out.push_back(std::format("{} order(s) reused a ClOrdID already held with different content; rejected with "
-                              "OrdRejReason 6 without using a script",
+    out.push_back(std::format("{} order(s) reused a ClOrdID an earlier order, cancel or replace of the run had used; "
+                              "rejected with OrdRejReason 6 without using a script",
                               conflicting_orders_));
   }
   if (!outside_orders_.empty()) {
