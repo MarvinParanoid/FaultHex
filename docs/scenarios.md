@@ -989,11 +989,14 @@ requests and replace requests together. FaultHex checks one run. The first
 message the broker takes or refuses under a ClOrdID uses it up, whatever becomes of
 the order or the request later: filled, canceled, replaced, refused.
 
-Two kinds of messages do not use up their ClOrdID:
+These messages do not use up their ClOrdID:
 
 - a request whose OrigClOrdID names no order of the run (CxlRejReason 1): correct
   the OrigClOrdID and send it again;
-- a message the FIX engine itself rejects (35=3): the scenario never sees it.
+- a message the FIX engine itself rejects (35=3): the scenario never sees it;
+- an order with PossDupFlag or PossResend that the run has not seen before: it gets
+  no answer. The order can still come under that ClOrdID without the flag. A request
+  cannot use it: it is refused, and from then on the ClOrdID is used up.
 
 What a **new order** (35=D) under a used ClOrdID gets:
 
@@ -1003,33 +1006,39 @@ What a **new order** (35=D) under a used ClOrdID gets:
 | the same order, and the run refused it | the same refusal again; none if marked PossDupFlag or PossResend |
 | another order, a cancel request or a replace request | ExecutionReport ExecType 8, OrdRejReason 6, Text `duplicate_cl_ord_id` |
 
-The refused order takes no script and changes nothing in the book. The refusal
-follows FIX 4.4 Vol 4, order state matrix F.1.a: when an order of the run goes by
-that ClOrdID, or did before a replace, the report combines the reject with **that
-order's status**:
+An order without Symbol, Side or OrderQty cannot be answered with an
+ExecutionReport. It gets the BusinessMessageReject for what it lacks, whatever its
+ClOrdID.
+
+The refused order takes no script and changes nothing in the book. FIX 4.4 Vol 4,
+order state matrix F.1.a, shows a second order under the ClOrdID of a working one:
+the report combines the reject with **the first order's status**. FaultHex does so
+whenever an order of the run goes by that ClOrdID, did before a replace, or has an
+open request under it:
 
 ```text
 35=8  37=<OrderID of the order that has L3>  11=L3  150=8  39=0  38=100  14=0  151=100  103=6  58=duplicate_cl_ord_id
 ```
 
 ExecType 8 says that the new order was rejected. OrdStatus, OrderQty, CumQty,
-LeavesQty, AvgPx, Symbol and Side are those of the order that has the ClOrdID: it is
-still working. Do not take ExecType 8 alone for the end of it. When no order goes by
-the ClOrdID (a refused request or a refused order used it), OrderID is `NONE`,
-OrdStatus is 8 and the quantities are zero, as in other rejections.
+LeavesQty, AvgPx, Symbol and Side are those of the order that has the ClOrdID, which
+the reject does not change. In the example it is still working: do not take ExecType
+8 for the end of it. When no order goes by the ClOrdID (a refused request used it, or
+an order no script took), OrderID is `NONE`, OrdStatus is 8 and CumQty, LeavesQty and
+AvgPx are zero, as in other rejections.
 
-An order that arrived with PossDupFlag or PossResend and was not known to the run
-got no answer. The same ClOrdID can still come as an order without these flags, but
-not as a request.
+If the ClOrdID is that of your cancel or replace still open, this report is not the
+answer to the request. A refused request is always answered with an
+OrderCancelReject (35=9).
 
-FIX lets a broker answer a repeat marked PossResend with the order's status
-(matrix F.1.b), and take one it has not seen as a new order. FaultHex does
-neither.
+This is FaultHex policy where it differs from FIX: a broker should answer an order
+marked PossResend that it has seen with the order's status, and take one it has not
+seen as a new order (message 35=D, matrix F.1.b). FaultHex answers neither.
 
 `events.jsonl` records a refused reuse as `order_conflicts_with_held_clordid`, with
 `cl_ord_id_used_by`: the message type (`D`, `F` or `G`) and the event of the first
 message under that ClOrdID. `request_received` and `requests` in `summary.json`
-carry the same field, `null` when the request is the first. `order_refused` has
+carry the same field, `null` when no message has used the ClOrdID up before. `order_refused` has
 `about_order`, the OrderID whose status the refusal carried, or `null`. The terminal
 names the ClOrdID and the kind of message that used it.
 

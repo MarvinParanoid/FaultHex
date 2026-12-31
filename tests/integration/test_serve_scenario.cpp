@@ -630,7 +630,11 @@ TEST_CASE("scenario: a repeated order is ignored, a conflicting one refused with
       ++refused;
       CHECK(tag(er, 11) == "SYN-F3-A");
       CHECK(tag(er, 103) == "6");
-      CHECK(tag(er, 38) == "50"); // as received
+      // The reject combined with the status of the order that has the ClOrdID
+      // (FIX 4.4 Vol 4, order state matrix F.1.a): its quantity, not the 50 refused.
+      CHECK(tag(er, 38) == "100");
+      CHECK(tag(er, 37) != "NONE");
+      CHECK(tag(er, 39) != "8");
     }
   }
   CHECK(refused == 1);

@@ -60,8 +60,8 @@ change interfaces.
 
 - **The rejection of an order that reuses an order's ClOrdID carries that order's
   status.** OrderID, OrdStatus, OrderQty, CumQty, LeavesQty, AvgPx, Symbol and Side
-  are those of the order that has the ClOrdID, as the FIX 4.4 order state matrix
-  F.1.a shows. They were OrderID `NONE`, OrdStatus 8 and zeros, which read as if the
+  are those of the order that has the ClOrdID, after the FIX 4.4 order state matrix
+  F.1.a. They were OrderID `NONE`, OrdStatus 8 and zeros, which read as if the
   working order had been rejected. ExecType 8 and OrdRejReason 6 are unchanged.
 - **An order the broker refused has used up its ClOrdID.** Another order under it is
   rejected with OrdRejReason 6; it could take a script before. The same order

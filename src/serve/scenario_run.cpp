@@ -476,9 +476,17 @@ private:
     std::uint64_t event_id{};
     std::size_t index{}; ///< an order's, among the engine's inbound orders
     /// An order neither taken nor answered (unconfirmed origin, a later
-    /// session): its ClOrdID is spent for requests, not for the order itself.
+    /// session). No request can take its ClOrdID; the order itself still can,
+    /// unless a request was refused under it meanwhile.
     bool undecided{};
   };
+  /// `use` has been taken or answered: its ClOrdID is spent, unless it was.
+  void spend(const std::string &cl_ord_id, const ClOrdIdUse &use) {
+    auto &by = cl_ord_ids_[cl_ord_id];
+    if (by.event_id == 0 || by.undecided) {
+      by = use;
+    }
+  }
   std::map<std::string, ClOrdIdUse> cl_ord_ids_;
 
   // M1.3.
@@ -908,7 +916,7 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
   }
   const auto received_id = note("order_received", event);
   const auto cl_ord_id = inbound.order ? inbound.order->cl_ord_id : inbound.body.cl_ord_id.value_or("");
-  if (inbound.order) {
+  if (!cl_ord_id.empty()) {
     cl_ord_ids_.try_emplace(cl_ord_id, ClOrdIdUse{.event_id = received_id, .index = index, .undecided = true});
   }
 
@@ -924,7 +932,8 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
 
   // SC-1: a ClOrdID already spent, by an order or by a request about one. The
   // order that spent it again is a repeated delivery if the run took it, and
-  // refused again if it did not. Anything else under that ClOrdID is refused
+  // refused again if it did not (ignored if marked as a possible duplicate, as
+  // such an order is never answered). Anything else under that ClOrdID is refused
   // without consuming a script.
   if (const auto used = cl_ord_ids_.find(cl_ord_id); used != cl_ord_ids_.end() && !used->second.undecided) {
     const auto by = used->second;
@@ -938,10 +947,10 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
                                                                : !first.order && !inbound.order;
       repeat = decide(comparison.kind, modelled_equal) == LaterDecision::ignore_as_repeat;
     }
-    if (repeat && held) {
+    if (repeat && (held || origin != fixtures::OrderOrigin::confirmed)) {
       ++repeated_deliveries_;
       note("order_repeated", {{"event_id", received_id}, {"correspondence", to_string(comparison.kind)}});
-      classify_input("conformant", received_id, "repeated delivery of an order already held");
+      classify_input("conformant", received_id, "repeated delivery of an order already received");
       return;
     }
     // An unreadable order without the fields an ExecutionReport repeats cannot
@@ -957,9 +966,12 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
             {"differing_fields", comparison.differing_fields},
             {"cl_ord_id_used_by", used_by_json(cl_ord_id)}});
       classify_input("fix_violation", received_id, why);
-      say(std::format("Order refused: ClOrdID {} was already used by an earlier {} of this run",
-                      text_.put("orders.cl_ord_id", cl_ord_id), message_name(by.msg_type)));
       refuse_unbound(engine, inbound, "duplicate_cl_ord_id", 6, why, order_named(cl_ord_id));
+      constexpr std::size_t kMostSaid = 5; // a client may loop on one ClOrdID; the warning has the count
+      if (conflicting_orders_ <= kMostSaid) {
+        say(std::format("Order refused: ClOrdID {} was already used by an earlier {} of this run",
+                        text_.put("orders.cl_ord_id", cl_ord_id), message_name(by.msg_type)));
+      }
       return;
     }
   }
@@ -979,10 +991,7 @@ void ScenarioRun::on_order(fixtures::BrokerEngine &engine, std::size_t index) {
 
   // From here on the broker takes the order or answers it: its ClOrdID is spent.
   if (!cl_ord_id.empty()) {
-    auto &use = cl_ord_ids_[cl_ord_id];
-    if (use.event_id == 0 || use.undecided) {
-      use = ClOrdIdUse{.event_id = received_id, .index = index};
-    }
+    spend(cl_ord_id, ClOrdIdUse{.event_id = received_id, .index = index});
   }
 
   const auto unmatched = [&](const std::string &code, int reason, std::string_view why, json candidates,
@@ -1315,7 +1324,7 @@ void ScenarioRun::answer_unhandled_request(fixtures::BrokerEngine &engine, std::
   event["detail"] = error;
   const auto id = note(cancel ? "cancel_request_refused" : "replace_request_refused", event);
   if (named.refers_to != RefersTo::unknown && !reject.cl_ord_id.empty()) {
-    cl_ord_ids_.try_emplace(reject.cl_ord_id, ClOrdIdUse{.msg_type = request.msg_type, .event_id = id});
+    spend(reject.cl_ord_id, ClOrdIdUse{.msg_type = request.msg_type, .event_id = id});
   }
   if (held != nullptr && !reject.cl_ord_id.empty()) {
     if (!an_orders(reject.cl_ord_id)
@@ -1592,7 +1601,7 @@ void ScenarioRun::on_request(fixtures::BrokerEngine &engine, std::size_t index, 
   // Its ClOrdID is spent, unless the request named no order at all (FaultHex
   // policy: a client that corrects a mistyped OrigClOrdID may keep ClOrdID).
   if (routing.is_new() && routing.route != Route::unknown_order) {
-    cl_ord_ids_.try_emplace(cl_ord_id, ClOrdIdUse{.msg_type = in.msg_type, .event_id = logged.event_id});
+    spend(cl_ord_id, ClOrdIdUse{.msg_type = in.msg_type, .event_id = logged.event_id});
     earlier_requests_.push_back(EarlierRequest{.kind = request.facts.kind,
                                                .cl_ord_id = cl_ord_id,
                                                .body = in.body,
@@ -2456,14 +2465,16 @@ void ScenarioRun::explain_open_scripts(std::vector<std::string> &out) const {
   for (const auto &refusal : session_evidence_.engine_refusals()) {
     out.push_back(std::format("{}; the scenario never saw it", refusal));
   }
+  if (conflicting_orders_ > 0
+      && std::ranges::any_of(scripts_, [](const ScriptRun &s) { return s.state == ScriptState::unbound; })) {
+    out.push_back(std::format("{} order(s) were refused for a ClOrdID already used in the run; a new order, a corrected "
+                              "one too, needs a new ClOrdID",
+                              conflicting_orders_));
+  }
   for (std::size_t i = 0; i < scripts_.size(); ++i) {
     const auto &id = scenario_.orders[i].id;
     if (scripts_[i].state == ScriptState::unbound && unmatched_count_ == 0) {
       out.push_back(std::format("Script '{}' never got its order; the run ended by {}", id, to_string(termination_)));
-      if (conflicting_orders_ > 0) {
-        out.push_back(std::format("  {} order(s) were refused for a ClOrdID already used; a new order needs a new ClOrdID",
-                                  conflicting_orders_));
-      }
     }
     for (const auto &e : scripts_[i].expects) {
       if (e.result == ExpectResult::not_evaluated) {
@@ -2949,7 +2960,7 @@ std::vector<std::string> ScenarioRun::warnings(Status status, const fixtures::En
                               refused_while_pending_));
   }
   if (repeated_deliveries_ > 0) {
-    out.push_back(std::format("an order already held was delivered again {} time(s); it was not executed again",
+    out.push_back(std::format("an order already received was delivered again {} time(s); it was not executed again",
                               repeated_deliveries_));
   }
   if (conflicting_orders_ > 0) {
