@@ -103,6 +103,14 @@ the strict form, at most two decimals. Whether a later order repeats an
 earlier one is still decided on the text as received, so the same ClOrdID with
 `100.00` and then `100.0000` is not a repeat.
 
+## ClOrdIDs
+
+An order goes by one ClOrdID at a time: its own, then that of each request the
+broker accepted. The broker's book never holds two orders that go, went, or with
+an open request may go by the same one. A new order or a request under a ClOrdID the
+run has seen is refused before it reaches the book; see
+[ClOrdIDs in a run](scenarios.md#clordids-in-a-run).
+
 Each ledger keeps the **exact** cost of what it executed:
 
 ```

@@ -534,7 +534,9 @@ difference. `refers_to` in the artifacts says how it was found:
 
 A ClOrdID in use therefore never loses its order to an old or refused one of
 another order. Two orders in the same group are `ambiguous`; a ClOrdID nobody
-used is `unknown`.
+used is `unknown`. As no ClOrdID is taken twice (see
+[ClOrdIDs in a run](#clordids-in-a-run)), only one refused for two orders can be
+`ambiguous`.
 
 **A second request while the first is open.** Your application may send L4
 with OrigClOrdID L3 while the replace L3 of order L1 is still pending. FaultHex
@@ -560,8 +562,9 @@ ClOrdID. The same message again, with PossResend, PossDupFlag or neither, is a
 repeated delivery: recorded, not answered, and not carried out, even if it could
 be by then. A new TransactTime does not make it a new request. The same ClOrdID
 with other content is refused with CxlRejReason 6. Only a request about an unknown
-order leaves its ClOrdID free. A scenario without `expect` checks no ClOrdID for
-reuse and answers a repeated request again.
+order leaves its ClOrdID free. A scenario without `expect` refuses every request
+anyway: it does not check a request's ClOrdID for reuse and answers a repeated
+request again.
 
 **OrigClOrdID in the other refusals** is the one your request named, of a stale
 request too. That is FaultHex policy: FIX 4.4 (message 35=9 and its order state
@@ -974,9 +977,61 @@ assert [r["state"] for r in order["repeats"]] == ["sent"]
   [Cancel and replace on request](#cancel-and-replace-on-request).
 - Any other application message is answered with a BusinessMessageReject,
   and handled as `on_unexpected` says.
-- A repeated ClOrdID for an order the broker already holds is ignored when
-  it is the same order, and rejected (OrdRejReason 6) when it differs.
-- PossDup and PossResend orders are recorded and not acted on.
+- An order whose ClOrdID the run has seen is a repeat or is refused: see
+  [ClOrdIDs in a run](#clordids-in-a-run).
+- An order with PossDupFlag or PossResend that the run has not seen before is
+  recorded, not executed and not answered.
+
+## ClOrdIDs in a run
+
+FIX 4.4 asks for a ClOrdID that is unique within a trading day, for orders, cancel
+requests and replace requests together. FaultHex checks one run. The first
+message the broker takes or refuses under a ClOrdID uses it up, whatever becomes of
+the order or the request later: filled, canceled, replaced, refused.
+
+Two kinds of messages do not use up their ClOrdID:
+
+- a request whose OrigClOrdID names no order of the run (CxlRejReason 1): correct
+  the OrigClOrdID and send it again;
+- a message the FIX engine itself rejects (35=3): the scenario never sees it.
+
+What a **new order** (35=D) under a used ClOrdID gets:
+
+| The ClOrdID was used by | Answer |
+|---|---|
+| the same order (TransactTime aside), and the run took it | none; recorded as a repeated delivery, with or without PossDupFlag or PossResend |
+| the same order, and the run refused it | the same refusal again; none if marked PossDupFlag or PossResend |
+| another order, a cancel request or a replace request | ExecutionReport ExecType 8, OrdRejReason 6, Text `duplicate_cl_ord_id` |
+
+The refused order takes no script and changes nothing in the book. The refusal
+follows FIX 4.4 Vol 4, order state matrix F.1.a: when an order of the run goes by
+that ClOrdID, or did before a replace, the report combines the reject with **that
+order's status**:
+
+```text
+35=8  37=<OrderID of the order that has L3>  11=L3  150=8  39=0  38=100  14=0  151=100  103=6  58=duplicate_cl_ord_id
+```
+
+ExecType 8 says that the new order was rejected. OrdStatus, OrderQty, CumQty,
+LeavesQty, AvgPx, Symbol and Side are those of the order that has the ClOrdID: it is
+still working. Do not take ExecType 8 alone for the end of it. When no order goes by
+the ClOrdID (a refused request or a refused order used it), OrderID is `NONE`,
+OrdStatus is 8 and the quantities are zero, as in other rejections.
+
+An order that arrived with PossDupFlag or PossResend and was not known to the run
+got no answer. The same ClOrdID can still come as an order without these flags, but
+not as a request.
+
+FIX lets a broker answer a repeat marked PossResend with the order's status
+(matrix F.1.b), and take one it has not seen as a new order. FaultHex does
+neither.
+
+`events.jsonl` records a refused reuse as `order_conflicts_with_held_clordid`, with
+`cl_ord_id_used_by`: the message type (`D`, `F` or `G`) and the event of the first
+message under that ClOrdID. `request_received` and `requests` in `summary.json`
+carry the same field, `null` when the request is the first. `order_refused` has
+`about_order`, the OrderID whose status the refusal carried, or `null`. The terminal
+names the ClOrdID and the kind of message that used it.
 
 ## Verdicts and artifacts
 

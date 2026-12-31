@@ -32,6 +32,12 @@ change interfaces.
 - **A reused ClOrdID no longer stops the script while a request is open.** The
   refusal failed the next `expect`, and the open request was never answered. It is
   now refused as before and listed in `unexpected`; the script goes on.
+- **A new order can no longer take the ClOrdID of a cancel or replace request.**
+  The order was taken while the request was open or after it was refused, and two
+  orders could go by one ClOrdID: requests naming it reached the wrong order or
+  none. After the request was accepted, the run ended as an ERROR of the broker
+  itself (`ledger_refused`). Such an order is now rejected with OrdRejReason 6 and
+  `duplicate_cl_ord_id`, at whatever moment it comes, and the scenario goes on.
 - **`broker_state.json` → `cancel_rejects`** lists the refusals of a scenario
   without `expect` too, as `docs/scenarios.md` says.
 
@@ -43,11 +49,24 @@ change interfaces.
   `route` the new value `ambiguous_order`. The events `cancel_request_refused` and
   `replace_request_refused` also name the request (`cl_ord_id`, `orig_cl_ord_id`,
   `refers_to`).
+- **`cl_ord_id_used_by`** in the event of a refused order that reused a ClOrdID, in
+  `request_received` and in `requests`: the message type and event of the first
+  message under that ClOrdID. `about_order` in `order_refused`: the OrderID whose
+  status the refusal carried.
 - **The terminal says why an expected request did not count:** a repeat of one
   already received, or one refused earlier, with its ClOrdID, time and reason.
 
 ### Changed
 
+- **The rejection of an order that reuses an order's ClOrdID carries that order's
+  status.** OrderID, OrdStatus, OrderQty, CumQty, LeavesQty, AvgPx, Symbol and Side
+  are those of the order that has the ClOrdID, as the FIX 4.4 order state matrix
+  F.1.a shows. They were OrderID `NONE`, OrdStatus 8 and zeros, which read as if the
+  working order had been rejected. ExecType 8 and OrdRejReason 6 are unchanged.
+- **An order the broker refused has used up its ClOrdID.** Another order under it is
+  rejected with OrdRejReason 6; it could take a script before. The same order
+  again gets the same refusal, as before. Send a corrected order under a new
+  ClOrdID.
 - **A refused request uses up its ClOrdID in more cases.** This follows from the
   first fix: a request that names an open one used to be about no order and could
   be sent again, unchanged, once the open one was accepted. It is now a repeat of
