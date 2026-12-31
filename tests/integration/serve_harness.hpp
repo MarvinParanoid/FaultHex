@@ -222,16 +222,12 @@ public:
     return false;
   }
 
-  /// Waits until the run has printed a line containing `text`.
-  [[nodiscard]] bool wait_printed(std::string_view text) const {
+  /// Waits until the run has printed `count` lines containing `text`.
+  [[nodiscard]] bool wait_printed(std::string_view text, std::ptrdiff_t count = 1) const {
     std::unique_lock lock(mutex_);
     return changed_.wait_for(lock, kTimeout, [&] {
-      for (const auto &line : lines_) {
-        if (line.find(text) != std::string::npos) {
-          return true;
-        }
-      }
-      return false;
+      return std::ranges::count_if(lines_, [&](const std::string &line) { return line.find(text) != std::string::npos; })
+             >= count;
     });
   }
 

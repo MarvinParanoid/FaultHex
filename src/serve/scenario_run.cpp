@@ -136,6 +136,9 @@ struct ExpectRecord {
   ExpectResult result{ExpectResult::not_reached};
   std::int64_t activated_ms{-1};
   std::int64_t deadline_ms{-1};
+  /// From when a request can be the client's answer to this step: the report
+  /// before it (F-M48). The window opens a moment later, or after_ms later.
+  std::int64_t reacts_from_ms{-1};
   std::int64_t observed_ms{-1};
   bool early{}; ///< the request had arrived before the window opened, and was held
   // The request that decided it, if one did.
@@ -1700,6 +1703,13 @@ void ScenarioRun::activate_expect(fixtures::BrokerEngine &engine, std::size_t i)
   e->result = ExpectResult::waiting;
   e->activated_ms = ms_since_start(now);
   e->deadline_ms = e->activated_ms + e->within_ms;
+  e->reacts_from_ms = e->activated_ms;
+  for (const auto &done : script.steps) { // in order: the last one that reported counts
+    const auto action = scenario_.orders[i].steps[done.index].action;
+    if (action != Action::expect && action != Action::repeat_report) {
+      e->reacts_from_ms = done.actual_ms;
+    }
+  }
   script.active = static_cast<std::size_t>(e - script.expects.data());
   script.expect_timer = queue_.schedule(now + std::chrono::milliseconds{e->within_ms}, tag(TimerKind::expect_deadline, i));
   record.event_id = note("expectation_activated", {{"script", scenario_.orders[i].id},
@@ -1736,7 +1746,7 @@ void ScenarioRun::on_expect_deadline(fixtures::BrokerEngine &engine, std::size_t
   }
   script.active.reset();
   const bool some = std::ranges::any_of(
-      requests_, [&](const RequestRecord &r) { return r.script == i && r.received_ms >= e.activated_ms; });
+      requests_, [&](const RequestRecord &r) { return r.script == i && r.received_ms >= e.reacts_from_ms; });
   fail_expectation(i, e, ExpectResult::not_received,
                    std::format("no {}{} for this order within {} ms", some ? "new, acceptable " : "",
                                message_name(e.request), e.within_ms));
@@ -2384,7 +2394,7 @@ void ScenarioRun::explain_not_received(std::vector<std::string> &out, const Expe
     }
   }
   std::vector<std::string> about;
-  bool in_window = false;
+  bool some = false; // a request since the report before the step: the client cannot see the window open
   std::size_t unnamed = 0;
   std::size_t unnamed_reused = 0;
   std::size_t ambiguous = 0;
@@ -2394,7 +2404,7 @@ void ScenarioRun::explain_not_received(std::vector<std::string> &out, const Expe
       break;
     }
     if (!r.script) {
-      if (r.received_ms >= e.activated_ms && r.decision != "duplicate_delivery") {
+      if (r.received_ms >= e.reacts_from_ms && r.decision != "duplicate_delivery") {
         const bool several = r.refers_to == to_string(RefersTo::ambiguous);
         ambiguous += several ? 1U : 0U;
         unnamed += several ? 0U : 1U;
@@ -2405,7 +2415,7 @@ void ScenarioRun::explain_not_received(std::vector<std::string> &out, const Expe
     if (*r.script != script) {
       continue;
     }
-    in_window = in_window || r.received_ms >= e.activated_ms;
+    some = some || r.received_ms >= e.reacts_from_ms;
     const auto what = r.msg_type == 'F' ? message_name(model::RequestKind::cancel) : message_name(model::RequestKind::replace);
     if (r.decision == "duplicate_delivery") {
       about.push_back(std::format("  at {} ms, {} ClOrdID {}: repeats a request already received (same ClOrdID, same "
@@ -2417,7 +2427,7 @@ void ScenarioRun::explain_not_received(std::vector<std::string> &out, const Expe
     }
   }
   out.push_back(std::format("Observed: no {}request about this order in the window ({} ms to {} ms)",
-                            in_window ? "usable " : "", e.activated_ms, e.deadline_ms));
+                            some ? "usable " : "", e.activated_ms, e.deadline_ms));
   if (!about.empty()) {
     out.emplace_back("Requests about this order that did not count:");
     for (std::size_t k = 0; k < about.size() && k < kMost; ++k) {

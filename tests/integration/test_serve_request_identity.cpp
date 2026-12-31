@@ -434,19 +434,35 @@ TEST_CASE("identity: after the refusal the next request works", "[serve][identit
 }
 
 // The ClOrdID of a request refused with CxlRejReason 3 is spent. The same
-// message again is a repeat: no answer, whatever the order's state by then.
-TEST_CASE("identity: a refused request sent again is a repeat, and the console says so",
-          "[serve][identity][fix-17-diag]") {
-  const std::string flag = GENERATE("", "PossResend");
-  INFO("sent again with: " << flag);
+// message again is a repeat: no answer, whatever the order's state by then,
+// and it does not meet the next expect.
+//
+// The client may repeat it at once on Replaced, and the broker opens the
+// window of the next expect only after that report: a step of its own. So a
+// repeat can come before the window, and what the console says must not depend
+// on which was first. Each side has its test, and each proves by the run's own
+// record that the repeat came where the test means it to.
+namespace {
+
+struct RepeatedL4 {
+  json repeat;     ///< the second L4 in summary.json
+  json expect;     ///< the expect it did not meet
+  std::string why; ///< the console's explanation
+};
+
+/// L4 is refused while L3 is pending and sent again after Replaced: once the
+/// window of the second expect is open, or, `before_window`, at once on the
+/// report, with that window opening 4 s later.
+RepeatedL4 repeat_l4(bool before_window, const std::string &flag) {
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
-               scenario_of({order_plan("o1", R"({ "ack": {} },
-                                 { "expect": { "request": "replace", "within_ms": 6000 } },
-                                 { "pending_replace": {} },
-                                 { "accept_replace": {}, "after_ms": 4000 },
-                                 { "expect": { "request": "replace", "within_ms": 3000 } },
-                                 { "accept_replace": {} },
-                                 { "hold": {} })")}));
+               scenario_of({order_plan("o1", std::format(R"({{ "ack": {{}} }},
+                                 {{ "expect": {{ "request": "replace", "within_ms": 6000 }} }},
+                                 {{ "pending_replace": {{}} }},
+                                 {{ "accept_replace": {{}}, "after_ms": 4000 }},
+                                 {{ "expect": {{ "request": "replace", "within_ms": {} }}, "after_ms": {} }},
+                                 {{ "accept_replace": {{}} }},
+                                 {{ "hold": {{}} }})",
+                                                         before_window ? 500 : 3000, before_window ? 4000 : 0))}));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(new_order("L1")));
   REQUIRE(initiator->wait_app(1, kTimeout));
@@ -455,6 +471,9 @@ TEST_CASE("identity: a refused request sent again is a repeat, and the console s
   const auto l4 = replace("L4", "L3", "102.00");
   REQUIRE(initiator->send(l4));
   REQUIRE(initiator->wait_app(4, kTimeout));
+  if (!before_window) {
+    REQUIRE(run.wait_printed("expecting a replace request", 2)); // the second window is open
+  }
   auto again = l4;
   if (flag == "PossResend") {
     again.getHeader().setField(FIX::FIELD::PossResend, "Y");
@@ -469,17 +488,41 @@ TEST_CASE("identity: a refused request sent again is a repeat, and the console s
                                     "8 5/0 L3 L1 100@101.00 cum 0"});
   CHECK(outcome.status == Status::fail);
   const auto summary = read_json(run.out() / "summary.json");
-  CHECK(summary.at("client_expectations").at("listed").at(1).at("result") == "not_received");
-  const auto repeat = request_named(summary, "L4", 1);
-  CHECK(repeat.at("poss_resend") == (flag == "PossResend"));
-  CHECK(repeat.at("route") == "duplicate_delivery");
-  CHECK(repeat.at("answer") == "none");
-  CHECK(repeat.at("sent_orig_cl_ord_id").is_null());
-  const auto why = joined(summary.at("diagnosis"));
-  INFO(why);
-  CHECK(contains(why, "L4"));
-  CHECK(contains(why, "repeats a request already received"));
-  CHECK_FALSE(contains(why, "no request about this order"));
+  RepeatedL4 out{.repeat = request_named(summary, "L4", 1),
+                 .expect = summary.at("client_expectations").at("listed").at(1),
+                 .why = joined(summary.at("diagnosis"))};
+  CHECK(out.expect.at("result") == "not_received");
+  CHECK(out.repeat.at("poss_resend") == (flag == "PossResend"));
+  CHECK(out.repeat.at("route") == "duplicate_delivery");
+  CHECK(out.repeat.at("answer") == "none");
+  CHECK(out.repeat.at("sent_orig_cl_ord_id").is_null());
+  INFO(out.why);
+  CHECK(contains(out.why, "L4"));
+  CHECK(contains(out.why, "repeats a request already received"));
+  CHECK(contains(out.why, "no usable request about this order"));
+  CHECK_FALSE(contains(out.why, "no request about this order"));
+  CHECK(contains(out.why, "no new, acceptable OrderCancelReplaceRequest"));
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("identity: a refused request sent again in the window is a repeat, and the console says so",
+          "[serve][identity][fix-17-diag]") {
+  const std::string flag = GENERATE("", "PossResend");
+  INFO("sent again with: " << flag);
+  const auto run = repeat_l4(false, flag);
+  const auto received = run.repeat.at("received_ms").get<std::int64_t>();
+  CHECK(received >= run.expect.at("activated_ms").get<std::int64_t>());
+  CHECK(received <= run.expect.at("deadline_ms").get<std::int64_t>());
+}
+
+TEST_CASE("identity: a refused request sent again before the window is a repeat, and the console says so",
+          "[serve][identity][fix-17-diag]") {
+  const std::string flag = GENERATE("", "PossResend");
+  INFO("sent again with: " << flag);
+  const auto run = repeat_l4(true, flag);
+  CHECK(run.repeat.at("received_ms").get<std::int64_t>() < run.expect.at("activated_ms").get<std::int64_t>());
 }
 
 // The other way to wait in vain: the second replace came while the first was
@@ -911,21 +954,31 @@ TEST_CASE("identity: a request refused as ambiguous is not carried out later", "
   CHECK(tag_text(message(*initiator, "8", "K2"), 37) != order_id_of(*initiator, "L1"));
 }
 
-// What the console says of requests that named no order.
+// What the console says of requests that named no order: in the window, and
+// sent at once on the report before it.
 TEST_CASE("identity: the console counts requests that named no order", "[serve][identity][fix-17-diag]") {
+  const bool before_window = GENERATE(false, true);
+  INFO("before the window: " << before_window);
   ServeRun run(Timeouts{}, std::nullopt, {}, {},
-               scenario_of({order_plan("o1", R"({ "ack": {} },
-                                 { "expect": { "request": "cancel", "within_ms": 3000 } },
-                                 { "accept_cancel": {} })")}));
+               scenario_of({order_plan("o1", std::format(R"({{ "ack": {{}} }},
+                                 {{ "expect": {{ "request": "cancel", "within_ms": {} }}, "after_ms": {} }},
+                                 {{ "accept_cancel": {{}} }})",
+                                                         before_window ? 500 : 3000, before_window ? 4000 : 0))}));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(new_order("L1")));
   REQUIRE(initiator->wait_app(1, kTimeout));
-  REQUIRE(run.wait_printed("expecting a cancel request"));
+  if (!before_window) {
+    REQUIRE(run.wait_printed("expecting a cancel request"));
+  }
   REQUIRE(initiator->send(cancel("L1", "NOPE")));
   const auto &outcome = run.finish();
   initiator->stop();
   CHECK(outcome.status == Status::fail);
-  const auto why = joined(read_json(run.out() / "summary.json").at("diagnosis"));
+  const auto summary = read_json(run.out() / "summary.json");
+  CHECK((request_named(summary, "L1").at("received_ms").get<std::int64_t>()
+         < summary.at("client_expectations").at("listed").at(0).at("activated_ms").get<std::int64_t>())
+        == before_window);
+  const auto why = joined(summary.at("diagnosis"));
   INFO(why);
   CHECK(contains(why, "1 request(s) naming no order of this run"));
   CHECK(contains(why, "1 of them with a ClOrdID already used"));
