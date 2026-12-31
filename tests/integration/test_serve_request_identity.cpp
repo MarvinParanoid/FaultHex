@@ -646,10 +646,10 @@ TEST_CASE("identity: a refused reuse never takes over another order's ClOrdID", 
   CHECK(contains(why, "L3"));
 }
 
-// Two live orders under one ClOrdID: a new order took the ID of another
-// order's open request. A cancel naming it could be about either, so the
-// broker touches neither.
-TEST_CASE("identity: an OrigClOrdID two orders use names neither", "[serve][identity][c09c]") {
+// FIX17-06. A new order cannot take the ClOrdID of another order's open request:
+// it is refused, and a cancel naming that ClOrdID is about the one order that
+// has it, whichever comes first in the scenario.
+TEST_CASE("identity: a new order cannot take an open request's ClOrdID", "[serve][identity][c09c][fix17-06]") {
   const bool a_first = GENERATE(true, false);
   INFO("the order with the open request comes first: " << a_first);
   const auto a = order_plan("a", kReplaceStaysOpen);
@@ -664,25 +664,20 @@ TEST_CASE("identity: an OrigClOrdID two orders use names neither", "[serve][iden
   REQUIRE(initiator->wait_app(2, kTimeout));
   REQUIRE(initiator->send(new_order("L3", "200")));
   REQUIRE(initiator->wait_app(3, kTimeout));
-  REQUIRE(initiator->send(cancel("K", "L3", "200")));
+  REQUIRE(initiator->send(cancel("K", "L3")));
   REQUIRE(wait_reject(*initiator, "K"));
   run.request_stop();
   CHECK(run.finish().termination == Termination::interrupted);
   initiator->stop();
-  const auto k = message(*initiator, "9", "K");
-  CHECK(tag_text(k, 37) == "NONE");
-  CHECK(tag_text(k, 39) == "8");
-  CHECK(tag_text(k, 41) == "L3");
-  CHECK(tag_text(k, 102) == "1");
-  CHECK(tag_text(k, 58) == "ambiguous_orig_cl_ord_id");
+  const auto seen = lines(*initiator);
+  REQUIRE(seen.size() == 4);
+  CHECK(seen[2] == "8 8/E L3 - 100@<absent> cum 0"); // the reject, with the status of the order that has L3
+  CHECK(seen[3] == "9 r3/E K L1 to 1 request_already_pending");
+  CHECK(tag_text(message(*initiator, "9", "K"), 37) == order_id_of(*initiator, "L1"));
   const auto state = read_json(run.out() / "broker_state.json");
-  CHECK(book_order(state, "b").at("status") == "New");
-  CHECK(book_order(state, "b").at("cancel_rejects").empty());
-  CHECK(book_order(state, "a").at("cancel_rejects").empty());
-  const auto summary = read_json(run.out() / "summary.json");
-  CHECK(request_named(summary, "K").at("route") == "ambiguous_order");
-  CHECK(request_named(summary, "K").at("refers_to") == "ambiguous");
-  CHECK(request_named(summary, "K").at("script").is_null());
+  REQUIRE(state.at("orders").size() == 1);
+  CHECK(book_order(state, "a").at("cl_ord_id") == "L1");
+  check_rejects_agree(run, *initiator);
 }
 
 // A chain that was overtaken: L4 was refused while L3 was pending, and L5 still
@@ -905,8 +900,11 @@ TEST_CASE("identity: a ClOrdID refused for two orders names neither", "[serve][i
   REQUIRE(initiator->wait_app(3, kTimeout));
   REQUIRE(initiator->send(replace("X", "B1", "101.00", "200")));
   REQUIRE(initiator->wait_app(4, kTimeout));
-  REQUIRE(initiator->send(cancel("Y", "X", "200")));
+  auto y = cancel("Y", "X", "200");
+  REQUIRE(initiator->send(y));
   REQUIRE(initiator->wait_app(5, kTimeout));
+  y.getHeader().setField(FIX::FIELD::PossResend, "Y"); // the refused message again: not answered
+  REQUIRE(initiator->send(y));
   REQUIRE(initiator->send(cancel("K", "A1")));
   REQUIRE(initiator->wait_app(6, kTimeout));
   run.finish();
@@ -920,13 +918,32 @@ TEST_CASE("identity: a ClOrdID refused for two orders names neither", "[serve][i
   check_rejects_agree(run, *initiator);
 }
 
-// K named a ClOrdID of two orders and was refused. When the clash is over, the
-// same K delivered again is still the refused message, not a new cancel.
-TEST_CASE("identity: a request refused as ambiguous is not carried out later", "[serve][identity][c09c]") {
-  const auto a = order_plan("a", R"({ "ack": {} }, { "expect": { "request": "replace", "within_ms": 6000 } },
-                                    { "pending_replace": {} }, { "reject_replace": {}, "after_ms": 4000 },
-                                    { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 1000 })");
-  const auto b = order_plan("b", R"({ "ack": {} }, { "expect": { "request": "cancel", "within_ms": 10000 } },
+// FIX17-06: every ClOrdID a request has used, whatever became of it. The new
+// order X is refused; the next one, under a ClOrdID of its own, is taken and can
+// be canceled, and the first order goes on. The answer carries the status of
+// the order that goes by X (FIX 4.4 Vol 4, F.1.a), or none.
+TEST_CASE("identity: a new order is refused under every ClOrdID a request used", "[serve][identity][fix17-06]") {
+  struct Way {
+    std::string_view name;
+    std::string_view steps;   ///< of order a, after the ack
+    std::string_view refusal; ///< of the new order L3
+    bool named;               ///< order a goes or went by L3
+    std::string_view current; ///< order a's ClOrdID at the end
+  };
+  static constexpr std::string_view kEnd = R"(, { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 1500 })";
+  const auto way = GENERATE(
+      Way{"held", R"({ "expect": { "request": "replace", "within_ms": 6000 }, "after_ms": 1500 }, { "accept_replace": {} })",
+          "8 8/0 L3 - 100@<absent> cum 0", true, "L3"},
+      Way{"pending", R"({ "expect": { "request": "replace", "within_ms": 6000 } }, { "pending_replace": {} },
+                        { "accept_replace": {}, "after_ms": 1500 })",
+          "8 8/E L3 - 100@<absent> cum 0", true, "L3"},
+      Way{"accepted", R"({ "expect": { "request": "replace", "within_ms": 6000 } }, { "accept_replace": {} })",
+          "8 8/0 L3 - 100@<absent> cum 0", true, "L3"},
+      Way{"refused", R"({ "expect": { "request": "replace", "within_ms": 6000 } }, { "reject_replace": {} })",
+          "8 8/8 L3 - 200@<absent> cum 0", false, "L1"});
+  INFO("the replace L3 is " << way.name);
+  const auto a = order_plan("a", std::format(R"({{ "ack": {{}} }}, {}{})", way.steps, kEnd));
+  const auto b = order_plan("b", R"({ "ack": {} }, { "expect": { "request": "cancel", "within_ms": 6000 } },
                                     { "accept_cancel": {} })",
                             "200");
   ServeRun run(Timeouts{}, std::nullopt, {}, {}, scenario_of({a, b}));
@@ -934,24 +951,161 @@ TEST_CASE("identity: a request refused as ambiguous is not carried out later", "
   REQUIRE(initiator->send(new_order("L1")));
   REQUIRE(initiator->wait_app(1, kTimeout));
   REQUIRE(initiator->send(replace("L3", "L1", "101.00")));
-  REQUIRE(initiator->wait_app(2, kTimeout));
+  const std::size_t before = way.name == "held" ? 1 : 2;
+  REQUIRE(initiator->wait_app(before, kTimeout));
   REQUIRE(initiator->send(new_order("L3", "200")));
-  auto k = cancel("K", "L3", "200");
-  REQUIRE(initiator->send(k));
-  REQUIRE(wait_reject(*initiator, "K"));
-  REQUIRE(wait_reject(*initiator, "L3")); // the replace refused: L3 is order B's alone
-  k.getHeader().setField(FIX::FIELD::PossResend, "Y");
-  REQUIRE(initiator->send(k));
-  REQUIRE(initiator->send(cancel("K2", "L3", "200")));
-  run.finish();
+  REQUIRE(initiator->wait_app(before + 1, kTimeout));
+  const auto refusal = initiator->received().at(before);
+  REQUIRE(initiator->send(new_order("M1", "200")));
+  REQUIRE(initiator->wait_app(before + 2, kTimeout));
+  REQUIRE(initiator->send(cancel("K", "M1", "200")));
+  const auto &outcome = run.finish();
   initiator->stop();
-  const auto summary = read_json(run.out() / "summary.json");
-  CHECK(request_named(summary, "K").at("route") == "ambiguous_order");
-  CHECK(request_named(summary, "K", 1).at("route") == "duplicate_delivery");
-  CHECK(request_named(summary, "K", 1).at("script").is_null()); // a repeat stays with what it repeats
-  // A new cancel does reach B, whose own ClOrdID L3 is.
-  CHECK(tag_text(message(*initiator, "8", "K2"), 41) == "L3");
-  CHECK(tag_text(message(*initiator, "8", "K2"), 37) != order_id_of(*initiator, "L1"));
+
+  CHECK(lines(*initiator).at(before) == way.refusal);
+  CHECK(tag_text(refusal, 103) == "6");
+  CHECK(tag_text(refusal, 58) == "duplicate_cl_ord_id");
+  CHECK(tag_text(refusal, 37) == (way.named ? order_id_of(*initiator, "L1") : "NONE"));
+  CHECK(tag_text(refusal, 151) == (way.named ? "100" : "0"));
+  CHECK(tag_text(message(*initiator, "8", "K"), 150) == "4");
+  CHECK(outcome.status == Status::pass);
+  const auto state = read_json(run.out() / "broker_state.json");
+  REQUIRE(state.at("orders").size() == 2);
+  CHECK(book_order(state, "a").at("cl_ord_id") == way.current);
+  CHECK(book_order(state, "a").at("status") == "Filled");
+  CHECK(book_order(state, "b").at("status") == "Canceled");
+  std::size_t conflicts = 0;
+  for (const auto &e : read_events(run.out() / "events.jsonl")) {
+    if (e.at("type") == "order_conflicts_with_held_clordid") {
+      ++conflicts;
+      CHECK(e.at("context").at("cl_ord_id_used_by").at("msg_type") == "G");
+    }
+    CHECK(e.at("type") != "ledger_refused");
+  }
+  CHECK(conflicts == 1);
+  CHECK(contains(joined(outcome.warnings), "reused a ClOrdID"));
+}
+
+// The cases that ended the run as an ERROR of FaultHex itself, or let the
+// ClOrdID through unnoticed: after an accepted cancel, after a chain, and in a
+// scenario without `expect`.
+TEST_CASE("identity: a request's ClOrdID stays spent after the order is done or replaced again",
+          "[serve][identity][fix17-06]") {
+  const auto b = order_plan("b", R"({ "ack": {} }, { "trade": { "qty": "rest", "px": "limit" } })", "200");
+  SECTION("an accepted cancel") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {},
+                 scenario_of({order_plan("a", R"({ "ack": {} }, { "expect": { "request": "cancel", "within_ms": 6000 } },
+                                                 { "accept_cancel": {} })"),
+                              b}));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(new_order("L1")));
+    REQUIRE(initiator->wait_app(1, kTimeout));
+    REQUIRE(initiator->send(cancel("K", "L1")));
+    REQUIRE(initiator->wait_app(2, kTimeout));
+    REQUIRE(initiator->send(new_order("K", "200")));
+    REQUIRE(initiator->wait_app(3, kTimeout));
+    REQUIRE(initiator->send(new_order("M1", "200")));
+    CHECK(run.finish().status == Status::pass);
+    initiator->stop();
+    CHECK(lines(*initiator).at(2) == "8 8/4 K - 100@<absent> cum 0");
+  }
+  SECTION("a replace that was replaced") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {},
+                 scenario_of({order_plan("a", R"({ "ack": {} }, { "expect": { "request": "replace", "within_ms": 6000 } },
+                                                 { "accept_replace": {} },
+                                                 { "expect": { "request": "replace", "within_ms": 6000 } },
+                                                 { "accept_replace": {} },
+                                                 { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 1500 })"),
+                              b}));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(new_order("L1")));
+    REQUIRE(initiator->wait_app(1, kTimeout));
+    REQUIRE(initiator->send(replace("L3", "L1", "101.00")));
+    REQUIRE(initiator->wait_app(2, kTimeout));
+    REQUIRE(initiator->send(replace("L5", "L3", "102.00")));
+    REQUIRE(initiator->wait_app(3, kTimeout));
+    REQUIRE(initiator->send(new_order("L3", "200")));
+    REQUIRE(initiator->wait_app(4, kTimeout));
+    REQUIRE(initiator->send(new_order("M1", "200")));
+    CHECK(run.finish().status == Status::pass);
+    initiator->stop();
+    CHECK(lines(*initiator).at(3) == "8 8/0 L3 - 100@<absent> cum 0");
+    CHECK(tag_text(initiator->received().at(3), 37) == order_id_of(*initiator, "L1"));
+  }
+  SECTION("a refused request in a scenario without expect") {
+    ServeRun run(Timeouts{}, std::nullopt, {}, {}, scenario_of({order_plan("a", R"({ "ack": {} }, { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 1500 })"), b}));
+    auto initiator = run.initiator();
+    REQUIRE(initiator->send(new_order("L1")));
+    REQUIRE(initiator->wait_app(1, kTimeout));
+    REQUIRE(initiator->send(cancel("K", "L1")));
+    REQUIRE(initiator->wait_app(2, kTimeout));
+    REQUIRE(initiator->send(new_order("K", "200")));
+    REQUIRE(initiator->wait_app(3, kTimeout));
+    REQUIRE(initiator->send(new_order("M1", "200")));
+    CHECK(run.finish().status == Status::pass);
+    initiator->stop();
+    CHECK(lines(*initiator).at(2) == "8 8/8 K - 200@<absent> cum 0");
+  }
+}
+
+// An order the broker refused has spent its ClOrdID too, as it has for requests:
+// the same order again gets the same refusal, another one is a reuse. A request
+// that named no order has not (a client that corrects a mistyped OrigClOrdID).
+TEST_CASE("identity: a refused order's ClOrdID is spent, that of a request about no order is not",
+          "[serve][identity][fix17-06]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_of({order_plan("a", R"({ "ack": {} }, { "expect": { "request": "cancel", "within_ms": 6000 } },
+                                                { "accept_cancel": {} })")}));
+  auto initiator = run.initiator();
+  std::size_t seen = 0;
+  const auto answer = [&](auto message) {
+    REQUIRE(initiator->send(message));
+    REQUIRE(initiator->wait_app(++seen, kTimeout));
+    return initiator->received().at(seen - 1);
+  };
+  const auto wrong = new_order("X", "70"); // no script takes 70
+  auto unread = new_order("U", "100");
+  unread.setField(FIX::FIELD::OrdType, "K"); // valid FIX, not modelled: never read as an order
+  CHECK(tag_text(answer(wrong), 58) == "no_matching_script");
+  CHECK(tag_text(answer(wrong), 58) == "no_matching_script");
+  CHECK(tag_text(answer(new_order("X")), 58) == "duplicate_cl_ord_id"); // corrected, but not renamed
+  CHECK(tag_text(answer(unread), 58) == "unsupported_ord_type");
+  CHECK(tag_text(answer(new_order("U")), 58) == "duplicate_cl_ord_id");
+  CHECK(tag_text(answer(cancel("N", "NOPE")), 58) == "unknown_order");
+  CHECK(tag_text(answer(new_order("N")), 150) == "0");
+  CHECK(tag_text(answer(cancel("K", "N")), 150) == "4");
+  CHECK(run.finish().status == Status::pass);
+  initiator->stop();
+}
+
+// PossResend changes nothing about a spent ClOrdID. An order so marked that the
+// run never saw is neither taken nor answered, so the order itself can still come.
+TEST_CASE("identity: PossResend and a new order's ClOrdID", "[serve][identity][fix17-06]") {
+  ServeRun run(Timeouts{}, std::nullopt, {}, {},
+               scenario_of({order_plan("a", R"({ "ack": {} }, { "expect": { "request": "cancel", "within_ms": 6000 } },
+                                                { "reject_cancel": {} },
+                                                { "trade": { "qty": "rest", "px": "limit" }, "after_ms": 1500 })"),
+                            order_plan("b", R"({ "ack": {} }, { "trade": { "qty": "rest", "px": "limit" } })", "200")}));
+  auto initiator = run.initiator();
+  REQUIRE(initiator->send(new_order("L1")));
+  REQUIRE(initiator->wait_app(1, kTimeout));
+  REQUIRE(initiator->send(cancel("K", "L1")));
+  REQUIRE(initiator->wait_app(2, kTimeout));
+  auto reuse = new_order("K", "200");
+  reuse.getHeader().setField(FIX::FIELD::PossResend, "Y");
+  REQUIRE(initiator->send(reuse));
+  REQUIRE(initiator->wait_app(3, kTimeout));
+  auto unseen = new_order("M1", "200");
+  unseen.getHeader().setField(FIX::FIELD::PossResend, "Y");
+  REQUIRE(initiator->send(unseen));
+  REQUIRE(initiator->send(new_order("M1", "200")));
+  CHECK(run.finish().status == Status::pass);
+  initiator->stop();
+  const auto seen = lines(*initiator);
+  REQUIRE(seen.size() == 6); // the last two: M1 and L1 filled
+  CHECK(seen[2] == "8 8/8 K - 200@<absent> cum 0");
+  CHECK(tag_text(initiator->received().at(2), 103) == "6");
+  CHECK(seen[3] == "8 0/0 M1 - 200@100.00 cum 0");
 }
 
 // What the console says of requests that named no order: in the window, and
