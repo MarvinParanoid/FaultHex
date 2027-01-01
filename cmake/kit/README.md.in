@@ -18,7 +18,7 @@ location.
 ## First run
 
 From this directory, which may be read-only; the results go to a new directory in your
-own. Linux:
+own. On Linux:
 
 ```bash
 RUNS=~/faulthex-runs/$(date +%Y%m%d-%H%M%S)
@@ -27,7 +27,7 @@ bin/faulthex demo baseline --out "$RUNS/baseline"
 bin/faulthex demo duplicate --client buggy --out "$RUNS/buggy"
 ```
 
-Windows (PowerShell):
+On Windows, with a kit you built yourself (PowerShell):
 
 ```powershell
 $Runs = Join-Path $env:LOCALAPPDATA "FaultHex\runs\$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -40,11 +40,11 @@ The baseline ends with PASS (exit code 0). The second demo ends with FAIL
 (exit code 1), and that is the expected result: the client in it has a
 deliberate defect, and FaultHex finds it.
 
-The release archive for Linux needs x86_64 with glibc 2.28 or newer and the
-distribution's `libstdc++`; a kit built on another system may need newer ones. The
-Windows archive needs x64 Windows; no other software has to be installed. The
-[quickstart](@FAULTHEX_KIT_DOC@quickstart.md) names the tested Linux systems, and says how to
-[check a scenario, start the broker and stop it on Windows](@FAULTHEX_KIT_DOC@quickstart.md#windows-powershell).
+The release archive is for Linux x86_64. It needs glibc 2.28 or newer and the
+distribution's `libstdc++` and `libgcc`; a kit built on another system may need newer
+ones. The [quickstart](@FAULTHEX_KIT_DOC@quickstart.md) names the tested systems. There is
+no release archive for Windows: the quickstart says how to
+[build the program there and use it](@FAULTHEX_KIT_DOC@quickstart.md#windows-powershell).
 
 `faulthex serve` is the broker for your own client. It needs a FIX 4.4 initiator
 that you run yourself, and waits for it; the kit does not contain one. A PASS of
@@ -62,12 +62,14 @@ pending, Canceled, Replaced or an OrderCancelReject. A request that does not
 come in time, or comes different, makes the run FAIL with a diagnosis.
 Examples and a matching configuration are in
 [`@FAULTHEX_KIT_DOC@examples/scenarios/`](@FAULTHEX_KIT_DOC@examples/scenarios/).
-The reference is [scenarios.md](@FAULTHEX_KIT_DOC@scenarios.md).
+The reference is [scenarios.md](@FAULTHEX_KIT_DOC@scenarios.md); it also lists the
+[differences from FIX 4.4](@FAULTHEX_KIT_DOC@scenarios.md#differences-from-fix-44).
 
 From the top directory of the kit, check a scenario without running it, then
-run it (Linux; the quickstart has the same for Windows):
+run it (on Linux; the quickstart has the same for Windows):
 
 ```bash
+RUNS=~/faulthex-runs/$(date +%Y%m%d-%H%M%S)
 bin/faulthex scenario validate share/doc/faulthex/examples/scenarios/new-partial-filled.json \
   --config share/doc/faulthex/examples/scenarios/serve-scenario.json
 bin/faulthex serve --config share/doc/faulthex/examples/scenarios/serve-scenario.json \
@@ -88,7 +90,7 @@ Go, you can also see [an application book a repeated fill twice](@FAULTHEX_KIT_D
 
 ## Documentation
 
-- [Quickstart](@FAULTHEX_KIT_DOC@quickstart.md): first runs on Linux and Windows, your own
+- [Quickstart](@FAULTHEX_KIT_DOC@quickstart.md): first runs, your own
   FIX client, troubleshooting
 - [`faulthex serve` reference](@FAULTHEX_KIT_DOC@serve.md)
 - [Scenarios](@FAULTHEX_KIT_DOC@scenarios.md): the `scenario` profile, a scripted broker
