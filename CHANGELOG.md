@@ -86,6 +86,28 @@ change interfaces.
 - **The documentation begins with the published Linux archive.** README, quickstart
   and the guides of the test helpers use it instead of a build from source, and the
   quickstart lists the exit codes of each command. The program is unchanged.
+- **The documentation lists the differences from FIX 4.4.** `docs/scenarios.md` has
+  one table of them and marks each as a policy or a limitation. It also says which
+  answer a request gets that crosses a refusal, which Text a scenario without
+  `expect` sends, and when a run with a `hold` is a PASS. The program is unchanged.
+
+### Known limitations
+
+- **A client that sends requests ahead can get a FAIL.** A replace that names one the
+  broker has just refused is refused as stale, and the `expect` that waits for the next
+  request fails, although FIX 4.4 allows the message. Let the client wait for each
+  answer.
+- **An order first received with PossDupFlag or PossResend is not answered,** also when
+  the client's FIX engine delivers it after a ResendRequest. The run adds a warning and
+  can still be a PASS.
+- **Ctrl+C or SIGTERM during the observation window** does not change the verdict: the
+  run can end as a PASS, exit code 0, with `termination.reason` `interrupted`. The
+  documentation of 0.2.0-alpha.1 promised 2.
+- **Two gaps in the evidence.** The ExecID of an order refused for a used ClOrdID is
+  only in the FIX messages, and `requests` in `summary.json` shows `answer: none` for a
+  request that a `reject_*` step refused. `broker_state.json` has that refusal.
+- **`faulthex scenario --help`** gives exit code 2 for any file that cannot be read.
+  A configuration that cannot be read gives 64.
 
 ## [0.2.0-alpha.1] - 2026-12-30
 
