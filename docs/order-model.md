@@ -33,7 +33,8 @@ contradicts its own quantities: `Filled` with `LeavesQty > 0`, or
 ### In the `scenario` profile
 
 The scripted broker of `faulthex serve --scenario` has more states and reports.
-Its report check accepts these pairs, and no others:
+Its report check accepts these pairs, and no others. One report is built outside
+that check, the rejection of a reused ClOrdID described below the table:
 
 | Report | `ExecType` (150) | `OrdStatus` (39) |
 |--------|------------------|------------------|
@@ -45,6 +46,13 @@ Its report check accepts these pairs, and no others:
 | cancel request pending | `6` Pending Cancel | `6` Pending Cancel |
 | replace request pending | `E` Pending Replace | `E` Pending Replace |
 | replace accepted | `5` Replaced | the status under the new terms: `0`, `1` or `2` |
+
+**A new order under a used ClOrdID** is rejected with `ExecType` `8` and OrdRejReason
+6. When an order of the run has that ClOrdID, OrdStatus, OrderQty, CumQty and
+LeavesQty are that order's: `150=8` with `39=0`, or with `39=1` and CumQty 40. The
+report says that the new order was rejected and that the first one stands as shown.
+When no order has it, the report is an ordinary rejection with `39=8` and zeros. See
+[ClOrdIDs in a run](scenarios.md#clordids-in-a-run).
 
 Pending Cancel and Pending Replace are statuses of a report, never of the
 broker's book: the book keeps New or PartiallyFilled, and a trade while a request
@@ -103,14 +111,6 @@ the strict form, at most two decimals. Whether a later order repeats an
 earlier one is still decided on the text as received, so the same ClOrdID with
 `100.00` and then `100.0000` is not a repeat.
 
-## ClOrdIDs
-
-An order goes by one ClOrdID at a time: its own, then that of each request the
-broker accepted. The broker's book never holds two orders that go, went, or with
-an open request may go by the same one. A new order or a request under a ClOrdID the
-run has seen is refused before it reaches the book; see
-[ClOrdIDs in a run](scenarios.md#clordids-in-a-run).
-
 Each ledger keeps the **exact** cost of what it executed:
 
 ```
@@ -138,3 +138,11 @@ With a single execution, as in `serve`'s `new-then-fill`, `AvgPx` equals
 
 The history of this model, and why `Filled` arrived only in 0.2.0-alpha.1,
 is deviation C26 in `docs/M0-deviations.md`.
+
+## ClOrdIDs
+
+An order goes by one ClOrdID at a time: its own, then that of each request the
+broker accepted. The broker's book never holds two orders that go, went, or with
+an open request may go by the same one. A new order or a request under a ClOrdID the
+run has seen is refused before it reaches the book; see
+[ClOrdIDs in a run](scenarios.md#clordids-in-a-run).
