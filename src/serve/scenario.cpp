@@ -1481,10 +1481,11 @@ Applicability evaluate(const OrderScript &script, const model::NewOrder &order) 
     if (waits != script.steps.end()) {
       const bool ioc = *tif == Tif::ioc;
       return not_applicable("time_in_force_conflict",
-                            std::format("step {} (expect) waits for a request from the client, and an {} order "
+                            std::format("step {} (expect) waits for a request from the client, and {} order "
                                         "(TimeInForce {}) does not stay working; send a Day or GTC order, or use a "
                                         "script that ends the order by itself",
-                                        std::distance(script.steps.begin(), waits), ioc ? "IOC" : "FOK", ioc ? 3 : 4));
+                                        std::distance(script.steps.begin(), waits), ioc ? "an IOC" : "a FOK",
+                                        ioc ? 3 : 4));
     }
   }
   return walk_steps(script, 0,

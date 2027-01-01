@@ -128,6 +128,10 @@ constexpr const char *kWaitsForCancel = R"({ "ack": {} }, { "trade": { "qty": "4
 constexpr const char *kWaitsForReplace = R"({ "ack": {} },
   { "expect": { "request": "replace", "within_ms": 10000 } }, { "accept_replace": {} },
   { "trade": { "qty": "rest", "px": "100.00" } })";
+constexpr const char *kWaitsForBoth = R"({ "ack": {} },
+  { "expect": { "request": "replace", "qty": "100", "within_ms": 9000 } }, { "accept_replace": {} },
+  { "trade": { "qty": "40", "px": "100.00" } },
+  { "expect": { "request": "cancel", "within_ms": 9000 } }, { "accept_cancel": {} })";
 constexpr const char *kFills = R"({ "ack": {} }, { "trade": { "qty": "rest", "px": "100.00" } })";
 constexpr const char *kFillsInPart = R"({ "ack": {} }, { "trade": { "qty": "40", "px": "100.00" } },
   { "cancel": { "text": "rest canceled" } })";
@@ -468,7 +472,7 @@ TEST_CASE("TimeInForce: orders in flight together each get the script that suits
 // A documented limit: TimeInForce in a replace is not applied. The order keeps
 // the one it came with, in what the broker does and in its book.
 TEST_CASE("TimeInForce: a replace does not change it", "[serve][tif]") {
-  ServeRun run(Timeouts{}, std::nullopt, {}, {}, scenario_of({{"waits", kWaitsForReplace}}));
+  ServeRun run(Timeouts{}, std::nullopt, {}, {}, scenario_of({{"waits", kWaitsForBoth}}));
   auto initiator = run.initiator();
   REQUIRE(initiator->send(new_order("L1", kDay)));
   REQUIRE(initiator->wait_app(1, kTimeout));
@@ -476,12 +480,15 @@ TEST_CASE("TimeInForce: a replace does not change it", "[serve][tif]") {
   request.setField(FIX::FIELD::TimeInForce, kIoc);
   REQUIRE(initiator->send(request));
   REQUIRE(initiator->wait_app(3, kTimeout));
+  REQUIRE(initiator->send(cancel("L3", "L2"))); // the order still works: an IOC order would have ended by itself
+  REQUIRE(initiator->wait_app(4, kTimeout));
   REQUIRE(initiator->logout(kTimeout));
   const auto &outcome = run.finish();
   initiator->stop();
 
   CHECK(lines(*initiator)
-        == Lines{"8 0/0 L1 cum 0 leaves 100", "8 5/0 L2 cum 0 leaves 100", "8 F/2 L2 cum 100 leaves 0"});
+        == Lines{"8 0/0 L1 cum 0 leaves 100", "8 5/0 L2 cum 0 leaves 100", "8 F/1 L2 cum 40 leaves 60",
+                 "8 4/4 L3 cum 40 leaves 0"});
   CHECK(outcome.status == Status::pass);
   CHECK(read_json(run.out() / "broker_state.json").at("orders").at(0).at("time_in_force") == "day");
 }

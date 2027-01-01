@@ -71,7 +71,7 @@ and change it.
 | `partial-then-venue-cancel.json` | fills 40 @ 10.00, then cancels the rest by itself | a limit buy for 100 | Canceled with 40 booked, and no second execution |
 | `new-hold.json` | acknowledges and never fills | any Day or GTC order, then your Logout | the order stays open; what your application does about it |
 | `delayed-execution.json` | fills 5 seconds after the acknowledgement | any order | the state in between, your own timeouts |
-| `two-sequential-orders.json` | fills the first order, fills 10 of the second and leaves it open | two orders, the second for more than 10 | the two orders do not mix |
+| `two-sequential-orders.json` | fills the first order, fills 10 of the second and leaves it open | two orders, the second Day or GTC and for more than 10 | the two orders do not mix |
 | `cross-sequence.json` | fills four orders in full | buy 100, buy 100, sell 50, sell 150 | the position after each fill; 0 at the end |
 | `fast-ci.json` | fills in full at 100.00 and waits for your Logout | any buy, then your Logout | Filled, one execution. For automated clients: see [Short runs in CI](#short-runs-in-ci) |
 
