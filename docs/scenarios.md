@@ -69,16 +69,17 @@ and change it.
 | `partials-different-prices.json` | fills three times 100, at 100.00, 100.01 and 100.02 | an order for 300 | Filled 300, average 100.01, three executions |
 | `explicit-reject.json` | rejects the order, with a text | any order | Rejected, nothing booked, the text kept. The run is a PASS |
 | `partial-then-venue-cancel.json` | fills 40 @ 10.00, then cancels the rest by itself | a limit buy for 100 | Canceled with 40 booked, and no second execution |
-| `new-hold.json` | acknowledges and never fills | any order, then your Logout | the order stays open; what your application does about it |
+| `new-hold.json` | acknowledges and never fills | any Day or GTC order, then your Logout | the order stays open; what your application does about it |
 | `delayed-execution.json` | fills 5 seconds after the acknowledgement | any order | the state in between, your own timeouts |
 | `two-sequential-orders.json` | fills the first order, fills 10 of the second and leaves it open | two orders, the second for more than 10 | the two orders do not mix |
 | `cross-sequence.json` | fills four orders in full | buy 100, buy 100, sell 50, sell 150 | the position after each fill; 0 at the end |
 | `fast-ci.json` | fills in full at 100.00 and waits for your Logout | any buy, then your Logout | Filled, one execution. For automated clients: see [Short runs in CI](#short-runs-in-ci) |
 
 Nine more wait for your application to cancel or replace the order
-([Cancel and replace on request](#cancel-and-replace-on-request)). Each has an
-`expect`: when your application does not send the request in time, or sends
-another one, the run ends FAIL.
+([Cancel and replace on request](#cancel-and-replace-on-request)). Send them a
+Day or GTC order: an IOC or FOK order cannot wait ([TimeInForce](#timeinforce)).
+Each has an `expect`: when your application does not send the request in time,
+or sends another one, the run ends FAIL.
 
 | File | The broker | Send | Check in your application |
 |---|---|---|---|
@@ -155,16 +156,24 @@ Each script has an `id` (up to 32 characters), an optional `match`, and
 1–32 `steps`.
 
 A received NewOrderSingle is bound to the **first** script, in file order,
-that has no order yet and whose `match` it satisfies. `match` takes any of
+that has no order yet, whose `match` it satisfies and whose steps can be
+carried out on it: the quantities fit the order, the prices respect its limit,
+and its TimeInForce allows them (see [TimeInForce](#timeinforce)). A script
+passed over stays free for a later order. `match` takes any of
 `side` (`buy`, `sell`), `ord_type` (`market`, `limit`), `symbol`, `qty`,
 `limit_px` and `tif` (`day`, `gtc`, `ioc`, `fok`; an order without
 TimeInForce is `day`). A missing criterion matches any value. When an
 earlier script would take every order a later one takes, validation warns:
-put narrower scripts first.
+put narrower scripts first. The warning compares `match` only, not whether the
+steps suit the order's TimeInForce.
 
 An order no free script takes is answered with an ExecutionReport Rejected
 (OrdRejReason 99, Text `no_matching_script`). With
-`"unmatched_orders": "end_run"` the broker then also ends the run.
+`"unmatched_orders": "end_run"` the broker then also ends the run. Why each
+free script did not take the order is in `summary.json` →
+`unmatched_orders`, and under `What happened:` when the run is an ERROR. For an
+order that a later script took, the scripts passed over and the reasons are in
+`events.jsonl`, event `order_bound`, `candidates`.
 
 ### Steps
 
@@ -202,6 +211,46 @@ The rules of a script, checked before anything runs:
 - a script ends the order: with a fill of the rest, or with hold, cancel or
   expire;
 - the delays fit in the configured `scenario` timeout.
+
+### TimeInForce
+
+An order is Day (`0`, or no TimeInForce at all), GTC (`1`), IOC (`3`) or FOK
+(`4`); any other value of FIX 4.4 is rejected (OrdRejReason 11, Text
+`unsupported_time_in_force`). Day and GTC orders may stay working. The rest of
+an IOC order is canceled at once, and a FOK order is filled whole or not at
+all, so for these:
+
+| A script with                                        | IOC | FOK |
+|------------------------------------------------------|-----|-----|
+| `expect`: it waits for a request from your client    | no  | no  |
+| `hold`: it leaves the order working                  | no  | no  |
+| one trade of the whole quantity                      | yes | yes |
+| `cancel`, `expire` or `reject` without a trade       | yes | yes |
+| several trades, or a trade and then `cancel` or `expire` | yes | no |
+
+`repeat_report` may follow in each case, and `after_ms` may delay any step: a
+late report says nothing about when the broker decided.
+
+The rules are the same whether or not the script names a TimeInForce; only the
+moment differs:
+
+- With `"tif": "ioc"` or `"fok"` in `match`, the script is checked before the
+  run, and an error stops it.
+- Without `tif` the script is valid, since a Day order may take it. An IOC or
+  FOK order it does not suit is offered to the next free script, and rejected
+  with `no_matching_script` if there is none. The code in `summary.json` is
+  `time_in_force_conflict`.
+
+So an IOC or FOK order needs a script that ends it without your client, for
+example `[ack, trade "rest"]`, or for IOC `[ack, trade 40, cancel]`. To keep a
+script for Day orders only, write `"tif": "day"`; it then refuses GTC orders
+as well.
+
+What is not modelled: a FOK order filled by several trades, which FIX allows;
+a cancel from the client that crosses the end of an IOC or FOK order, as a
+step of the script; ExecInst (18), which is recorded and not acted upon. A
+cancel that arrives while the script of such an order waits out an `after_ms`
+is refused with the status the order has at that moment, for example New.
 
 ### Short runs in CI
 
@@ -368,6 +417,9 @@ while a request is pending, ClOrdID chains and refusals.
   at CumQty. Price (44) is the new limit. ExecType 5 is the first report
   with the new terms; until then every report, trades included, carries
   the old ones.
+- TimeInForce (59) in a replace request is not applied: the request is
+  accepted or refused as the script says, and the order keeps the TimeInForce
+  it came with.
 - A trade during Pending Cancel or Pending Replace is reported with
   OrdStatus 6 or E, even when it fills the order, under the order's current
   ClOrdID.
@@ -375,8 +427,9 @@ while a request is pending, ClOrdID chains and refusals.
 The rules, checked before anything runs: an answer needs an open `expect`
 of its kind; one request at a time per order; `cancel`, `expire` and `hold`
 cannot leave a request unanswered; nothing follows `accept_cancel`; an
-`expect` is not allowed on IOC or FOK scripts; the windows fit in the
-`scenario` timeout. After an `accept_replace` whose `expect` pins `qty`
+`expect` is not allowed in a script with `"tif": "ioc"` or `"fok"` (without
+`tif`, such a script takes no IOC or FOK order: [TimeInForce](#timeinforce));
+the windows fit in the `scenario` timeout. After an `accept_replace` whose `expect` pins `qty`
 (and `limit_px` for a limit order), the rest of the script is checked
 against the new terms before the run; without them a numeric trade
 quantity after the replace gets a warning, and is checked when the request
@@ -1080,7 +1133,7 @@ the helpers report it:
 | the client logged out while an `expect` waits | ERROR | `initiator_logout` | nothing, as above |
 | the scenario refuses the replace (`reject_replace`) | PASS | how the run ended | the refusal was the script; check that your client kept the old terms |
 | a second request while one is pending | refused (CxlRejReason 3); the verdict does not change | | it sent a second request before the first was resolved; the first goes on. A warning, unless another `expect` of the order is still to come |
-| the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; the lines under `What happened:` (`diagnosis`) name the field, `unmatched_orders` has every candidate |
+| the scenario never got its order | ERROR | `ended_by_policy`, `scenario_timeout` or `order_timeout` | the order did not match; the lines under `What happened:` (`diagnosis`) name the field or say why the steps do not suit the order, `unmatched_orders` has every candidate |
 | a report could not be handed to the session | ERROR | `report_not_sent` | nothing about your client |
 | a `repeat_report` the run reached was not sent, or not confirmed | ERROR | how the run ended | nothing about your client; `summary.json` → `repeats` and the check `scenario.repeats_sent` say which |
 | a request after the end-of-run window | not part of the verdict | | with `await_initiator` it is answered and recorded; with `"logout": "broker"` it may be neither |
@@ -1176,7 +1229,8 @@ client:
 - Assertions on the initiator only through `expect`: whether it sends the
   cancel or replace the scenario expects, in time. What it does with the
   reports is not observed.
-- One unresolved request per order; no replace of OrdType, Side or Symbol;
+- One unresolved request per order; no replace of OrdType, Side or Symbol, and
+  a new TimeInForce in a replace is not applied;
   no mass cancel, order status request, trade corrections or market data.
 - Idempotency covers one run: a repeated request is recognised within the
   run that received it, not across runs or processes.

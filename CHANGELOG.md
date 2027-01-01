@@ -38,6 +38,13 @@ change interfaces.
   none. After the request was accepted, the run ended as an ERROR of the broker
   itself (`ledger_refused`). Such an order is now rejected with OrdRejReason 6 and
   `duplicate_cl_ord_id`, at whatever moment it comes, and the scenario goes on.
+- **An IOC or FOK order is no longer given to a script that waits for the client.**
+  Without `tif` in `match`, a script with `expect` took such an order and kept it
+  working like a Day order: the rest of an IOC order waited for the client's
+  cancel, a FOK order could end with 40 of 100 filled, and the run was a PASS. A
+  client that rightly waited for the order's end was blamed for the missing
+  cancel. Such a script now takes no IOC or FOK order; the next script that suits
+  the order gets it, or it is rejected with `no_matching_script`.
 - **`broker_state.json` → `cancel_rejects`** lists the refusals of a scenario
   without `expect` too, as `docs/scenarios.md` says.
 
@@ -83,6 +90,16 @@ change interfaces.
 - **Long ClOrdIDs in a scenario without `expect`.** One over 128 bytes in a refused
   request is now recorded, cut, and named in `text_encoding`; the test helpers then
   refuse to read the book, as they do in a scenario with `expect`.
+- **A run with an IOC or FOK order can end differently.** This follows from the fix
+  above and needs no change to a scenario file. With a script that waits for a
+  cancel or replace and names no `tif`, such an order is now rejected, or taken by
+  a later script that suits it. A run that was a PASS or a FAIL then usually ends as
+  an ERROR (exit 2), because a script never got its order. For a rejected order
+  `What happened:` names the step; for one a later script took, `candidates` of the
+  event `order_bound` does. Day and GTC orders, and orders without TimeInForce,
+  behave as before. To test a cancel or replace, send a Day or GTC order. A script
+  in which the client's cancel only crosses the end of an IOC or FOK order is
+  refused too; `"tif": "ioc"` or `"fok"` in `match` never allowed it.
 - **The documentation begins with the published Linux archive.** README, quickstart
   and the guides of the test helpers use it instead of a build from source, and the
   quickstart lists the exit codes of each command. The program is unchanged.
