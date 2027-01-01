@@ -700,7 +700,10 @@ application's cancel and replace requests. The exit code then follows the
 overall **Result**: 1 when a client expectation failed (the request did not
 come, came different, or came before the scenario's expected point), even
 though the simulator passed; 2 when the run could not establish whether it
-came (the session was lost during the window, the run was stopped). The
+came (the session was lost during the window, the run was stopped). A run stopped
+by a signal after every script has settled keeps the verdict it had, so it can end
+with 0 and termination `interrupted`: see
+[The observation window](scenarios.md#the-observation-window). The
 terminal then also prints `Client expectations:`, a short diagnosis and
 `Result:`. See [scenarios.md](scenarios.md#cancel-and-replace-on-request).
 
@@ -810,7 +813,8 @@ assert broker.returncode == 0, [summary["summary"], *summary.get("diagnosis", []
 ```
 
 If your test fails first, end the process with SIGTERM or Ctrl+C: it then writes
-its evidence, with termination `interrupted`. A process that is killed writes no
+its evidence, with termination `interrupted`. Its exit code is 2, or 0 or 1 if the
+scenario had already settled. A process that is killed writes no
 `summary.json`.
 
 FaultHex does not watch the process that started it. If your test is killed, the

@@ -314,6 +314,8 @@ statements, and FaultHex can make only the first two:
 
 So a test that only requires PASS is hollow: it stays green while your client
 books 60 of 100. Always check your application's own status, quantity and price.
+Further orders the broker refused do not change a PASS either; they are
+[warnings](docs/scenarios.md#verdicts-and-artifacts).
 In Go and Python tests you can compare them with
 [the broker's book](helpers/README.md#comparing-with-the-brokers-book).
 
@@ -335,6 +337,10 @@ verdict and the reason, `events.jsonl` with every event, and the FIX messages in
 - **Cancel and replace on request, within limits.** One open request per order;
   a replace cannot change Side, Symbol or OrdType. A request the scenario does not
   expect is refused with an OrderCancelReject.
+- **Not a full FIX 4.4 order lifecycle.** FaultHex has policies of its own, for
+  repeated messages, reused ClOrdIDs and requests that cross an answer among others.
+  Before you take a refusal or a FAIL for a defect of your client, see
+  [Differences from FIX 4.4](docs/scenarios.md#differences-from-fix-44).
 - **Few faults for your own client.** A scenario can send a report again
   (`repeat_report`); lost reports, changed fields and session-level faults are
   demo-only or not available.

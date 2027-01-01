@@ -258,6 +258,12 @@ instead only moves the race.
   with the window's length. A `hold` settles its script at once, so it keeps
   the order working for the window and no longer; it does not keep the
   session open.
+- **A `hold` is complete only when its window has passed.** A Logout of your client
+  before that interrupts the script, and the run is an ERROR, also with
+  `"await_initiator"`. Stay logged on for the whole window, 30 seconds in
+  `new-hold.json`, and then log out. For a client that logs out as soon as it has
+  seen the order open, set `"after_last_step_ms": 0` with `"await_initiator"`: the
+  run is then a PASS.
 - **When it ends.** After `after_last_step_ms`, with
   `observation_window_elapsed`. Then the broker logs out (`"logout":
   "broker"`), or waits up to `timeouts_seconds.logout` for your client's
@@ -277,6 +283,11 @@ instead only moves the race.
   `faulthex scenario validate` warns about this combination. It is still a
   valid scenario, and with an `expect` or `await_initiator` the window does not
   matter.
+- **Ctrl+C or SIGTERM after the window has started** ends the run with termination
+  `interrupted`, but the verdict stays what the scripts gave, PASS and exit code 0
+  for example. The rest of the window was not watched. A script that stops a broker
+  early should read `termination.reason` and not only the exit code. Before the
+  scripts have settled, a signal makes the run an ERROR.
 - **Did the window cover what you test?** Compare the time of
   `scenario_settled` plus the window with the time of your client's request in
   `events.jsonl`, or look for the request in `summary.json`: `requests`,
@@ -582,7 +593,7 @@ first:
 
 | L4 reaches the broker | Answer to L4 | A later `expect` of the order |
 |---|---|---|
-| before L3 is refused | CxlRejReason 3, `request_already_pending` | goes on waiting; FAIL (`not_received`) if no new request comes |
+| before L3 is refused | CxlRejReason 3, `request_already_pending` | goes on waiting; FAIL (`not_received`) if no new request comes in its window |
 | after L3 is refused | CxlRejReason 99, `stale_orig_cl_ord_id` | FAIL (`mismatch`) at once |
 
 FaultHex cannot tell the second case from an application that ignored the refusal,
@@ -997,7 +1008,11 @@ assert [r["state"] for r in order["repeats"]] == ["sent"]
 - An order whose ClOrdID the run has seen is a repeat or is refused: see
   [ClOrdIDs in a run](#clordids-in-a-run).
 - An order with PossDupFlag or PossResend that the run has not seen before is
-  recorded, not executed and not answered.
+  recorded, not executed and not answered, with a warning. This includes an order
+  your client's FIX engine delivers for the first time in answer to a
+  ResendRequest, after a gap in the sequence numbers. If a script waited for that
+  order, the run ends as an ERROR; if none did, it can be a PASS. A cancel or replace
+  with one of these flags is handled like any other.
 
 ## ClOrdIDs in a run
 
@@ -1126,6 +1141,23 @@ A PASS says the broker did its part and your client sent the requests the
 scenario expects. **It does not prove that your client received, processed or
 booked every execution correctly.** Your test checks that.
 
+**A PASS can go together with messages the broker refused or did not answer.** Once
+the scripts have their orders, these change no verdict:
+
+- further orders, refused with `no_matching_script` or `duplicate_cl_ord_id`;
+- an order with PossDupFlag or PossResend that was not answered;
+- a cancel or replace the scenario does not handle;
+- a BusinessMessageReject from your client about a report.
+
+Each adds a warning to `summary.json`, and `RequireNoWarnings` /
+`require_no_warnings` fails on it. What arrives after the end of the observation
+window may leave no trace at all.
+
+**A FAIL is about the scenario, not always about a defect.** `client_expectation`
+says that the broker did not get the request the scenario asks for. A client that
+FIX 4.4 allows to send a second request early can get one too: see *Requests that
+cross an answer* in [How requests are answered](#how-requests-are-answered).
+
 Besides the artifacts of [serve.md](serve.md), the run directory holds:
 
 | File                | Contents                                                      |
@@ -1191,6 +1223,48 @@ client:
   application without an OrderCancelReplaceRequest, or that refuses a second
   request while one is pending, cannot play every scenario, and FaultHex does
   not change that.
+
+## Differences from FIX 4.4
+
+The `scenario` profile implements a part of FIX 4.4 and does not claim to conform to
+all of it. This list has the differences a client developer is likely to meet.
+**Policy** is a choice of FaultHex where FIX leaves room or says otherwise;
+**limitation** is something FIX allows and this version does not do. D.2.c and the
+like are the order state change matrices of FIX 4.4, Volume 4.
+
+Orders and ClOrdIDs:
+
+| Situation | FIX 4.4 | FaultHex | |
+|---|---|---|---|
+| a ClOrdID is used twice | must be unique within a trading day | checks one run, and remembers nothing between runs | limitation |
+| the same order again, unmarked | rejected, OrdRejReason 6 (F.1.b shows it with another OrderQty) | a repeat of an order the run took: no answer. Of one it refused: the same refusal | policy |
+| the same order again, PossResend=Y | answered with the order's status (F.1.b) | no answer | limitation |
+| an order not seen before, PossResend=Y | a new order (F.1.b) | not executed and not answered; a warning | limitation |
+| an order not seen before, PossDupFlag=Y, for example after a ResendRequest | processed as usual | not executed and not answered; a warning | limitation |
+| a new order under the ClOrdID of an open cancel or replace | not described; F.1.a covers the ClOrdID of an order | rejected with the order's own status, which is no answer to the request | policy |
+
+Cancel and replace requests:
+
+| Situation | FIX 4.4 | FaultHex | |
+|---|---|---|---|
+| a second request while one is open | a broker may process several, or refuse the second with CxlRejReason 3 (D.2.c, D.2.d) | always refused, CxlRejReason 3 | policy |
+| a replace naming one the broker has meanwhile refused | processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an open `expect` fails | policy |
+| OrigClOrdID (41) in an OrderCancelReject | the last accepted ClOrdID, except for an unknown order (35=9); the text on 35=G names the value of the request instead | the last accepted one, while a request is open and in a scenario without `expect`; otherwise the one the request named | policy |
+| OrigClOrdID is unknown and the ClOrdID was used before | not described | CxlRejReason 1; the reuse is only recorded | policy |
+| a request about an unknown order | not settled: B.1.f says only that the OrigClOrdID is not used up | its ClOrdID stays free | policy |
+| the same request again, marked or not | not described for an unmarked one; the application checks a PossResend | no answer in a scenario with `expect`; answered again in one without | policy |
+| a replace that raises OrderQty of a filled order | may reopen it, if the parties agree | refused, CxlRejReason 0 | policy |
+| a replace that changes OrdType or Side | OrdType may change, Side within limits | refused, CxlRejReason 99 | limitation |
+| a replace that changes TimeInForce (59) | applied or refused | can be accepted, but the order keeps its TimeInForce, and no report says so | limitation |
+| Pending Cancel, Pending Replace | recommended unless the answer is immediate | sent only when the scenario has the step | policy |
+| OrderStatusRequest (35=H), OrderMassCancelRequest (35=q) | defined | answered with a BusinessMessageReject | limitation |
+
+The session:
+
+| Situation | FIX 4.4 | FaultHex | |
+|---|---|---|---|
+| reconnecting after a lost connection | the session and its orders go on | the run has ended; orders of a later session are recorded and not executed | limitation |
+| continuing the sequence numbers of an earlier run | usual within a trading day | refused; each run starts at MsgSeqNum 1 ([why](serve.md#fix-session-sequence-numbers)) | policy |
 
 ## Limits of this version
 

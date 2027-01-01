@@ -458,7 +458,7 @@ synthetic data only.
 | `share/faulthex/FIX44.xml` is missing | 2 | 2 | 0, not needed |
 | the port is in use | – | 2 | – |
 | no Logon in time | – | 2 | – |
-| stopped with Ctrl+C | 130, without a result | 2 | – |
+| stopped with Ctrl+C | 130, without a result | 2; in the `scenario` profile, once every script has settled, the [verdict it had](scenarios.md#the-observation-window) | – |
 
 `scenario validate` gives 0 for a valid file, also when it prints warnings, and never 1.
 
@@ -578,7 +578,8 @@ Remove-Item Env:DOUBLE_COUNT
 Press **Ctrl+C** in its window. (Ctrl+Break works too, but while a script runs it can
 open PowerShell's debugger instead, with a prompt that begins with `[DBG]`; `q` leaves
 it.) The run ends as an ERROR,
-`Termination: interrupted`, writes its artifacts and exits with code 2. If an
+`Termination: interrupted`, writes its artifacts and exits with code 2. A scenario
+whose scripts have all settled keeps its verdict instead, for example PASS and 0. If an
 initiator is logged on, the broker sends it a Logout first.
 
 - **Ending the process by force is different.** `Stop-Process`, `taskkill /F`, *End task*
