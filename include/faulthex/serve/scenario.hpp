@@ -252,9 +252,11 @@ struct WalkState {
   model::Notional cost{};
 };
 /// Whether steps [from, end) of `script` can be executed from `state`, with
-/// the same rules as evaluate(). After a replace whose new terms the expect
-/// did not pin, the walk stops there; the runner walks the rest again once
-/// the client's terms are accepted.
+/// the same rules as evaluate(), except those for IOC and FOK orders: an
+/// expect is evaluate()'s to refuse, hold and the FOK trades are looked at
+/// only from step 0. After a replace whose new terms the expect did not pin,
+/// the walk stops there; the runner walks the rest again once the client's
+/// terms are accepted.
 [[nodiscard]] Applicability walk_steps(const OrderScript &script, std::size_t from, WalkState state, Tif tif);
 
 } // namespace faulthex::serve

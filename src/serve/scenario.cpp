@@ -9,6 +9,7 @@
 #include <format>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -1470,6 +1471,21 @@ Applicability evaluate(const OrderScript &script, const model::NewOrder &order) 
   if (order.order_qty <= 0 || order.order_qty > kMaxScenarioQty) {
     return not_applicable("quantity_out_of_range",
                           std::format("OrderQty {} is outside 1..{}", order.order_qty, kMaxScenarioQty));
+  }
+  // An expect waits for the client with the order working, which an IOC or
+  // FOK order never is. check_sequence refuses it when `match` names the
+  // TimeInForce; otherwise only the order tells. It has to be asked before
+  // the walk, which ends early at an accepted request.
+  if (*tif == Tif::ioc || *tif == Tif::fok) {
+    const auto waits = std::ranges::find_if(script.steps, [](const Step &s) { return s.action == Action::expect; });
+    if (waits != script.steps.end()) {
+      const bool ioc = *tif == Tif::ioc;
+      return not_applicable("time_in_force_conflict",
+                            std::format("step {} (expect) waits for a request from the client, and an {} order "
+                                        "(TimeInForce {}) does not stay working; send a Day or GTC order, or use a "
+                                        "script that ends the order by itself",
+                                        std::distance(script.steps.begin(), waits), ioc ? "IOC" : "FOK", ioc ? 3 : 4));
+    }
   }
   return walk_steps(script, 0,
                     WalkState{.side = order.side,

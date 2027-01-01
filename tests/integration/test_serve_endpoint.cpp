@@ -459,10 +459,12 @@ TEST_CASE("an order that fits no script is explained field by field, without its
 }
 
 TEST_CASE("a request that never came is a FAIL; a wait cut short is not", "[serve][scenario][diagnosis][m1.2]") {
+  auto order = synthetic_order("SYN-NC", "SYNX", "100");
+  order.removeField(FIX::FIELD::TimeInForce); // a Day order: it may wait for the cancel
   SECTION("the window passed") {
     ServeRun run(Timeouts{}, std::uint16_t{0}, {}, {}, std::string{kExpectCancel});
     auto initiator = run.initiator();
-    REQUIRE(initiator->send(synthetic_order("SYN-NC", "SYNX", "100")));
+    REQUIRE(initiator->send(order));
     const auto &outcome = run.finish();
     initiator->stop();
     CHECK(outcome.simulator == Status::pass);
@@ -479,7 +481,7 @@ TEST_CASE("a request that never came is a FAIL; a wait cut short is not", "[serv
     RawInitiator raw(run.port());
     raw.logon();
     REQUIRE(has(raw.read_messages(1), "\x01" "35=A\x01"));
-    raw.send(synthetic_order("SYN-NC", "SYNX", "100"), "D");
+    raw.send(order, "D");
     REQUIRE(has(raw.read_messages(2), "\x01" "35=8\x01"));
     (void)raw.read_for(500ms); // the window opens just after the report
     raw.drop();

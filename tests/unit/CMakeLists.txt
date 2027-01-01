@@ -24,6 +24,7 @@ add_executable(faulthex_unit_tests
   test_report_check.cpp
   test_scenario.cpp
   test_scenario_replay.cpp
+  test_scenario_tif.cpp
   test_request_routing.cpp
   test_book_requests.cpp
   test_session_evidence.cpp
