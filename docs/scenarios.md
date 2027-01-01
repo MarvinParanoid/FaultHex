@@ -151,7 +151,7 @@ rounded on the way in.
 | `description`      | no       | text for people, printable ASCII, up to 1024 characters              |
 | `orders`           | yes      | 1–64 scripts, one per order the broker expects                       |
 | `unmatched_orders` | no       | `reject` (default) or `end_run`: an order no free script takes      |
-| `on_unexpected`    | no       | `reject` (default) or `end_run`: an application message the scenario does not handle |
+| `on_unexpected`    | no       | `reject` (default) or `end_run`: an application message the scenario does not handle ([which ones](#verdicts-and-artifacts)) |
 | `end`              | no       | `after_last_step_ms` (default 1000) and `logout`: `broker` (default) or `await_initiator` |
 
 ### Scripts
@@ -1021,8 +1021,9 @@ assert [r["state"] for r in order["repeats"]] == ["sent"]
 - An order with PossDupFlag or PossResend that the run has not seen before is
   recorded, not executed and not answered, with a warning. This includes an order
   your client's FIX engine delivers for the first time in answer to a
-  ResendRequest, after a gap in the sequence numbers. If a script waited for that
-  order, the run ends as an ERROR; if none did, it can be a PASS. A cancel or replace
+  ResendRequest, after a gap in the sequence numbers. If a script waits for that
+  order and no other order takes it, the run ends as an ERROR; otherwise it can be a
+  PASS. A cancel or replace
   with one of these flags is handled like any other.
 
 ## ClOrdIDs in a run
@@ -1088,8 +1089,8 @@ PossDupFlag above all: see [Differences from FIX 4.4](#differences-from-fix-44).
 message under that ClOrdID. `request_received` and `requests` in `summary.json`
 carry the same field, `null` when no message has used the ClOrdID up before. `order_refused` has
 `about_order`, the OrderID whose status the refusal carried, or `null`. The terminal
-names the ClOrdID and the kind of message that used it. The ExecID (17) of such a
-refusal is in none of these files, only in the FIX messages in `quickfix/`.
+names the ClOrdID and the kind of message that used it. The ExecID (17) of a
+refused order that took no script is in none of these files, only in the FIX messages in `quickfix/`.
 
 ## Verdicts and artifacts
 
@@ -1163,14 +1164,19 @@ the scripts have their orders, these change no verdict by default:
 - a cancel or replace the scenario does not handle;
 - a BusinessMessageReject from your client about a report.
 
-Each adds a warning to `summary.json`, and `RequireNoWarnings` /
-`require_no_warnings` fails on it. What arrives after the end of the observation
+Each kind adds a warning to `summary.json`, with a count, and `RequireNoWarnings` /
+`require_no_warnings` fails on it. One exception: a cancel or replace refused while an
+`expect` of its order is open or still to come adds none; it is in `requests`. What arrives after the end of the observation
 window may leave no trace at all.
 
-With `"unmatched_orders": "end_run"`, an order no script takes ends the run at once, and
-so does, with `"on_unexpected": "end_run"`, a message the scenario does not handle. The
-run is then an ERROR if a script was not finished, and still a PASS if all were. An
-order refused with `duplicate_cl_ord_id` does not end the run.
+With `"unmatched_orders": "end_run"`, an order no script takes ends the run at once.
+With `"on_unexpected": "end_run"`, so does a message type the broker does not support,
+or a cancel or replace refused as `cancel_requests_not_supported` or
+`replace_requests_not_supported`. The run is then an ERROR if a script was not finished,
+and still a PASS if all were. These do not end it: an order refused with
+`duplicate_cl_ord_id`, an unanswered order with PossDupFlag or PossResend, a
+BusinessMessageReject from your client, and, in a scenario with `expect`, a request
+refused with another Text.
 
 **A FAIL is about the scenario, not always about a defect.** `client_expectation`
 says that the broker did not get the request the scenario asks for. A client can also
@@ -1268,7 +1274,7 @@ Cancel and replace requests:
 |---|---|---|---|
 | a second request, with a new ClOrdID, while one is open | a broker may process several (D.2.a to D.2.c) or refuse the second with CxlRejReason 3 (D.2.d) | always refused, CxlRejReason 3 | policy |
 | a replace naming one the broker has meanwhile refused | processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an open `expect` fails | policy |
-| OrigClOrdID (41) in an OrderCancelReject | the last accepted ClOrdID, except for an unknown order (35=9); the text on 35=G also names the request's own | the last accepted one while a request is open, and in a scenario without `expect`; otherwise the request's own | policy |
+| OrigClOrdID (41) in an OrderCancelReject | the last accepted ClOrdID, except for an unknown order (35=9); the text on 35=G also names the request's own | the last accepted one while a request is open, and in a scenario without `expect`; otherwise, and always for an unknown order, the request's own | policy |
 | OrigClOrdID is unknown and the ClOrdID was used before | not described | CxlRejReason 1; the reuse is only recorded | policy |
 | a request about an unknown order | not settled: B.1.f says only that the OrigClOrdID is not used up | its ClOrdID stays free | policy |
 | the same request again, marked or not | unmarked: its ClOrdID must be unique, CxlRejReason 6; PossResend: the application checks whether it has seen it | no answer in a scenario with `expect`; answered again in one without | policy |
@@ -1282,7 +1288,7 @@ The session:
 
 | Situation | FIX 4.4 | FaultHex | Kind |
 |---|---|---|---|
-| reconnecting after a lost connection | the session goes on | the run has ended; orders of a later session are recorded and not executed | limitation |
+| reconnecting after a lost connection | the session goes on | the run has ended; neither it nor its orders are continued | limitation |
 | continuing the sequence numbers of an earlier run | usual within a trading day | refused; each run starts at MsgSeqNum 1 ([why](serve.md#fix-session-sequence-numbers)) | policy |
 
 ## Limits of this version

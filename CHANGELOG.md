@@ -105,7 +105,7 @@ change interfaces.
 - **Ctrl+C or SIGTERM after every script has finished** does not change the verdict: the
   run can end as a PASS, exit code 0, with `termination.reason` `interrupted`. The
   documentation of 0.2.0-alpha.1 promised 2.
-- **Two gaps in the evidence.** The ExecID of an order refused for a used ClOrdID is
+- **Two gaps in the evidence.** The ExecID of a refused order that took no script is
   only in the FIX messages, and `requests` in `summary.json` shows `answer: none` for a
   request that a `reject_*` step refused. `broker_state.json` has that refusal.
 - **The help text of `faulthex scenario` is not exact.** It says exit code 2 for any
