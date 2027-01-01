@@ -295,7 +295,7 @@ books 80 instead of 40, and the run ends with FAIL, as it should.
 |---|---|---|
 | 0 | PASS | the broker did every step of the scenario, and your client sent every request the scenario expects |
 | 1 | FAIL | the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or the broker's own book broke a rule |
-| 2 | ERROR | the scenario did not finish: an unexpected order, no Logon, a timeout, a lost connection or a Logout while the broker waited for a request. Also a scenario file that cannot be read |
+| 2 | ERROR | the scenario did not finish: its order never came or was a different one, no Logon, a timeout, a lost connection or a Logout while the broker waited for a request. Also a scenario file that cannot be read |
 | 64 | usage | the command line, the configuration, the scenario's content or the output directory is unusable; nothing ran |
 
 `demo` and `scenario validate` differ in details:
@@ -314,7 +314,7 @@ statements, and FaultHex can make only the first two:
 
 So a test that only requires PASS is hollow: it stays green while your client
 books 60 of 100. Always check your application's own status, quantity and price.
-Further orders the broker refused do not change a PASS either; they are
+By default, further orders the broker refused do not change a PASS either; they are
 [warnings](docs/scenarios.md#verdicts-and-artifacts).
 In Go and Python tests you can compare them with
 [the broker's book](helpers/README.md#comparing-with-the-brokers-book).
@@ -361,6 +361,9 @@ verdict and the reason, `events.jsonl` with every event, and the FIX messages in
   crash they caused is patched.
 
 ## Documentation
+
+The pages on `main` can be ahead of the last release. Each archive has those of its own
+version, and [CHANGELOG.md](CHANGELOG.md) lists the changes under *Unreleased*.
 
 - [Quickstart](docs/quickstart.md): from the download to a first automated test
 - [Scenarios](docs/scenarios.md): examples and the reference of the format

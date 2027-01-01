@@ -66,12 +66,13 @@ change interfaces.
 - **An order the broker refused has used up its ClOrdID.** Another order under it is
   rejected with OrdRejReason 6; it could take a script before. The same order
   again gets the same refusal, as before. Send a corrected order under a new
-  ClOrdID.
+  ClOrdID. A test whose client corrects an order under the same one can turn from PASS
+  to ERROR, because the script never gets its order.
 - **A refused request uses up its ClOrdID in more cases.** This follows from the
   first fix: a request that names an open one used to be about no order and could
   be sent again, unchanged, once the open one was accepted. It is now a repeat of
   a refused request, is not answered, and the scenario goes on waiting. Send a new
-  ClOrdID. A test that relied on the old behaviour can turn from PASS to FAIL. A
+  ClOrdID. A test that relied on the old behaviour can change its result, either way. A
   repeat of a request refused for a reused ClOrdID is not answered either.
 - **OrigClOrdID in a refusal about an order with a request open** is the last
   accepted ClOrdID, also when the request named an older one.
@@ -86,28 +87,31 @@ change interfaces.
 - **The documentation begins with the published Linux archive.** README, quickstart
   and the guides of the test helpers use it instead of a build from source, and the
   quickstart lists the exit codes of each command. The program is unchanged.
-- **The documentation lists the differences from FIX 4.4.** `docs/scenarios.md` has
-  one table of them and marks each as a policy or a limitation. It also says which
-  answer a request gets that crosses a refusal, which Text a scenario without
-  `expect` sends, and when a run with a `hold` is a PASS. The program is unchanged.
+- **The documentation lists the differences from FIX 4.4** in `docs/scenarios.md`, each
+  marked as a policy or a limitation. It also says how a request that crosses an answer
+  is refused, which Text a scenario without `expect` sends, and when a run with a `hold`
+  is a PASS. The program is unchanged.
 
 ### Known limitations
 
-- **A client that sends requests ahead can get a FAIL.** A replace that names one the
-  broker has just refused is refused as stale, and the `expect` that waits for the next
-  request fails, although FIX 4.4 allows the message. Let the client wait for each
-  answer.
+- **A client whose requests cross an answer can get a FAIL.** A replace that names one
+  the broker has just refused is refused as stale, and the `expect` that waits for the
+  next request fails, although FIX 4.4 allows the message. One that comes before that
+  refusal is refused too, and the `expect` fails if no new request follows. Let the
+  client wait for each answer.
 - **An order first received with PossDupFlag or PossResend is not answered,** also when
   the client's FIX engine delivers it after a ResendRequest. The run adds a warning and
   can still be a PASS.
-- **Ctrl+C or SIGTERM during the observation window** does not change the verdict: the
+- **Ctrl+C or SIGTERM after every script has finished** does not change the verdict: the
   run can end as a PASS, exit code 0, with `termination.reason` `interrupted`. The
   documentation of 0.2.0-alpha.1 promised 2.
 - **Two gaps in the evidence.** The ExecID of an order refused for a used ClOrdID is
   only in the FIX messages, and `requests` in `summary.json` shows `answer: none` for a
   request that a `reject_*` step refused. `broker_state.json` has that refusal.
-- **`faulthex scenario --help`** gives exit code 2 for any file that cannot be read.
-  A configuration that cannot be read gives 64.
+- **The help text of `faulthex scenario` is not exact.** It says exit code 2 for any
+  file that cannot be read. For a configuration it is 64.
+- **A replace changes only OrderQty and Price.** One that changes TimeInForce (59) or
+  another field can be accepted, and the order keeps the old value.
 
 ## [0.2.0-alpha.1] - 2026-12-30
 

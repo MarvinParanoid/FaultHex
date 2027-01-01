@@ -401,12 +401,12 @@ quantity: see [scenarios.md](scenarios.md#examples). The reference is
 | Exit | Verdict | Meaning for `serve` with a scenario |
 |---|---|---|
 | 0 | PASS | the broker did its whole part, and your client sent every request the scenario expects |
-| 1 | FAIL | a rule was broken, with proof. In a scenario: the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or a rule of the broker's own book broke |
+| 1 | FAIL | the broker did not receive an expected cancel or replace in time, or received another request (`client_expectation`); or a rule of the broker's own book broke |
 | 2 | ERROR | no verdict: the scenario did not finish, or evidence is missing. A lost connection or a Logout while the broker waits for a request is an ERROR too. So is a scenario file that cannot be read |
 | 64 | usage | the command line, the configuration, the scenario's content or the output directory is unusable; nothing ran |
 
-**ERROR does not mean that FaultHex is broken.** When a client sends an order the
-scenario does not expect, the scenario cannot finish, and that is an ERROR too.
+**ERROR does not mean that FaultHex is broken.** When a client sends another order
+than the scenario waits for, the scenario cannot finish, and that is an ERROR too.
 The cause is in the lines under `What happened:`, which are also `diagnosis` in
 `summary.json` and in the helpers' output. For an order the scenario did not
 expect:
@@ -458,7 +458,7 @@ synthetic data only.
 | `share/faulthex/FIX44.xml` is missing | 2 | 2 | 0, not needed |
 | the port is in use | – | 2 | – |
 | no Logon in time | – | 2 | – |
-| stopped with Ctrl+C | 130, without a result | 2; in the `scenario` profile, once every script has settled, the [verdict it had](scenarios.md#the-observation-window) | – |
+| stopped with Ctrl+C | 130, without a result | 2; in the `scenario` profile, once every script has finished, the [verdict it had](scenarios.md#the-observation-window) | – |
 
 `scenario validate` gives 0 for a valid file, also when it prints warnings, and never 1.
 
@@ -579,7 +579,7 @@ Press **Ctrl+C** in its window. (Ctrl+Break works too, but while a script runs i
 open PowerShell's debugger instead, with a prompt that begins with `[DBG]`; `q` leaves
 it.) The run ends as an ERROR,
 `Termination: interrupted`, writes its artifacts and exits with code 2. A scenario
-whose scripts have all settled keeps its verdict instead, for example PASS and 0. If an
+whose scripts have all finished keeps its verdict instead, for example PASS and 0. If an
 initiator is logged on, the broker sends it a Logout first.
 
 - **Ending the process by force is different.** `Stop-Process`, `taskkill /F`, *End task*

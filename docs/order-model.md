@@ -47,11 +47,9 @@ that check, the rejection of a reused ClOrdID described below the table:
 | replace request pending | `E` Pending Replace | `E` Pending Replace |
 | replace accepted | `5` Replaced | the status under the new terms: `0`, `1` or `2` |
 
-**A new order under a used ClOrdID** is rejected with `ExecType` `8` and OrdRejReason
-6. When an order of the run has that ClOrdID, OrdStatus, OrderQty, CumQty and
-LeavesQty are that order's: `150=8` with `39=0`, or with `39=1` and CumQty 40. The
-report says that the new order was rejected and that the first one stands as shown.
-When no order has it, the report is an ordinary rejection with `39=8` and zeros. See
+**A new order under a used ClOrdID** is rejected with `ExecType` `8`, OrdRejReason 6.
+When an order of the run has that ClOrdID, or an open request under it, OrdStatus and
+the quantities are that order's, for example `150=8` with `39=1` and CumQty 40. See
 [ClOrdIDs in a run](scenarios.md#clordids-in-a-run).
 
 Pending Cancel and Pending Replace are statuses of a report, never of the

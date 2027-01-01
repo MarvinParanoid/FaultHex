@@ -208,7 +208,7 @@ Every run ends with exactly one termination reason:
 | `profile_violation` | the first order is not one the profile takes; the broker refused it and logged out |
 | `hold_completed` | `session-only`: the session was held for the whole period and the initiator answered the broker's Logout |
 | `logon_rejected` | the run's first Logon did not agree with the new session state; refused before it was answered. See [FIX session sequence numbers](#fix-session-sequence-numbers) |
-| `unconfirmed_order_origin` | the run's first order carried `PossDupFlag=Y` or `PossResend=Y`; not executed, not refused; the broker logged out |
+| `unconfirmed_order_origin` | `new-then-fill`: the run's first order carried `PossDupFlag=Y` or `PossResend=Y`; not executed, not refused; the broker logged out |
 | `internal_error` | the simulator itself could not continue (port in use, a send refused, …) |
 | `interrupted` | Ctrl+C or SIGTERM (on Windows also Ctrl+Break); artifacts are still written. Closing the console window on Windows also ends the run, but [may not leave it time](#limits-of-this-version) to write them |
 
@@ -701,7 +701,7 @@ overall **Result**: 1 when a client expectation failed (the request did not
 come, came different, or came before the scenario's expected point), even
 though the simulator passed; 2 when the run could not establish whether it
 came (the session was lost during the window, the run was stopped). A run stopped
-by a signal after every script has settled keeps the verdict it had, so it can end
+by a signal after every script has finished keeps the verdict it had, so it can end
 with 0 and termination `interrupted`: see
 [The observation window](scenarios.md#the-observation-window). The
 terminal then also prints `Client expectations:`, a short diagnosis and
@@ -813,8 +813,8 @@ assert broker.returncode == 0, [summary["summary"], *summary.get("diagnosis", []
 ```
 
 If your test fails first, end the process with SIGTERM or Ctrl+C: it then writes
-its evidence, with termination `interrupted`. Its exit code is 2, or 0 or 1 if the
-scenario had already settled. A process that is killed writes no
+its evidence, with termination `interrupted`. Its exit code is 2, or the scenario's own
+if every script had already finished. A process that is killed writes no
 `summary.json`.
 
 FaultHex does not watch the process that started it. If your test is killed, the
