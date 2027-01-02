@@ -100,18 +100,29 @@ change interfaces.
   refusal is refused too, and the `expect` fails if no new request follows. Let the
   client wait for each answer.
 - **An order first received with PossDupFlag or PossResend is not answered,** also when
-  the client's FIX engine delivers it after a ResendRequest. The run adds a warning and
+  the client's FIX engine delivers it after a ResendRequest. (Under a ClOrdID already
+  used it is rejected.) The run adds a warning and
   can still be a PASS.
 - **Ctrl+C or SIGTERM after every script has finished** does not change the verdict: the
-  run can end as a PASS, exit code 0, with `termination.reason` `interrupted`. The
-  documentation of 0.2.0-alpha.1 promised 2.
+  run can end as a PASS, exit code 0 and without a warning, with `termination.reason`
+  `interrupted`. The documentation of 0.2.0-alpha.1 promised 2.
 - **Two gaps in the evidence.** The ExecID of a refused order that took no script is
   only in the FIX messages, and `requests` in `summary.json` shows `answer: none` for a
   request that a `reject_*` step refused. `broker_state.json` has that refusal.
 - **The help text of `faulthex scenario` is not exact.** It says exit code 2 for any
   file that cannot be read. For a configuration it is 64.
-- **A replace changes only OrderQty and Price.** One that changes TimeInForce (59) or
-  another field can be accepted, and the order keeps the old value.
+- **A replace changes only OrderQty and Price.** One that changes another field,
+  TimeInForce (59) or Account (1) for example, can be accepted. The broker then ignores
+  the new value, and no report says so.
+- **The `scenario` timeout can end during the observation window.** Scripts that have
+  finished keep their verdict, so the run can be a PASS, exit code 0, without a warning.
+  `termination.reason` is then `scenario_timeout`, and the terminal wrongly says that
+  not every script had completed.
+- **After the broker's own Logout, orders and requests from the client are not recorded**
+  in `events.jsonl` or `summary.json`, and not answered. They are in `quickfix/log/`.
+- **No warning for a session Reject (35=3) from the client, or for a Logout of the
+  broker that the client does not answer.** `session.session_rejects` and
+  `termination.session_ended_by` in `summary.json` show them.
 
 ## [0.2.0-alpha.1] - 2026-12-30
 

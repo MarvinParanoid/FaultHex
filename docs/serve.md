@@ -865,6 +865,10 @@ Simulator result: PASS
 Warnings are also written for an elapsed observation window and for repeated
 deliveries. They are in `summary.json` under `warnings`.
 
+The `scenario` profile has fewer of them: of the ways a session can end, only a lost
+connection after a PASS adds a warning there. See
+[Verdicts and artifacts](scenarios.md#verdicts-and-artifacts).
+
 ## Evidence
 
 The directory given to `--out` must not exist or must be empty. A previous run

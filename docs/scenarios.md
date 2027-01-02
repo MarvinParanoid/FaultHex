@@ -293,6 +293,21 @@ instead only moves the race.
   for example. The rest of the window was not watched. A script that stops a broker
   early should read `termination.reason` and not only the exit code. While a script
   is still running or in its `hold`, a signal makes the run an ERROR, exit code 2.
+- **The `scenario` timeout can cut the window short.** It runs from the Logon, so a
+  client that sends its order late leaves less time for the window. When it ends
+  inside the window, the broker logs out at once with termination `scenario_timeout`.
+  Scripts that have finished keep their verdict: the run can be a PASS, exit code 0,
+  without a warning. A script in its `hold` is interrupted, and the run is an ERROR.
+  The terminal says `The scenario timeout elapsed before every script completed` in
+  each case, also when every script had. If your test depends on the window, check
+  that `termination.reason` is not `scenario_timeout`, or set a longer timeout.
+- **After its own Logout the broker answers and records no order or request.** This
+  holds for every Logout the broker begins: after the window, a timeout, an `end_run`
+  policy or a signal. An order, cancel or replace that arrives before your client
+  answers that Logout gets no answer and no warning, and is not among the orders and
+  requests in `events.jsonl` and `summary.json`; only counts of messages, such as
+  `app_messages_in` under `session.counters`, include it. The message itself is in
+  `quickfix/log/`.
 - **Did the window cover what you test?** Compare the time of
   `scenario_settled` plus the window with the time of your client's request in
   `events.jsonl`, or look for the request in `summary.json`: `requests`,
@@ -531,7 +546,7 @@ otherwise.
 | Situation | Answer | Text | Status of the rule |
 |-----------|--------|------|--------------------|
 | no ClOrdID or OrigClOrdID | recorded, not answered | | FIX requirement (the FIX engine normally refuses it first) |
-| repeated delivery: same ClOrdID, same content (TransactTime aside) | ignored, recorded as `duplicate_delivery` | | FaultHex policy, as for orders |
+| repeated delivery: same ClOrdID, same content (TransactTime aside) | ignored, recorded as `duplicate_delivery`; but a request refused as `unknown_order` is routed anew each time | | FaultHex policy, as for orders |
 | OrigClOrdID names no order of the run | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `unknown_order` | FIX requirement |
 | more than one order goes by the OrigClOrdID | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `ambiguous_orig_cl_ord_id` | FaultHex policy: no order is touched on a guess, and OrderID (37) in the request is not used to choose. It takes a ClOrdID used twice, which FIX forbids |
 | a ClOrdID already used, different content | 35=9, CxlRejReason 6 | `duplicate_cl_ord_id` | FIX: ClOrdID is unique within a trading day; FaultHex checks the run |
@@ -1018,8 +1033,8 @@ assert [r["state"] for r in order["repeats"]] == ["sent"]
   and handled as `on_unexpected` says.
 - An order whose ClOrdID the run has seen is a repeat or is refused: see
   [ClOrdIDs in a run](#clordids-in-a-run).
-- An order with PossDupFlag or PossResend that the run has not seen before is
-  recorded, not executed and not answered, with a warning. This includes an order
+- An order with PossDupFlag or PossResend that the run has not seen before, under a
+  ClOrdID nothing has used, is recorded, not executed and not answered, with a warning. This includes an order
   your client's FIX engine delivers for the first time in answer to a
   ResendRequest, after a gap in the sequence numbers. If a script waits for that
   order and no other order takes it, the run ends as an ERROR; otherwise it can be a
@@ -1052,7 +1067,7 @@ What a **new order** (35=D) under a used ClOrdID gets:
 |---|---|
 | the same order (TransactTime aside), and the run took it | none; recorded as a repeated delivery, with or without PossDupFlag or PossResend |
 | the same order, and the run refused it | the same refusal again; none if marked PossDupFlag or PossResend |
-| another order, a cancel request or a replace request | ExecutionReport ExecType 8, OrdRejReason 6, Text `duplicate_cl_ord_id` |
+| another order, a cancel request or a replace request | ExecutionReport ExecType 8, OrdRejReason 6, Text `duplicate_cl_ord_id`, also if the new order is marked PossDupFlag or PossResend |
 
 An order without Symbol, Side or OrderQty cannot be answered with an
 ExecutionReport. It gets the BusinessMessageReject for what it lacks, whatever its
@@ -1164,10 +1179,22 @@ the scripts have their orders, these change no verdict by default:
 - a cancel or replace the scenario does not handle;
 - a BusinessMessageReject from your client about a report.
 
-Each kind adds a warning to `summary.json`, with a count, and `RequireNoWarnings` /
+Each of these kinds adds a warning to `summary.json`, with a count, and `RequireNoWarnings` /
 `require_no_warnings` fails on it. One exception: a cancel or replace refused while an
-`expect` of its order is open or still to come adds none; it is in `requests`. What arrives after the end of the observation
-window may leave no trace at all.
+`expect` of its order is open or still to come adds none; it is in `requests`.
+
+Some things change neither the verdict nor the warnings. Check them yourself if your
+test depends on them:
+
+- a session Reject (35=3) from your client, about a report for example:
+  `session.counters.session_rejects_received`, and the Reject in
+  `session.session_rejects`;
+- a Logout of the broker that was not answered: `termination.session_ended_by` is
+  `broker_logout_unanswered`;
+- a client that does not log out by itself with `"await_initiator"`:
+  `termination.reason` is `observation_window_elapsed`;
+- a window cut short by the `scenario` timeout or a signal, and what arrives after the
+  broker's Logout: [The observation window](#the-observation-window).
 
 With `"unmatched_orders": "end_run"`, an order no script takes ends the run at once.
 With `"on_unexpected": "end_run"`, so does a message type the broker does not support,
@@ -1255,32 +1282,35 @@ The `scenario` profile implements a part of FIX 4.4 and does not claim to confor
 all of it. This list has the differences a client developer is likely to meet.
 **Policy** is a choice of FaultHex where FIX leaves room or says otherwise;
 **limitation** is something FIX allows or asks for and this version does not do. D.2.c
-and the like are the order state change matrices of FIX 4.4, Volume 4.
+and the like are the order state change matrices of FIX 4.4, Volume 4. A message can
+have more than one thing wrong with it. The tables give the answer for the one they
+name; which goes first is in [ClOrdIDs in a run](#clordids-in-a-run) for orders and in
+[How requests are answered](#how-requests-are-answered) for requests.
 
 Orders and ClOrdIDs:
 
 | Situation | FIX 4.4 | FaultHex | Kind |
 |---|---|---|---|
-| a ClOrdID is used twice | must be unique within a trading day | checks one run, and remembers nothing between runs | limitation |
+| a ClOrdID is used twice | must be unique within a trading day | checked within one run, with [exceptions](#clordids-in-a-run); nothing is remembered between runs | limitation |
 | the same order again, unmarked | rejected, OrdRejReason 6 (F.1.b shows it with another OrderQty) | a repeat of an order the run took: no answer. Of one it refused: the same refusal | policy |
 | the same order again, PossResend=Y | answered with the order's status (F.1.b); a session test case of Volume 2 ignores it with a warning | no answer; a warning | policy |
-| an order not seen before, PossResend=Y | a new order (F.1.b) | not executed and not answered; a warning | limitation |
-| an order not seen before, PossDupFlag=Y, for example after a ResendRequest | processed as usual | not executed and not answered; a warning | limitation |
-| a new order under the ClOrdID of an open cancel or replace | not described; F.1.a covers the ClOrdID of an order | rejected with the order's own status, which is no answer to the request | policy |
+| an order not seen before, PossResend=Y | a new order (F.1.b) | not executed and not answered, unless its ClOrdID is used (OrdRejReason 6); a warning | limitation |
+| an order not seen before, PossDupFlag=Y, for example after a ResendRequest | processed as usual | not executed and not answered, unless its ClOrdID is used (OrdRejReason 6); a warning | limitation |
+| a new order under the ClOrdID of an open cancel or replace | not described; F.1.a covers the ClOrdID of an order | rejected, OrdRejReason 6, with the status of the order that request is about; this is no answer to the request | policy |
 
 Cancel and replace requests:
 
 | Situation | FIX 4.4 | FaultHex | Kind |
 |---|---|---|---|
-| a second request, with a new ClOrdID, while one is open | a broker may process several (D.2.a to D.2.c) or refuse the second with CxlRejReason 3 (D.2.d) | always refused, CxlRejReason 3 | policy |
-| a replace naming one the broker has meanwhile refused | processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an open `expect` fails | policy |
+| a second request, with a new ClOrdID, while one is open | a broker may process several (D.2.a to D.2.c) or refuse the second with CxlRejReason 3 (D.2.d) | refused, CxlRejReason 3, if its OrigClOrdID names the order | policy |
+| a replace naming one the scenario has meanwhile refused | processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an `expect` of the order that is open or still to come fails | policy |
 | OrigClOrdID (41) in an OrderCancelReject | the last accepted ClOrdID, except for an unknown order (35=9); the text on 35=G also names the request's own | the last accepted one while a request is open, and in a scenario without `expect`; otherwise, and always for an unknown order, the request's own | policy |
 | OrigClOrdID is unknown and the ClOrdID was used before | not described | CxlRejReason 1; the reuse is only recorded | policy |
 | a request about an unknown order | not settled: B.1.f says only that the OrigClOrdID is not used up | its ClOrdID stays free | policy |
-| the same request again, marked or not | unmarked: its ClOrdID must be unique, CxlRejReason 6; PossResend: the application checks whether it has seen it | no answer in a scenario with `expect`; answered again in one without | policy |
+| the same request again, marked or not | unmarked: its ClOrdID must be unique, CxlRejReason 6; PossResend: the application checks whether it has seen it | no answer in a scenario with `expect`, except that one about an unknown order is refused again; answered again in a scenario without `expect` | policy |
 | a replace that raises OrderQty of a filled order | may reopen it, if the parties agree | refused, CxlRejReason 0 | policy |
 | a replace that changes OrdType or Side | OrdType may change, Side within limits; a broker that does not support it answers CxlRejReason 2 | refused, CxlRejReason 99 | limitation |
-| a replace that changes another field, TimeInForce (59) or Account (1) for example | applied, or refused with CxlRejReason 2 | can be accepted, but only OrderQty and Price change, and no report says so | limitation |
+| a replace that changes another field, TimeInForce (59) or Account (1) for example | applied, or refused with CxlRejReason 2 | can be accepted, but the new value is ignored and no report says so; only OrderQty and Price change. `broker_state.json` keeps the order's first TimeInForce; it has no Account, HandlInst or ExecInst at all | limitation |
 | Pending Cancel, Pending Replace | recommended unless the answer is immediate | sent only when the scenario has the step | policy |
 | OrderStatusRequest (35=H), OrderMassCancelRequest (35=q) | defined | answered with a BusinessMessageReject | limitation |
 
