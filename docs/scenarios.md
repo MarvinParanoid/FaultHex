@@ -288,8 +288,8 @@ instead only moves the race.
   `faulthex scenario validate` warns about this combination. It is still a
   valid scenario. With `await_initiator` the window does not matter. An `expect`
   covers only the request it waits for, not what comes after the last step.
-- **Ctrl+C or SIGTERM after the window has started,** while the broker watches it or
-  waits for your client's Logout, ends the run with termination `interrupted`, but the verdict stays what the scripts gave, PASS and exit code 0
+- **Ctrl+C or SIGTERM after the window has started,** while the broker watches it or,
+  with `await_initiator`, waits for your client's Logout, ends the run with termination `interrupted`, but the verdict stays what the scripts gave, PASS and exit code 0
   for example. The rest of the window was not watched. A script that stops a broker
   early should read `termination.reason` and not only the exit code. While a script
   is still running or in its `hold`, a signal makes the run an ERROR, exit code 2.
@@ -1184,12 +1184,12 @@ the scripts have their orders, these change no verdict by default:
 - a BusinessMessageReject from your client about a report.
 
 Each of these kinds adds a warning to `summary.json`, with a count, and `RequireNoWarnings` /
-`require_no_warnings` fails on it. In a scenario with `expect`, these add none and are
-only in `requests`:
+`require_no_warnings` fails on it. In a scenario with `expect`, these add none; look
+for them in `summary.json` under `requests`:
 
 - while an `expect` of the order is open or still to come: a second request refused with
   CxlRejReason 3, one that names such a refused request, and the request that fails the
-  `expect`;
+  `expect` (the run is then a FAIL);
 - a repeat of a request already received;
 - a limit replace without Price, answered with a BusinessMessageReject.
 
@@ -1312,7 +1312,7 @@ Cancel and replace requests:
 
 | Situation | FIX 4.4 | FaultHex | Kind |
 |---|---|---|---|
-| a cancel sent before the order is acknowledged | may be taken: Pending Cancel, then Canceled (B.1.d, B.1.e) | refused with OrdStatus `A`: CxlRejReason 2 and a failed `expect` if one is still to come, 99 if not. A replace too | limitation |
+| a cancel or replace that reaches the broker before it has acknowledged the order | a cancel may be taken: Pending Cancel, then Canceled (B.1.d); no matrix shows a replace | refused with OrdStatus `A`: CxlRejReason 2 and a failed `expect` if one is still to come, 99 if not | limitation |
 | a second request, with a new ClOrdID, while one is open | a broker may process several (D.2.a to D.2.c) or refuse the second with CxlRejReason 3 (D.2.d) | refused, CxlRejReason 3, if its OrigClOrdID names the order | policy |
 | a cancel or replace naming a replace the scenario has meanwhile refused | a replace is processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an `expect` of the order that is open or still to come fails | policy |
 | OrigClOrdID (41) in an OrderCancelReject | the last accepted ClOrdID, except for an unknown order (35=9); the text on 35=G also names the request's own | the last accepted one while a request is open, and in a scenario without `expect`; otherwise, and always for an unknown order, the request's own | policy |
@@ -1325,8 +1325,8 @@ Cancel and replace requests:
 | Pending Cancel, Pending Replace | recommended unless the answer is immediate | sent only when the scenario has the step | policy |
 | OrderStatusRequest (35=H), OrderMassCancelRequest (35=q) | defined | answered with a BusinessMessageReject | limitation |
 
-`broker_state.json` has the TimeInForce the order came with, also after such a replace,
-and no Account, HandlInst or ExecInst at all.
+After a replace that names another TimeInForce, `broker_state.json` still has the one the
+order came with. It has no Account, HandlInst or ExecInst at all.
 
 The session:
 
