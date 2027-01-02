@@ -94,8 +94,8 @@ change interfaces.
 
 ### Known limitations
 
-- **A client whose requests cross an answer can get a FAIL.** A replace that names one
-  the broker has just refused is refused as stale, and the `expect` that waits for the
+- **A client whose requests cross an answer can get a FAIL.** A cancel or replace
+  that names a replace the broker has just refused is refused as stale, and the `expect` that waits for the
   next request fails, although FIX 4.4 allows the message. One that comes before that
   refusal is refused too, and the `expect` fails if no new request follows. Let the
   client wait for each answer.
@@ -118,7 +118,7 @@ change interfaces.
   finished keep their verdict, so the run can be a PASS, exit code 0, without a warning.
   `termination.reason` is then `scenario_timeout`, and the terminal wrongly says that
   not every script had completed.
-- **After the broker's own Logout, orders and requests from the client are not recorded**
+- **After the broker's own Logout, orders, cancels and replaces are not recorded**
   in `events.jsonl` or `summary.json`, and not answered. They are in `quickfix/log/`.
 - **No warning for a session Reject (35=3) from the client, or for a Logout of the
   broker that the client does not answer.** `session.session_rejects` and

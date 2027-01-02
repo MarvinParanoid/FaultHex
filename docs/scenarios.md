@@ -45,7 +45,7 @@ three timeouts:
 | Timeout    | Counts from                     | Ends when                                  |
 |------------|---------------------------------|--------------------------------------------|
 | `logon`    | the start                       | the initiator's Logon is accepted          |
-| `scenario` | the accepted Logon              | every script has finished its last step    |
+| `scenario` | the accepted Logon              | the observation window has ended    |
 | `logout`   | the broker's Logout             | the initiator answers it                   |
 
 `faulthex scenario validate` checks a file without listening or writing
@@ -286,10 +286,10 @@ instead only moves the race.
   change for that. A PASS is about the checks that were made, and nothing was
   watched here. Give such a scenario a window, or let the client log out.
   `faulthex scenario validate` warns about this combination. It is still a
-  valid scenario, and with an `expect` or `await_initiator` the window does not
-  matter.
-- **Ctrl+C or SIGTERM after the window has started** ends the run with termination
-  `interrupted`, but the verdict stays what the scripts gave, PASS and exit code 0
+  valid scenario. With `await_initiator` the window does not matter. An `expect`
+  covers only the request it waits for, not what comes after the last step.
+- **Ctrl+C or SIGTERM after the window has started,** while the broker watches it or
+  waits for your client's Logout, ends the run with termination `interrupted`, but the verdict stays what the scripts gave, PASS and exit code 0
   for example. The rest of the window was not watched. A script that stops a broker
   early should read `termination.reason` and not only the exit code. While a script
   is still running or in its `hold`, a signal makes the run an ERROR, exit code 2.
@@ -301,13 +301,15 @@ instead only moves the race.
   The terminal says `The scenario timeout elapsed before every script completed` in
   each case, also when every script had. If your test depends on the window, check
   that `termination.reason` is not `scenario_timeout`, or set a longer timeout.
-- **After its own Logout the broker answers and records no order or request.** This
+- **After its own Logout the broker answers and records no order, cancel or replace.** This
   holds for every Logout the broker begins: after the window, a timeout, an `end_run`
   policy or a signal. An order, cancel or replace that arrives before your client
   answers that Logout gets no answer and no warning, and is not among the orders and
   requests in `events.jsonl` and `summary.json`; only counts of messages, such as
   `app_messages_in` under `session.counters`, include it. The message itself is in
-  `quickfix/log/`.
+  `quickfix/log/`. A BusinessMessageReject or session Reject from your client is still
+  recorded then, and the first still adds its warning. A message type the broker does not
+  support still gets its BusinessMessageReject, but adds no warning.
 - **Did the window cover what you test?** Compare the time of
   `scenario_settled` plus the window with the time of your client's request in
   `events.jsonl`, or look for the request in `summary.json`: `requests`,
@@ -493,7 +495,7 @@ replace (`replace-rejected-order-continues.json`).
   answered with an OrderCancelReject and the script stops. A later, correct
   request does not undo it. A request that comes while an earlier one of the
   order is open does not decide anything, and neither does one that names a request
-  refused because another was open, or one about an unknown order.
+  refused because another was open, or one about an unknown or ambiguous order.
 - **Not received** (FAIL): the window passed whole, with the session logged
   on, and no request came that could decide it. A repeat of an earlier request,
   or one refused because another was open, does not count; the terminal lists
@@ -548,14 +550,14 @@ otherwise.
 | no ClOrdID or OrigClOrdID | recorded, not answered | | FIX requirement (the FIX engine normally refuses it first) |
 | repeated delivery: same ClOrdID, same content (TransactTime aside) | ignored, recorded as `duplicate_delivery`; but a request refused as `unknown_order` is routed anew each time | | FaultHex policy, as for orders |
 | OrigClOrdID names no order of the run | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `unknown_order` | FIX requirement |
-| more than one order goes by the OrigClOrdID | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `ambiguous_orig_cl_ord_id` | FaultHex policy: no order is touched on a guess, and OrderID (37) in the request is not used to choose. It takes a ClOrdID used twice, which FIX forbids |
+| more than one order goes by the OrigClOrdID | 35=9, CxlRejReason 1, OrderID `NONE`, OrdStatus 8 | `ambiguous_orig_cl_ord_id` | FaultHex policy: no order is touched on a guess, and OrderID (37) in the request is not used to choose. It can happen only when the client has used a ClOrdID twice, which FIX forbids |
 | a ClOrdID already used, different content | 35=9, CxlRejReason 6 | `duplicate_cl_ord_id` | FIX: ClOrdID is unique within a trading day; FaultHex checks the run |
 | the order already has a request open | 35=9, CxlRejReason 3, OrdStatus = the pending status, or the order's status if no Pending report was sent | `request_already_pending` | **FaultHex policy**: one unresolved request per order. FIX allows a broker to accept more |
 | the order is filled, canceled, rejected or expired | 35=9, CxlRejReason 0 | `order_already_done` | FIX: too late to cancel. For a replace, FaultHex policy: FIX lets the parties agree that a larger OrderQty reopens a filled order |
 | OrigClOrdID is an earlier or a refused ClOrdID | 35=9, CxlRejReason 99 | `stale_orig_cl_ord_id` | **FaultHex policy**: a request names the last ClOrdID the broker accepted. FIX differs when messages cross: see [Requests that cross an answer](#requests-that-cross-an-answer) |
-| OrderID, Side or Symbol differ from the order | 35=9, CxlRejReason 99 | `order_id_mismatch`, `side_mismatch`, `symbol_mismatch` | FIX: the instrument must not change, and Side only within limits. FaultHex policy: no change of Side, and an OrderID, if sent, must be the order's |
-| replace changes OrdType | 35=9, CxlRejReason 99 | `ord_type_change_not_supported` | **MVP limitation**: FIX allows it; this version does not |
-| replace quantity not a positive whole number, or unusable price | 35=9, CxlRejReason 99 | `invalid_order_qty`, `unsupported_price` | MVP limitation (whole quantities, two decimals) |
+| OrderID, Side or Symbol differ from the order | 35=9, CxlRejReason 99 | `order_id_mismatch`, `side_mismatch`, `symbol_mismatch` | FIX: the instrument must not change, and Side only within limits. Limitation: no change of Side. FaultHex policy: an OrderID, if sent, must be the order's |
+| replace changes OrdType | 35=9, CxlRejReason 99 | `ord_type_change_not_supported` | **Limitation**: FIX allows it; this version does not |
+| replace quantity not a positive whole number, or unusable price | 35=9, CxlRejReason 99 | `invalid_order_qty`, `unsupported_price` | Limitation: whole quantities, two decimals |
 | limit replace without Price | BusinessMessageReject, reason 5 | | FIX: Price is conditionally required |
 | otherwise | the scenario decides, below | | |
 
@@ -613,7 +615,7 @@ request's own value. In a scenario without `expect` it is the last accepted one.
 Your application sends the replace L4 naming L3 while L3 is open, and the scenario
 refuses L3 with `reject_replace`. FIX 4.4 lets a client send L4 (order state matrix
 D.2.c), though a broker need not support such chains (D.2.d). FaultHex refuses L4, and
-how depends on which comes first:
+how depends on which comes first. A cancel that names L3 gets the same answers:
 
 | L4 reaches the broker | Answer to L4 | A later `expect` of the order |
 |---|---|---|
@@ -642,7 +644,8 @@ while one is pending (CxlRejReason 3), a request on a finished order
 (CxlRejReason 0), a `reject_*` step and a request the scenario does not handle
 leave the verdict as it was. All of them except the `reject_*` step also add a
 warning and are listed in `summary.json` under `unexpected`, unless an `expect`
-of that order is still open or to come. For a second request the warning says
+of that order is still open or to come. One refused for its used ClOrdID
+(CxlRejReason 6) while another is open adds a warning in any case. For a second request the warning says
 that an earlier one was still unresolved. A refusal fails the run only when it
 answers the request an open or next `expect` was waiting for: a wrong,
 premature or unusable request (stale OrigClOrdID, used ClOrdID, wrong Side or Symbol,
@@ -700,8 +703,8 @@ A scenario with `expect` adds to `summary.json`:
   OrderCancelReject, `null` when the FIX engine took none in answer to the
   request. The answer of a `reject_*` step is not here (`answer` is `none`) but in
   `broker_state.json`;
-- `failure`: on FAIL, `kind` = `client_expectation` (your application did
-  not do what the scenario expects) or `broker_invariant` (the broker broke
+- `failure`: on FAIL, `kind` = `client_expectation` (the broker did
+  not get the request the scenario expects) or `broker_invariant` (the broker broke
   its own rules);
 - `diagnosis`: the lines the CLI prints;
 - `scenario.outcome`: `completed_with_failed_expectations` when every
@@ -1044,11 +1047,10 @@ assert [r["state"] for r in order["repeats"]] == ["sent"]
 ## ClOrdIDs in a run
 
 FIX 4.4 asks for a ClOrdID that is unique within a trading day, for orders, cancel
-requests and replace requests together. FaultHex checks one run. (Without an `expect`
-it refuses every cancel and replace anyway and does not check theirs; the rules for new
-orders are the same.) The first
-message the broker takes or refuses under a ClOrdID uses it up, whatever becomes of
-the order or the request later: filled, canceled, replaced, refused.
+requests and replace requests together. FaultHex checks one run. The first message the
+broker takes or refuses under a ClOrdID uses it up, whatever becomes of the order or the
+request later: filled, canceled, replaced, refused. A scenario without `expect` refuses
+every cancel and replace, and does not check whether their ClOrdIDs were used.
 
 These messages do not use up their ClOrdID:
 
@@ -1070,8 +1072,9 @@ What a **new order** (35=D) under a used ClOrdID gets:
 | another order, a cancel request or a replace request | ExecutionReport ExecType 8, OrdRejReason 6, Text `duplicate_cl_ord_id`, also if the new order is marked PossDupFlag or PossResend |
 
 An order without Symbol, Side or OrderQty cannot be answered with an
-ExecutionReport. It gets the BusinessMessageReject for what it lacks, whatever its
-ClOrdID.
+ExecutionReport. Without Side the FIX engine itself refuses it (35=3). Without Symbol or
+OrderQty it gets a BusinessMessageReject, whatever its ClOrdID, or no answer if it is
+marked PossDupFlag or PossResend.
 
 The refused order takes no script and changes nothing in the book. FIX 4.4 Vol 4,
 order state matrix F.1.a, shows a second order under the ClOrdID of a working one:
@@ -1122,13 +1125,13 @@ A scenario run reports, as every serve run does:
   result is ERROR, and a failed expectation stays recorded in
   `client_expectations`.
 
-FAIL means that the broker's book broke a rule, or that your client did not do what
-the scenario expects.
-ERROR means the run could not establish a verdict. Exit codes: 0 PASS,
-1 FAIL, 2 ERROR, 64 usage; details in
-[exit codes by command](quickstart.md#exit-codes-by-command).
 - **External business verdict**: always NOT EVALUATED. serve sees what it
   sent, not what your application did with it.
+
+FAIL means that the broker's book broke a rule, or that the broker did not receive the
+request the scenario expects, when and as it expects it. ERROR means the run could not
+establish a verdict. Exit codes: 0 PASS, 1 FAIL, 2 ERROR, 64 usage; details in
+[exit codes by command](quickstart.md#exit-codes-by-command).
 
 An explicit `reject` in a script is the scenario's outcome, not a FAIL.
 
@@ -1174,14 +1177,21 @@ booked every execution correctly.** Your test checks that.
 **A PASS can go together with messages the broker refused or did not answer.** Once
 the scripts have their orders, these change no verdict by default:
 
-- further orders, refused with `no_matching_script` or `duplicate_cl_ord_id`;
+- further orders, refused with `no_matching_script`, `duplicate_cl_ord_id` or for a value
+  the broker does not support;
 - an order with PossDupFlag or PossResend that was not answered;
 - a cancel or replace the scenario does not handle;
 - a BusinessMessageReject from your client about a report.
 
 Each of these kinds adds a warning to `summary.json`, with a count, and `RequireNoWarnings` /
-`require_no_warnings` fails on it. One exception: a cancel or replace refused while an
-`expect` of its order is open or still to come adds none; it is in `requests`.
+`require_no_warnings` fails on it. In a scenario with `expect`, these add none and are
+only in `requests`:
+
+- while an `expect` of the order is open or still to come: a second request refused with
+  CxlRejReason 3, one that names such a refused request, and the request that fails the
+  `expect`;
+- a repeat of a request already received;
+- a limit replace without Price, answered with a BusinessMessageReject.
 
 Some things change neither the verdict nor the warnings. Check them yourself if your
 test depends on them:
@@ -1193,14 +1203,14 @@ test depends on them:
   `broker_logout_unanswered`;
 - a client that does not log out by itself with `"await_initiator"`:
   `termination.reason` is `observation_window_elapsed`;
-- a window cut short by the `scenario` timeout or a signal, and what arrives after the
-  broker's Logout: [The observation window](#the-observation-window).
+- a window cut short by the `scenario` timeout or a signal, and an order, cancel or
+  replace that arrives after the broker's Logout: [The observation window](#the-observation-window).
 
 With `"unmatched_orders": "end_run"`, an order no script takes ends the run at once.
 With `"on_unexpected": "end_run"`, so does a message type the broker does not support,
 or a cancel or replace refused as `cancel_requests_not_supported` or
-`replace_requests_not_supported`. The run is then an ERROR if a script was not finished,
-and still a PASS if all were. These do not end it: an order refused with
+`replace_requests_not_supported`. The run is then an ERROR if a script was not finished;
+otherwise it keeps its verdict, PASS or FAIL. These do not end it: an order refused with
 `duplicate_cl_ord_id`, an unanswered order with PossDupFlag or PossResend, a
 BusinessMessageReject from your client, and, in a scenario with `expect`, a request
 refused with another Text.
@@ -1302,17 +1312,21 @@ Cancel and replace requests:
 
 | Situation | FIX 4.4 | FaultHex | Kind |
 |---|---|---|---|
+| a cancel sent before the order is acknowledged | may be taken: Pending Cancel, then Canceled (B.1.d, B.1.e) | refused with OrdStatus `A`: CxlRejReason 2 and a failed `expect` if one is still to come, 99 if not. A replace too | limitation |
 | a second request, with a new ClOrdID, while one is open | a broker may process several (D.2.a to D.2.c) or refuse the second with CxlRejReason 3 (D.2.d) | refused, CxlRejReason 3, if its OrigClOrdID names the order | policy |
-| a replace naming one the scenario has meanwhile refused | processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an `expect` of the order that is open or still to come fails | policy |
+| a cancel or replace naming a replace the scenario has meanwhile refused | a replace is processed against the order as it stands (D.2.c) | refused as stale, CxlRejReason 99; an `expect` of the order that is open or still to come fails | policy |
 | OrigClOrdID (41) in an OrderCancelReject | the last accepted ClOrdID, except for an unknown order (35=9); the text on 35=G also names the request's own | the last accepted one while a request is open, and in a scenario without `expect`; otherwise, and always for an unknown order, the request's own | policy |
-| OrigClOrdID is unknown and the ClOrdID was used before | not described | CxlRejReason 1; the reuse is only recorded | policy |
+| OrigClOrdID names no order, or more than one, and the ClOrdID was used before | not described | CxlRejReason 1; in a scenario with `expect` the reuse is recorded | policy |
 | a request about an unknown order | not settled: B.1.f says only that the OrigClOrdID is not used up | its ClOrdID stays free | policy |
 | the same request again, marked or not | unmarked: its ClOrdID must be unique, CxlRejReason 6; PossResend: the application checks whether it has seen it | no answer in a scenario with `expect`, except that one about an unknown order is refused again; answered again in a scenario without `expect` | policy |
 | a replace that raises OrderQty of a filled order | may reopen it, if the parties agree | refused, CxlRejReason 0 | policy |
 | a replace that changes OrdType or Side | OrdType may change, Side within limits; a broker that does not support it answers CxlRejReason 2 | refused, CxlRejReason 99 | limitation |
-| a replace that changes another field, TimeInForce (59) or Account (1) for example | applied, or refused with CxlRejReason 2 | can be accepted, but the new value is ignored and no report says so; only OrderQty and Price change. `broker_state.json` keeps the order's first TimeInForce; it has no Account, HandlInst or ExecInst at all | limitation |
+| a replace that changes another field, TimeInForce (59) or Account (1) for example | applied, or refused with CxlRejReason 2 | can be accepted, but the new value is ignored and no report says so; only OrderQty and Price change | limitation |
 | Pending Cancel, Pending Replace | recommended unless the answer is immediate | sent only when the scenario has the step | policy |
 | OrderStatusRequest (35=H), OrderMassCancelRequest (35=q) | defined | answered with a BusinessMessageReject | limitation |
+
+`broker_state.json` has the TimeInForce the order came with, also after such a replace,
+and no Account, HandlInst or ExecInst at all.
 
 The session:
 

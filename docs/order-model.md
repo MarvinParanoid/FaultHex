@@ -12,7 +12,7 @@ describes the model both share. It applies to `faulthex demo` and to
 
 | `OrdStatus` | FIX `39` | Meaning |
 |-------------|----------|---------|
-| `PendingNew` | — | client side only: sent, not yet acknowledged. Never on the wire |
+| `PendingNew` | `A` | sent, not yet acknowledged. No report of the order itself says so; a refusal the `scenario` profile sends before the acknowledgement, of a cancel for example, does |
 | `New` | `0` | acknowledged, nothing executed |
 | `PartiallyFilled` | `1` | something executed, something left |
 | `Filled` | `2` | everything executed. **Terminal** |
@@ -140,7 +140,7 @@ is deviation C26 in `docs/M0-deviations.md`.
 ## ClOrdIDs
 
 An order goes by one ClOrdID at a time: its own, then that of each request the
-broker accepted. The broker's book never holds two orders that go, went, or with
-an open request may go by the same one. A new order or a request under a ClOrdID the
+broker accepted. In the broker's book no two orders share a ClOrdID, whether it is the current one, an
+earlier one or that of an open request. A new order or a request under a ClOrdID the
 run has seen is refused before it reaches the book; see
 [ClOrdIDs in a run](scenarios.md#clordids-in-a-run).
